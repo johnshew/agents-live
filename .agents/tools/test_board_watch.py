@@ -105,7 +105,7 @@ class BoardWatchTests(unittest.TestCase):
                 repo="johnshew/life",
                 issue=419,
                 state_path=state_path,
-                ignore_prefixes=bw.DEFAULT_IGNORE_PREFIXES,
+                ignore_prefixes=bw.build_ignore_prefixes(None, ["cos-coord"]),
                 interval=60,
                 max_seconds=60,
                 once=True,
@@ -363,7 +363,11 @@ class EditAndFilterTests(unittest.TestCase):
                     "seen_updates": {"10": "2026-12-05T13:00:00Z"},
                 },
             )
-            rc, out = _poll(sp, [_c(10, "[cos @ copilot] mine", updated="2026-12-05T13:30:00Z")])
+            rc, out = _poll(
+                sp,
+                [_c(10, "[cos @ copilot] mine", updated="2026-12-05T13:30:00Z")],
+                ignore_prefixes=bw.build_ignore_prefixes(None, ["cos"]),
+            )
             self.assertEqual((rc, out), (0, ""))
             saved = json.loads(sp.read_text(encoding="utf-8"))
             self.assertEqual(saved["since"], "2026-12-05T13:30:00Z")
@@ -373,7 +377,8 @@ class EditAndFilterTests(unittest.TestCase):
         self.assertEqual(len(bw._prune_seen(seen)), bw.MAX_SEEN_UPDATES)
 
     def test_role_prefixes(self) -> None:
-        self.assertEqual(bw.build_ignore_prefixes(None, None), bw.DEFAULT_IGNORE_PREFIXES)
+        self.assertEqual(bw.build_ignore_prefixes(None, None), ())
+        self.assertFalse(bw.is_ignored("[cos @ copilot | host-1] ASK cos-1", bw.build_ignore_prefixes(None, None)))
         self.assertEqual(bw.build_ignore_prefixes(["[x "], None), ("[x ",))
         prefixes = bw.build_ignore_prefixes(None, ["wc"])
         self.assertEqual(prefixes, ("[wc ", "[wc @"))

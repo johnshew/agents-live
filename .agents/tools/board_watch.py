@@ -21,8 +21,9 @@ Design:
   - Ignores self-authored comments matching any ``--ignore-prefix`` while still
     advancing the persisted watermark.
   - ``--role NAME`` (repeatable) adds the ignore prefixes ``[NAME `` and
-    ``[NAME @`` (case-insensitive). Defaults apply only when neither
-    ``--ignore-prefix`` nor ``--role`` is given.
+    ``[NAME @`` (case-insensitive). Defaults to empty (no comments ignored)
+    when neither ``--ignore-prefix`` nor ``--role`` is given, so omitting
+    ``--role`` never silently hides another coordinator's posts.
   - ``--only-to NAME`` (repeatable) reports a non-self post only when its first
     line has a ``(TO: ...)`` group naming ALL or one of the NAMEs, has `` ASK ``
     as post type, or has no ``(TO:`` group at all. Filtered posts still advance
@@ -70,7 +71,7 @@ DEFAULT_REPO = "johnshew/life"
 DEFAULT_ISSUE = 419
 DEFAULT_GH_USER = "johnshew"
 DEFAULT_STATE = ROOT / ".local" / "board-watch-state.json"
-DEFAULT_IGNORE_PREFIXES = ("[cos ", "[cos-coord ")
+DEFAULT_IGNORE_PREFIXES: tuple[str, ...] = ()
 MIN_INTERVAL_SECONDS = 15
 MAX_WINDOW_SECONDS = 7200
 REQUEST_TIMEOUT_SECONDS = 20

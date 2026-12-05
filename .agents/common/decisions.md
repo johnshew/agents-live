@@ -12,7 +12,8 @@ status pages, and live state before escalating a question. Never ask the
 human owner for a fact you can look up directly.
 
 Apply the **3-part test** before interrupting the human owner - if the action
-is any of the following, **act and report in one line**:
+is any of the following, **act, state what you are doing, and note to speak up
+if there is an issue**:
 
 1. **Already authorized** by repository rules or prior human direction.
 2. **Reversible** (local edits, refactoring within scope, adding targeted
@@ -21,11 +22,19 @@ is any of the following, **act and report in one line**:
 3. **Another team's to settle** (drive cross-repo technical consensus with
    other coordinators rather than escalating early).
 
-**Ask the human owner only when:**
+**Route questions through `cos` first:**
+- When a non-`cos` coordinator hits an open question or trade-off it would
+  otherwise ask the human owner, post an `ASK (TO: cos)` on `#419` first.
+- `cos` makes most operational, reversible, and cross-repo calls directly
+  and escalates to the human owner only when the characteristics warrant it
+  (Human-Reserved actions, irreversible trade-offs, or genuine personal /
+  product-direction judgment).
+
+**Ask the human owner directly only when:**
 - The action is on the [Human-Reserved List](core-principles.md#4-standardized-human-reserved-list)
   and is not a specific named action pre-authorized by local policy.
 - There is genuine product-scope ambiguity, an irreversible trade-off, or a
-  coordinator deadlock that cannot be resolved.
+  coordinator deadlock that `cos` cannot resolve.
 
 ## 2. Never block & working while the owner is away
 
