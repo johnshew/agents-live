@@ -9,7 +9,7 @@ Read this when running in Claude Code and managing context loading or
 background-watcher mechanics. Harness-neutral board rules live in
 [board.md](board.md).
 
-## 1. Thin `CLAUDE.md` - avoid `@`-import double-loading
+## 1. Thin `CLAUDE.md` — avoid `@`-import double-loading
 
 - Keep `CLAUDE.md` as a tiny pointer (<=30 lines) directing Claude Code to
   read root `AGENTS.md` and route into `.agents/` on demand.

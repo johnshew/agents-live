@@ -346,8 +346,11 @@ def scan_file(
     lines = content.splitlines()
     names = machine_names or []
 
+    rel_posix = relative.as_posix()
+    is_vendored_common = rel_posix.startswith(".agents/common/")
+
     for line_num, line in enumerate(lines, 1):
-        if path.suffix.lower() == ".md" and "—" in line:
+        if path.suffix.lower() == ".md" and not is_vendored_common and "—" in line:
             findings.append(f"  {relative}:{line_num}: Em dash in shipped Markdown")
 
         folded = line.casefold()

@@ -22,7 +22,7 @@ replaces the older dated-instance convention (`<role>-<YYYYMMDD>`).
   `life`, `johnshew-notes`, `workiq-cache`, `knav-coord`, `agents-live`,
   `coach`) both in the header and in `(TO: ...)`.
 - **Anonymized machine tag (`host-<8hex>`):** Always include the first 8
-  lowercase hex characters of `SHA-256(hostname.lower())` - never the real
+  lowercase hex characters of `SHA-256(hostname.lower())` — never the real
   computer name, username, or local path. Print it deterministically with:
   `python .agents/tools/board_post_check.py --host-tag`.
   `board_post_check.py` automatically verifies any `host-<8hex>` tag in the

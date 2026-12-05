@@ -1,32 +1,32 @@
 {
   "upstream_repo": "johnshew/agent-standards",
   "synced_sha": "7c68eefdeb422aa13227494622850b44db8053a3",
-  "synced_at_utc": "2026-12-05T20:55:00Z",
+  "synced_at_utc": "2026-12-05T21:05:42Z",
   "wave": 1,
   "files": {
     "common/README.md": {
       "local_path": ".agents/common/README.md",
-      "sha256": "99af81c599c602c23a2197a42d3a5ff1343be1efb32374dba10241b83b03b54b"
+      "sha256": "922485020363b0f284766409b1de5a4efda77ba6e4f8e8056e325ef140fe7156"
     },
     "common/core-principles.md": {
       "local_path": ".agents/common/core-principles.md",
-      "sha256": "192b5e5c49c70c347ac1b60c6a7f0f736cbaffacf451e82c4e511187964341a2"
+      "sha256": "f680ac0ac4bfe35d3f0f5422c7de676486b065ac383743f9702a471b74216a7d"
     },
     "common/decisions.md": {
       "local_path": ".agents/common/decisions.md",
-      "sha256": "e816d89e9fd737e6493380a43a1bed85327b7058fd761ee5a0cac3c2ffc77dd6"
+      "sha256": "b7bf83ee2e9280b0a536cec1e4f7f546e90397b5720ccf023b665bd9838a635a"
     },
     "common/board.md": {
       "local_path": ".agents/common/board.md",
-      "sha256": "feab5c9f6b2bd95db08f8f20212bd92f9c292bd91d93d255d389b6a116f5c5b8"
+      "sha256": "34606a17da7cd595f72d27ac1177731822834b087cacfd2121b6593d7a635ff4"
     },
     "common/delegation-and-slices.md": {
       "local_path": ".agents/common/delegation-and-slices.md",
-      "sha256": "42419f60ea217081677091885d7436b6168874132f44677bd0ce8f3232bb75e3"
+      "sha256": "2580fed0d56f4aff316bb04bff86aff05d4a7444674c3053293578bbe0ff5b17"
     },
     "common/instructions-structure.md": {
       "local_path": ".agents/common/instructions-structure.md",
-      "sha256": "5990969e94f73da7006958e03e4723d4f4f31f8799d7ff0bf221c1817ec2f679"
+      "sha256": "45ff4e9d0d13a75895502140b2e6028377eccc09c693864567f73aac9b6852fc"
     },
     "tools/board_watch.py": {
       "local_path": ".agents/tools/board_watch.py",
@@ -58,11 +58,11 @@
     },
     "common/harness-copilot.md": {
       "local_path": ".agents/common/harness-copilot.md",
-      "sha256": "1052891e4857948b8a2834de3c2af1f4697cd5d80f215d4fb0954e877c7e9bb9"
+      "sha256": "73e8883afa9c9dd6ca1197ce8c1c2b1644efb68ac98d623244a2bd2b27fae6bd"
     },
     "common/harness-claude-code.md": {
       "local_path": ".agents/common/harness-claude-code.md",
-      "sha256": "6343f411801b596d261412fdf7675437ef92140459dff5c3cd076b9a6d820a5b"
+      "sha256": "840664381cac1196448ddfa74ef1b35a7080cdb6a05a9acd94f20c1f62df1982"
     }
   }
 }
