@@ -1,0 +1,68 @@
+{
+  "upstream_repo": "johnshew/agent-standards",
+  "synced_sha": "06665a9cdc1e92cb8a3abfe8e0f7077d024ca19c",
+  "synced_at_utc": "2026-12-05T19:53:27Z",
+  "wave": 1,
+  "files": {
+    "common/README.md": {
+      "local_path": ".agents/common/README.md",
+      "sha256": "99af81c599c602c23a2197a42d3a5ff1343be1efb32374dba10241b83b03b54b"
+    },
+    "common/core-principles.md": {
+      "local_path": ".agents/common/core-principles.md",
+      "sha256": "192b5e5c49c70c347ac1b60c6a7f0f736cbaffacf451e82c4e511187964341a2"
+    },
+    "common/decisions.md": {
+      "local_path": ".agents/common/decisions.md",
+      "sha256": "e816d89e9fd737e6493380a43a1bed85327b7058fd761ee5a0cac3c2ffc77dd6"
+    },
+    "common/board.md": {
+      "local_path": ".agents/common/board.md",
+      "sha256": "8eff0ead7380fdc136dc6a7ce590d3f03a7aac237a1907200f6ed7abdafdd253"
+    },
+    "common/delegation-and-slices.md": {
+      "local_path": ".agents/common/delegation-and-slices.md",
+      "sha256": "42419f60ea217081677091885d7436b6168874132f44677bd0ce8f3232bb75e3"
+    },
+    "common/instructions-structure.md": {
+      "local_path": ".agents/common/instructions-structure.md",
+      "sha256": "5990969e94f73da7006958e03e4723d4f4f31f8799d7ff0bf221c1817ec2f679"
+    },
+    "tools/board_watch.py": {
+      "local_path": ".agents/tools/board_watch.py",
+      "sha256": "6239dd81cec2f027252dc85a587f27766eb17e6fcfc4ba04b5d37f0b164bd053"
+    },
+    "tools/board_post_check.py": {
+      "local_path": ".agents/tools/board_post_check.py",
+      "sha256": "312f1b0d2ec4b7624038f16d4815dba9d9b2e7d97dce8c367c58ab4ccaa8de93"
+    },
+    "tools/sync_common.py": {
+      "local_path": ".agents/tools/sync_common.py",
+      "sha256": "b0d85e6daef0af86d396663845952cd6fed0510e24636edc67a923080e88f8a1"
+    },
+    "tools/test_board_watch.py": {
+      "local_path": ".agents/tools/test_board_watch.py",
+      "sha256": "96e4bbbca61f3389de24ecacc604e571aff82e62e01489b29cdd24470ff92167"
+    },
+    "tools/test_board_post_check.py": {
+      "local_path": ".agents/tools/test_board_post_check.py",
+      "sha256": "f2a9ba2d15f9e6c83feeb89bad13620de342c2ac924dc4c985eb621145a0a9aa"
+    },
+    "tools/test_sync_common.py": {
+      "local_path": ".agents/tools/test_sync_common.py",
+      "sha256": "bca031586cca5fce31b7aa5ad4901b6fa5023962e7fd3b517766b3f24f79e1c6"
+    },
+    "common/metrics-and-loops.md": {
+      "local_path": ".agents/common/metrics-and-loops.md",
+      "sha256": "62f13bdfcf324f7b69c6d19f1c7d13b4c18ea29e66506c799a67728f7525c711"
+    },
+    "common/harness-copilot.md": {
+      "local_path": ".agents/common/harness-copilot.md",
+      "sha256": "1052891e4857948b8a2834de3c2af1f4697cd5d80f215d4fb0954e877c7e9bb9"
+    },
+    "common/harness-claude-code.md": {
+      "local_path": ".agents/common/harness-claude-code.md",
+      "sha256": "6343f411801b596d261412fdf7675437ef92140459dff5c3cd076b9a6d820a5b"
+    }
+  }
+}

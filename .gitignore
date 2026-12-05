@@ -1,4 +1,5 @@
 dist/
+.local/
 .reports/
 .venv/
 __pycache__/

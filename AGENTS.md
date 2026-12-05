@@ -138,6 +138,8 @@ prevail; CDL/GLP add no write, integration, release or deployment authority.
 | When you are... | Read first |
 |---|---|
 | Selecting a subagent model | [.agents/subagent-models.md](.agents/subagent-models.md) |
+| Following shared operating principles, decisions, or board protocol (Tier 1 core) | [.agents/common/core-principles.md](.agents/common/core-principles.md), [.agents/common/decisions.md](.agents/common/decisions.md), and [.agents/common/board.md](.agents/common/board.md) |
+| Managing instruction tiers, vendoring, or execution slices (Tier 1 on-demand) | [.agents/common/instructions-structure.md](.agents/common/instructions-structure.md), [.agents/common/delegation-and-slices.md](.agents/common/delegation-and-slices.md), and [.agents/common/README.md](.agents/common/README.md) |
 | Asking the developer to decide | [.agents/decisions.md](.agents/decisions.md) |
 | Coordinating delegates or child sessions | [.agents/development.md](.agents/development.md#orchestrating-delegates-and-child-sessions) |
 | Changing code, running tests, or building | [.agents/development.md](.agents/development.md) |

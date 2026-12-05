@@ -1,0 +1,78 @@
+---
+type: instructions
+description: Shared decision authority rules - what to decide yourself, when to ask, decision-prompt format, proportionality test, and output-freshness checks.
+ms.date: 2026-12-05
+---
+# Decisions, proportionality, and freshness
+
+## 1. Research first, then apply the 3-part test
+
+**Research before asking:** Inspect the repository, Git history, tools,
+status pages, and live state before escalating a question. Never ask the
+human owner for a fact you can look up directly.
+
+Apply the **3-part test** before interrupting the human owner - if the action
+is any of the following, **act, state what you are doing, and note to speak up
+if there is an issue**:
+
+1. **Already authorized** by repository rules or prior human direction.
+2. **Reversible** (local edits, refactoring within scope, adding targeted
+   tests, fixing obvious bugs or lint errors, staging an unsent draft,
+   refreshing a stale status page, appending sourced notes).
+3. **Another team's to settle** (drive cross-repo technical consensus with
+   other coordinators rather than escalating early).
+
+**Route questions through `cos` first:**
+- When a non-`cos` coordinator hits an open question or trade-off it would
+  otherwise ask the human owner, post an `ASK (TO: cos)` on `#419` first.
+- `cos` makes most operational, reversible, and cross-repo calls directly
+  and escalates to the human owner only when the characteristics warrant it
+  (Human-Reserved actions, irreversible trade-offs, or genuine personal /
+  product-direction judgment).
+
+**Ask the human owner directly only when:**
+- The action is on the [Human-Reserved List](core-principles.md#4-standardized-human-reserved-list)
+  and is not a specific named action pre-authorized by local policy.
+- There is genuine product-scope ambiguity, an irreversible trade-off, or a
+  coordinator deadlock that `cos` cannot resolve.
+
+## 2. Never block & working while the owner is away
+
+- **Never block:** When waiting on an answer or approval, keep all unblocked
+  work moving in parallel.
+- **While the human owner is away:** Continue authorized, reversible, and
+  preparatory work (coding unblocked slices, running tests, staging unsent
+  drafts, refreshing status pages, driving coordinator consensus). Record
+  every open decision clearly and stop cleanly before any Human-Reserved
+  action.
+
+## 3. Decision-prompt format
+
+- **Ask in chat, never in a modal/dialog.**
+- **Each prompt must stand alone** with concise context, stakes,
+  reversibility, and what happens if no action is taken.
+- Use short coded options (for example `1A` / `1B` / `1C`) with the
+  **recommended option first** (`A`) and a one-sentence rationale.
+- Never ask open-ended "what do you think?" questions when a concrete
+  recommendation exists.
+
+## 4. Proportionality test
+
+Match process weight to change risk:
+
+- **1-file mechanical edits** (typos, single-line config tweaks, obvious
+  wiring, link fixes): edit directly and verify with the smallest targeted
+  check. **Skip Phase 0 design consensus.**
+- **Multi-file, architectural, risky, or cross-repo changes:** Use the
+  [three-phase cross-family slice loop](delegation-and-slices.md) starting
+  with Phase 0 design consensus.
+
+## 5. Output-freshness check
+
+Treat stale outputs as silent failures:
+
+- If a scheduled report, sweep, or watcher output is older than **2x its
+  expected schedule**, flag it as stale rather than assuming "no news."
+- If a repository's front-door status or priorities page is older than its
+  owning evidence or recent completed work, refresh it before closing the
+  turn.

@@ -1,0 +1,85 @@
+---
+type: instructions
+description: Delegation model covering coordinator-vs-worker split, execution-slice matrix, context-preserving operational slices, Phase 0 design consensus, cross-family review/fix loops, VERIFY, and break-decider rules.
+ms.date: 2026-12-05
+---
+# Delegation, operational slices, and cross-family review
+
+## 1. Coordinator vs. worker split
+
+- **Coordinators stay thin and responsive:** keep coordinator sessions focused
+  on triage, routing, tracking, and decision synthesis.
+- **Delegate non-trivial implementation to background workers:** the
+  coordinator may do a 1-file edit inline when it takes a few minutes and needs
+  no test run; anything longer, multi-file, or needing a test or PR run goes to
+  a background worker instead of polluting coordinator context.
+- **Coordinator verification ownership:** verify every worker's key claim
+  against the actual source (diff, test output, commit on `origin`) before
+  reporting it as done, and name any workers still running at handoff.
+- **Context-preserving operational slices:** decompose non-trivial
+  modifications into **self-contained operational slices** so each coding and
+  review pass stays focused and preserves clean context. Each slice states its
+  exact goal, files in scope, out-of-scope boundaries, and verification
+  criteria before execution starts.
+
+## 2. Execution slice matrix
+
+Apply the [proportionality test](decisions.md#3-proportionality-test) and
+choose the right execution slice before starting:
+
+| Slice type | Execution pattern | Verification |
+| --- | --- | --- |
+| **1-file mechanical / doc slice** | Inline or single background worker; skip Phase 0 | Direct verification (diff, lint, or targeted tests) |
+| **Read-only research / audit slice** | Isolated read-only worker | Structured evidence with file/line citations |
+| **Multi-file feature or bugfix slice** | Paired cross-family coder + adversarial reviewer (`Phase 0` consensus -> `Phase 1` build + `VERIFY` -> `Phase 2` adversarial review & convergence) | `VERIFY` proof + adversarial convergence |
+| **High-risk / architectural / cross-repo slice** | Isolated Git worktree + paired cross-family coder/reviewer (`Phase 0` -> `Phase 1` -> `Phase 2`) | `VERIFY` + adversarial convergence + explicit post-merge soak/measurement verification |
+
+## 3. Three-phase cross-family execution loop
+
+For multi-file, architectural, risky, or cross-repo changes, pair a coder and
+adversarial reviewer from **different model families** so shared blind spots
+are caught:
+
+| Role | Default model (repos may override locally) | Responsibility |
+| --- | --- | --- |
+| **Coder** | `gpt-6.2-sol` | Drafts Phase 0 plan, implements slice, runs `VERIFY`, reviews reviewer edits, commits |
+| **Adversarial reviewer** | `gemini-4-neon` | Critiques Phase 0 plan, reviews diff/tests, may apply clean scoped fixes directly |
+
+### Phase 0 - Pre-coding design consensus (before writing code)
+
+1. The coder outlines what it plans to do: target files, approach, edge
+   cases, risks, and the exact `VERIFY` test plan.
+2. The cross-family reviewer critiques the plan for logic flaws, missed edge
+   cases, over-engineering, or contract breaks.
+3. Coder and reviewer iterate until they reach **explicit consensus** on the
+   plan. Do not start coding until Phase 0 converges (escalate to the human
+   only on a genuine deadlock or product-scope decision).
+
+### Phase 1 - Build + `VERIFY`
+
+1. The coder implements the agreed slice cleanly without unrelated edits.
+2. **`VERIFY` ("a test that cannot fail is not evidence"):** For every bug
+   fix, prove the new regression test **fails without the fix** (pre-fix run
+   or temporary revert/stash check) and **passes with the fix**. Record that
+   proof in the slice/PR summary.
+
+### Phase 2 - Adversarial review, fixing, and convergence
+
+1. The cross-family reviewer reviews the diff and test evidence, and may
+   apply clean, tightly scoped fixes directly when faster than round-tripping
+   prose comments.
+2. The coder reviews any reviewer edits, re-runs tests, applies any
+   remaining fixes, and commits (or prepares the PR) once clean.
+3. Coder and reviewer loop until **both agree** the slice is correct, minimal,
+   and verified.
+
+## 4. Break-decider rule for red tests or CI checks
+
+Whenever a test or CI check fails during a slice or PR, classify it
+explicitly before proceeding:
+
+| Classification | Meaning | Allowed action |
+| --- | --- | --- |
+| **`inherited`** | Proven pre-existing failure on base branch (verified with evidence) | Note evidence and proceed only if local repo policy permits |
+| **`related`** | Caused by or coupled to this slice | Fix and re-verify before completing |
+| **`unknown`** | Root cause not yet proven | **Never merge or mark complete on `unknown`** - investigate until reclassified |
