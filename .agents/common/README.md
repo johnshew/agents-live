@@ -83,7 +83,7 @@ python .agents/tools/sync_common.py --manifest .agents/common/UPSTREAM.json
   - `MODIFIED` and `MISSING` **fail closed** (local fork or damaged vendored
     file) and should fail CI / checks until reconciled.
   - `UPSTREAM_AHEAD` is a **warning** in coordinator checks with a sync-by
-    date from the upstream announcement - **do not fail repo CI on
+    date from the upstream announcement — **do not fail repo CI on
     `UPSTREAM_AHEAD`**.
 
 ### 2. Inspecting upstream changes & pulling updates (never silent)
@@ -96,7 +96,7 @@ When `sync_common.py` reports `UPSTREAM_AHEAD local=<old> remote=<new>`:
      --jq '{commits: [.commits[] | "\(.sha[0:8]) \(.commit.message | split("\n")[0])"], files: [.files[].filename]}'
    ```
 2. **Review each changed file you vendor** (only pull files listed in your
-   `UPSTREAM.json` - Wave 1 core repos do not need Wave 2 files until ready):
+   `UPSTREAM.json` — Wave 1 core repos do not need Wave 2 files until ready):
    ```bash
    gh api repos/johnshew/agent-standards/contents/<path>?ref=<new> --jq .content | base64 -d
    ```

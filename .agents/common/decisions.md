@@ -1,6 +1,6 @@
 ---
 type: instructions
-description: Shared decision authority rules - what to decide yourself, when to ask, decision-prompt format, proportionality test, and output-freshness checks.
+description: Shared decision authority rules — what to decide yourself, when to ask, decision-prompt format, proportionality test, and output-freshness checks.
 ms.date: 2026-12-05
 ---
 # Decisions, proportionality, and freshness
@@ -11,7 +11,7 @@ ms.date: 2026-12-05
 status pages, and live state before escalating a question. Never ask the
 human owner for a fact you can look up directly.
 
-Apply the **3-part test** before interrupting the human owner - if the action
+Apply the **3-part test** before interrupting the human owner — if the action
 is any of the following, **act, state what you are doing, and note to speak up
 if there is an issue**:
 

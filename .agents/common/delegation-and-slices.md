@@ -45,7 +45,7 @@ are caught:
 | **Coder** | `gpt-6.2-sol` | Drafts Phase 0 plan, implements slice, runs `VERIFY`, reviews reviewer edits, commits |
 | **Adversarial reviewer** | `gemini-4-neon` | Critiques Phase 0 plan, reviews diff/tests, may apply clean scoped fixes directly |
 
-### Phase 0 - Pre-coding design consensus (before writing code)
+### Phase 0 — Pre-coding design consensus (before writing code)
 
 1. The coder outlines what it plans to do: target files, approach, edge
    cases, risks, and the exact `VERIFY` test plan.
@@ -55,7 +55,7 @@ are caught:
    plan. Do not start coding until Phase 0 converges (escalate to the human
    only on a genuine deadlock or product-scope decision).
 
-### Phase 1 - Build + `VERIFY`
+### Phase 1 — Build + `VERIFY`
 
 1. The coder implements the agreed slice cleanly without unrelated edits.
 2. **`VERIFY` ("a test that cannot fail is not evidence"):** For every bug
@@ -63,7 +63,7 @@ are caught:
    or temporary revert/stash check) and **passes with the fix**. Record that
    proof in the slice/PR summary.
 
-### Phase 2 - Adversarial review, fixing, and convergence
+### Phase 2 — Adversarial review, fixing, and convergence
 
 1. The cross-family reviewer reviews the diff and test evidence, and may
    apply clean, tightly scoped fixes directly when faster than round-tripping
@@ -82,4 +82,4 @@ explicitly before proceeding:
 | --- | --- | --- |
 | **`inherited`** | Proven pre-existing failure on base branch (verified with evidence) | Note evidence and proceed only if local repo policy permits |
 | **`related`** | Caused by or coupled to this slice | Fix and re-verify before completing |
-| **`unknown`** | Root cause not yet proven | **Never merge or mark complete on `unknown`** - investigate until reclassified |
+| **`unknown`** | Root cause not yet proven | **Never merge or mark complete on `unknown`** — investigate until reclassified |

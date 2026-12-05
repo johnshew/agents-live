@@ -44,5 +44,5 @@ shell, watcher, or subagent edge cases.
   stop conditions and verification criteria (see
   [delegation-and-slices.md](delegation-and-slices.md) for the default
   cross-family model pair and Phase 0 consensus loop).
-- Do not poll idle background agents - wait for completion notifications or
+- Do not poll idle background agents — wait for completion notifications or
   continue independent work.

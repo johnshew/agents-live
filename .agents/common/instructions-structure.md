@@ -12,24 +12,24 @@ organizing every rule into one of three explicit tiers.
 
 | Tier | Location | Loaded | Owns |
 | --- | --- | --- | --- |
-| **Tier 1 - Common rules** | `.agents/common/` | Wave 1 core always (via `AGENTS.md` Start Here); other synced common files on demand | Cross-repo standards synced from `johnshew/agent-standards` |
-| **Tier 2 - Project rules** | `AGENTS.md` | Always (~100–150 lines max) | Repo-local invariants and routing table to Tier 3 |
-| **Tier 3 - Optional runbooks & role guides** | `.agents/*.md`, `.agents/runbooks/`, or `docs/runbooks/` | On demand (only when triggered by task) | Repo-specific role/operating guides, task procedures, checklists, and playbooks |
+| **Tier 1 — Common rules** | `.agents/common/` | Wave 1 core always (via `AGENTS.md` Start Here); other synced common files on demand | Cross-repo standards synced from `johnshew/agent-standards` |
+| **Tier 2 — Project rules** | `AGENTS.md` | Always (~100–150 lines max) | Repo-local invariants and routing table to Tier 3 |
+| **Tier 3 — Optional runbooks & role guides** | `.agents/*.md`, `.agents/runbooks/`, or `docs/runbooks/` | On demand (only when triggered by task) | Repo-specific role/operating guides, task procedures, checklists, and playbooks |
 
-### Tier 1 - Common rules (`.agents/common/`)
+### Tier 1 — Common rules (`.agents/common/`)
 
 - **Keep startup context lean:** Only the Wave 1 core files
   (`core-principles.md`, `decisions.md`, and `board.md`) are always loaded at
   startup via `AGENTS.md`.
-- Other cross-repo standards synced in `.agents/common/` -
+- Other cross-repo standards synced in `.agents/common/` —
   `delegation-and-slices.md`, `metrics-and-loops.md`,
-  `instructions-structure.md`, and harness guides - are routed on demand when
+  `instructions-structure.md`, and harness guides — are routed on demand when
   relevant (aligning with `common/README.md`).
 - **Never fork locally.** If a common rule needs clarification or a new
   cross-repo lesson emerges, propose the improvement upstream via a PR to
   `johnshew/agent-standards` and pull it back with `sync_common.py`.
 
-### Tier 2 - Project rules (`AGENTS.md`)
+### Tier 2 — Project rules (`AGENTS.md`)
 
 - Thin, always-loaded entry point targeting **~100–150 lines max**.
 - Links the always-loaded Tier 1 core files (`core-principles.md`,
@@ -43,7 +43,7 @@ organizing every rule into one of three explicit tiers.
 - **Never duplicate Tier 1 prose.** When vendoring or updating a Tier 1 file,
   delete any overlapping local text in `AGENTS.md` in the same change.
 
-### Tier 3 - Optional helpful runbooks & role guides (`.agents/*.md`, `.agents/runbooks/`, or `docs/runbooks/`)
+### Tier 3 — Optional helpful runbooks & role guides (`.agents/*.md`, `.agents/runbooks/`, or `docs/runbooks/`)
 
 - **Existing `.agents/*.md` role guides:** Repo-specific operating,
   coordinator, and role guides in `.agents/*.md` are **Tier 3** (loaded on
@@ -52,7 +52,7 @@ organizing every rule into one of three explicit tiers.
 - Holds task-specific, on-demand procedures (for example release checklists,
   incident recovery, soak playbooks, and migrations).
 - Loaded only when triggered by a matching task via the `AGENTS.md` routing
-  table - never pasted into the always-loaded entry point.
+  table — never pasted into the always-loaded entry point.
 - **Freshness metadata:** Include a `last-verified` date (such as `ms.date`
   or `last-verified: YYYY-MM-DD`) in each runbook so stale procedures are
   easy to spot, re-verify, or prune.
@@ -99,5 +99,5 @@ python .agents/tools/sync_common.py --manifest .agents/common/UPSTREAM.json
 - `MODIFIED` and `MISSING` **fail closed** (indicating a local fork or
   damaged vendored file) and should fail checks/CI until reconciled.
 - `UPSTREAM_AHEAD` is a **warning** in coordinator checks with a sync-by date
-  from the upstream announcement - **do not fail repo CI on `UPSTREAM_AHEAD`**
+  from the upstream announcement — **do not fail repo CI on `UPSTREAM_AHEAD`**
   so upstream updates never break unrelated repository builds.

@@ -31,10 +31,13 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 HEADER_RE = re.compile(
-    r"^\[[a-z0-9][a-z0-9_-]*\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+host-[a-z0-9-]+(?:\s+\|\s+s-[a-f0-9]{8})?\]"
+    r"^\[[a-z0-9][a-z0-9_-]*\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+host-[a-f0-9]{8}(?:\s+\|\s+s-[a-f0-9]{8})?\]"
 )
 SESSION_HEADER_RE = re.compile(
-    r"^\[[a-z0-9][a-z0-9_-]*\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+host-[a-z0-9-]+\s+\|\s+s-[a-f0-9]{8}\]"
+    r"^\[[a-z0-9][a-z0-9_-]*\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+host-[a-f0-9]{8}\s+\|\s+s-[a-f0-9]{8}\]"
+)
+HEADER_HOST_TAG_RE = re.compile(
+    r"^\[[a-z0-9][a-z0-9_-]*\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+(host-[a-f0-9]{8})(?:\s*[\]|])"
 )
 LABEL_RE = re.compile(
     r"^\[[^\]]+\]\s+(?:[A-Z]+\s+)?([a-z][a-z0-9_-]*)-(\d+)\b"
@@ -70,6 +73,8 @@ def check_post(
     max_quote_chars: int = 40,
     require_header: bool = True,
     require_session: bool = False,
+    allow_host_mismatch: bool = False,
+    expected_host_tag: str | None = None,
 ) -> list[str]:
     """Return a list of violation descriptions; empty list means clean."""
     violations: list[str] = []
@@ -83,13 +88,30 @@ def check_post(
         header_re = SESSION_HEADER_RE if require_session else HEADER_RE
         if not header_re.match(first_line):
             expected = (
-                "`[<role> @ <harness> | host-<id> | s-<8hex>] ...`"
+                "`[<role> @ <harness> | host-<8hex> | s-<8hex>] ...`"
                 if require_session
-                else "`[<role> @ <harness> | host-<id> (| s-<8hex>)] ...`"
+                else "`[<role> @ <harness> | host-<8hex> (| s-<8hex>)] ...`"
             )
             violations.append(
                 f"Missing or malformed board header on line 1 (expected {expected})."
             )
+
+    if not allow_host_mismatch:
+        host_match = HEADER_HOST_TAG_RE.match(first_line)
+        if host_match:
+            header_host = host_match.group(1)
+            local_host = (
+                expected_host_tag
+                if expected_host_tag is not None
+                else compute_host_tag()
+            )
+            if header_host != local_host:
+                violations.append(
+                    f"Host tag mismatch on line 1: header has '{header_host}', "
+                    f"but this machine's --host-tag is '{local_host}'. "
+                    "Run `python .agents/tools/board_post_check.py --host-tag` "
+                    "instead of copying a host tag from another post."
+                )
 
     for idx, line in enumerate(lines, start=1):
         if WINDOWS_ABS_PATH_RE.search(line):
@@ -216,9 +238,37 @@ def check_and_claim_label(
         return []
 
 
-def fetch_issue_labels(issue_ref: str) -> set[str]:
+DEFAULT_GH_USER = "johnshew"
+
+
+def _resolve_gh_token(gh_user: str | None) -> str | None:
+    """Resolve a per-process token without changing global GitHub authentication."""
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        return token.strip()
+    if not gh_user:
+        return None
+    proc = subprocess.run(
+        ["gh", "auth", "token", "--hostname", "github.com", "--user", gh_user],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        detail = (proc.stderr or proc.stdout).strip().splitlines()
+        message = detail[-1] if detail else f"exit {proc.returncode}"
+        raise RuntimeError(f"gh auth token failed for {gh_user}: {message}")
+    return proc.stdout.strip()
+
+
+def fetch_issue_labels(issue_ref: str, *, gh_user: str | None = DEFAULT_GH_USER) -> set[str]:
     """Fetch existing `<role>-<N>` labels from a GitHub issue (`owner/repo#num`)."""
     repo_part, num_part = issue_ref.split("#", 1)
+    token = _resolve_gh_token(gh_user)
+    env = {**os.environ, "GH_TOKEN": token} if token else None
     proc = subprocess.run(
         [
             "gh",
@@ -230,7 +280,10 @@ def fetch_issue_labels(issue_ref: str) -> set[str]:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        env=env,
         check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"gh api failed ({proc.returncode})")
@@ -247,14 +300,18 @@ def check_live_duplicate(
     issue_ref: str,
     *,
     fetcher: Callable[[str], set[str]] | None = None,
+    gh_user: str | None = DEFAULT_GH_USER,
 ) -> list[str]:
     """Fail closed if the post's `<role>-<N>` label already exists on `issue_ref`."""
     label = extract_label(text)
     if label is None:
         return []
     tag = f"{label[0]}-{label[1]}"
-    fetch_fn = fetcher if fetcher is not None else fetch_issue_labels
-    existing = fetch_fn(issue_ref)
+    existing = (
+        fetcher(issue_ref)
+        if fetcher is not None
+        else fetch_issue_labels(issue_ref, gh_user=gh_user)
+    )
     if tag in existing:
         return [f"Duplicate label '{tag}' already exists on {issue_ref}."]
     return []
@@ -275,8 +332,14 @@ def generate_session_tag() -> str:
     return f"s-{secrets.token_hex(4)}"
 
 
-def get_or_create_session_tag(state_file: Path | None = None) -> str:
-    """Return `session_tag` from `state_file` if present, else generate and persist one."""
+def get_or_create_session_tag(
+    state_file: Path | None = None, force_new: bool = False
+) -> str:
+    """Return `session_tag` from `state_file` if present, else generate and persist one.
+
+    When `force_new` is True, always mint a fresh tag different from any stored
+    value and persist it to `state_file`.
+    """
     if state_file is None:
         return generate_session_tag()
     with _seq_lock(state_file):
@@ -289,9 +352,16 @@ def get_or_create_session_tag(state_file: Path | None = None) -> str:
             except (OSError, json.JSONDecodeError):
                 data = {}
         existing = data.get("session_tag")
-        if isinstance(existing, str) and SESSION_TAG_RE.match(existing.strip()):
-            return existing.strip().lower()
+        prior = (
+            existing.strip().lower()
+            if isinstance(existing, str) and SESSION_TAG_RE.match(existing.strip())
+            else None
+        )
+        if not force_new and prior is not None:
+            return prior
         tag = generate_session_tag()
+        while tag == prior:
+            tag = generate_session_tag()
         data["session_tag"] = tag
         state_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = state_file.with_suffix(state_file.suffix + ".tmp")
@@ -305,12 +375,17 @@ def highest_role_label_on_issue(
     issue_ref: str,
     *,
     fetcher: Callable[[str], set[str]] | None = None,
+    gh_user: str | None = DEFAULT_GH_USER,
 ) -> int:
     """Return the highest `<role>-<N>` number seen on `issue_ref` (or 0)."""
     prefix = f"{role}-"
     highest = 0
-    fetch_fn = fetcher if fetcher is not None else fetch_issue_labels
-    for tag in fetch_fn(issue_ref):
+    existing = (
+        fetcher(issue_ref)
+        if fetcher is not None
+        else fetch_issue_labels(issue_ref, gh_user=gh_user)
+    )
+    for tag in existing:
         if tag.startswith(prefix):
             tail = tag[len(prefix) :]
             if tail.isdigit():
@@ -347,6 +422,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional state JSON file for --session-tag to read or persist `session_tag`.",
     )
     parser.add_argument(
+        "--new",
+        action="store_true",
+        help="With --session-tag, always mint and persist a fresh `s-<8hex>` even if --state already has one.",
+    )
+    parser.add_argument(
         "--min-next",
         type=int,
         default=1,
@@ -370,6 +450,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional GitHub issue (`owner/repo#num`) to check for duplicate labels live.",
     )
     parser.add_argument(
+        "--gh-user",
+        default=DEFAULT_GH_USER,
+        help="GitHub account for a per-process token (default: johnshew); never switches global auth.",
+    )
+    parser.add_argument(
         "--max-bullets",
         type=int,
         default=5,
@@ -391,6 +476,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Require the `| s-<8hex>` session tag in the line-1 header.",
     )
+    parser.add_argument(
+        "--allow-host-mismatch",
+        action="store_true",
+        help="Allow a header `host-<8hex>` tag that differs from this machine's --host-tag (for cross-host dry-runs or historical posts).",
+    )
     args = parser.parse_args(argv)
 
     if args.host_tag:
@@ -398,7 +488,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.session_tag:
-        print(get_or_create_session_tag(args.state))
+        print(get_or_create_session_tag(args.state, force_new=args.new))
         return 0
 
     if args.next_label is not None:
@@ -408,7 +498,9 @@ def main(argv: list[str] | None = None) -> int:
         min_next = args.min_next
         if args.check_issue is not None:
             try:
-                highest = highest_role_label_on_issue(args.next_label, args.check_issue)
+                highest = highest_role_label_on_issue(
+                    args.next_label, args.check_issue, gh_user=args.gh_user
+                )
             except Exception as exc:  # noqa: BLE001
                 print(
                     f"BLOCKED: Failed live label check on {args.check_issue}: {exc}",
@@ -432,10 +524,13 @@ def main(argv: list[str] | None = None) -> int:
         max_quote_chars=args.max_quote_chars,
         require_header=not args.no_header_check,
         require_session=args.require_session,
+        allow_host_mismatch=args.allow_host_mismatch,
     )
     if args.check_issue is not None:
         try:
-            violations.extend(check_live_duplicate(text, args.check_issue))
+            violations.extend(
+                check_live_duplicate(text, args.check_issue, gh_user=args.gh_user)
+            )
         except Exception as exc:  # noqa: BLE001
             violations.append(f"Failed live duplicate check on {args.check_issue}: {exc}")
     if args.seq_file is not None:

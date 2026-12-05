@@ -27,7 +27,7 @@ ms.date: 2026-12-05
 - Keep root `AGENTS.md` slim (target <=150 lines) as a routing index, not a
   growing history log.
 - **Twice-triggered rule:** Any failure mode or lesson that recurs twice must
-  be promoted from prose into a deterministic check, script, or hook - and
+  be promoted from prose into a deterministic check, script, or hook — and
   the redundant prose rule removed.
 
 ## 4. Standardized Human-Reserved List
@@ -49,7 +49,7 @@ globally:
 
 **Preparing an unsent draft is NOT reserved:** staging an unsent email draft,
 drafting a PR description, or writing a local proposal is allowed unless a
-local repo explicitly forbids it - sending, publishing, or deleting is what
+local repo explicitly forbids it — sending, publishing, or deleting is what
 is reserved.
 
 ## 5. Reversible internal work & escalation
