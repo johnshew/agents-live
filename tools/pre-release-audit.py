@@ -102,6 +102,7 @@ SAFE_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"Path\.home\(\)"),  # Python dynamic home resolution
     re.compile(r"/home/user/"),  # Generic doc example paths
     re.compile(r"/home/you/"),  # Generic doc example paths
+    re.compile(r"/Users/example/"),  # Generic doc example paths
     re.compile(r"alice@|bob@|jane@"),  # Common doc example names
 ]
 

@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Fail-closed content-free linter for johnshew/life#419 collaboration-board posts.
+
+Checks a draft post before publication so local paths, email addresses,
+credentials/tokens, long quoted source text (>40 chars), or oversized bullet
+lists cannot accidentally leak onto the shared board.
+
+Usage:
+    python board_post_check.py --file draft.md
+    python board_post_check.py --text "[cos @ copilot | host-6710b81e] ..."
+    cat draft.md | python board_post_check.py
+
+Exit codes:
+    0  Post passed all checks.
+    2  One or more violations found (fail closed — do not post).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable, Iterator
+
+HEADER_RE = re.compile(
+    r"^\[[a-z0-9][a-z0-9_-]*\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+host-[a-z0-9-]+\]"
+)
+LABEL_RE = re.compile(
+    r"^\[[^\]]+\]\s+(?:[A-Z]+\s+)?([a-z][a-z0-9_-]*)-(\d+)\b"
+)
+WINDOWS_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s`\"'<>|]+")
+UNIX_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/])/(?:Users|home|var|etc|tmp|mnt|opt|root)/[^\s`\"'<>|]+"
+)
+EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+)
+SECRET_PATTERNS = [
+    ("GitHub token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
+    ("GitHub PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("API key prefix", re.compile(r"\b(?:sk|pk)_(?:live|test|proj|ant)_[A-Za-z0-9_-]{16,}\b")),
+    ("Bearer token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b")),
+    ("Private key block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    (
+        "Credential assignment",
+        re.compile(
+            r"(?i)\b(?:client_secret|api_key|access_token|refresh_token|password)\s*[:=]\s*\S+"
+        ),
+    ),
+]
+DOUBLE_QUOTED_RE = re.compile(r'"([^"\n]{41,})"')
+BULLET_RE = re.compile(r"^\s*[-*]\s+\S")
+
+
+def check_post(
+    text: str,
+    *,
+    max_bullets: int = 5,
+    max_quote_chars: int = 40,
+    require_header: bool = True,
+) -> list[str]:
+    """Return a list of violation descriptions; empty list means clean."""
+    violations: list[str] = []
+    stripped = text.strip()
+    if not stripped:
+        return ["Empty post body."]
+
+    lines = stripped.splitlines()
+    first_line = lines[0].strip()
+    if require_header and not HEADER_RE.match(first_line):
+        violations.append(
+            "Missing or malformed board header on line 1 "
+            "(expected `[<role> @ <harness> | host-<id>] ...`)."
+        )
+
+    for idx, line in enumerate(lines, start=1):
+        if WINDOWS_ABS_PATH_RE.search(line):
+            violations.append(f"Line {idx}: contains Windows absolute local path.")
+        if UNIX_ABS_PATH_RE.search(line):
+            violations.append(f"Line {idx}: contains Unix absolute local path.")
+        if EMAIL_RE.search(line):
+            violations.append(f"Line {idx}: contains an email address.")
+        for label, pattern in SECRET_PATTERNS:
+            if pattern.search(line):
+                violations.append(f"Line {idx}: possible secret detected ({label}).")
+        if line.lstrip().startswith(">"):
+            quoted = line.lstrip()[1:].strip()
+            if len(quoted) > max_quote_chars:
+                violations.append(
+                    f"Line {idx}: blockquote exceeds {max_quote_chars} chars "
+                    f"({len(quoted)} chars; do not quote raw source text)."
+                )
+        for match in DOUBLE_QUOTED_RE.finditer(line):
+            if len(match.group(1)) > max_quote_chars:
+                violations.append(
+                    f"Line {idx}: quoted string exceeds {max_quote_chars} chars "
+                    f"({len(match.group(1))} chars; do not quote raw source text)."
+                )
+
+    bullet_count = sum(1 for line in lines if BULLET_RE.match(line))
+    if max_bullets >= 0 and bullet_count > max_bullets:
+        violations.append(
+            f"Too many bullets: {bullet_count} (board limit is {max_bullets})."
+        )
+
+    return violations
+
+
+def extract_label(text: str) -> tuple[str, int] | None:
+    """Extract `(role, number)` from line 1, e.g. `cos-14` -> `('cos', 14)`."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+    first_line = stripped.splitlines()[0].strip()
+    match = LABEL_RE.match(first_line)
+    if not match:
+        return None
+    return match.group(1), int(match.group(2))
+
+
+@contextlib.contextmanager
+def _seq_lock(seq_file: Path) -> Iterator[None]:
+    """Acquire an exclusive OS file lock beside `seq_file`."""
+    seq_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = seq_file.with_suffix(seq_file.suffix + ".lock")
+    fh = open(lock_path, "a+b")
+    try:
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def _load_seq(seq_file: Path) -> dict[str, int]:
+    if not seq_file.exists():
+        return {}
+    data = json.loads(seq_file.read_text(encoding="utf-8"))
+    return {str(k): int(v) for k, v in data.items()}
+
+
+def _save_seq(seq_file: Path, data: dict[str, int]) -> None:
+    tmp = seq_file.with_suffix(seq_file.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(seq_file)
+
+
+def allocate_next_label(role: str, seq_file: Path, *, min_next: int = 1) -> str:
+    """Atomically reserve and return the next free `<role>-<N>` label."""
+    with _seq_lock(seq_file):
+        data = _load_seq(seq_file)
+        next_num = max(data.get(role, 0) + 1, min_next)
+        data[role] = next_num
+        _save_seq(seq_file, data)
+        return f"{role}-{next_num}"
+
+
+def check_and_claim_label(
+    text: str,
+    seq_file: Path,
+    *,
+    claim: bool = False,
+) -> list[str]:
+    """Fail closed if the post's `<role>-<N>` label was already used locally."""
+    label = extract_label(text)
+    if label is None:
+        return []
+    role, num = label
+    with _seq_lock(seq_file):
+        data = _load_seq(seq_file)
+        last = data.get(role, 0)
+        if num <= last:
+            return [
+                f"Duplicate or already-allocated label '{role}-{num}' "
+                f"(last used is '{role}-{last}'; next free is '{role}-{last + 1}')."
+            ]
+        if claim:
+            data[role] = num
+            _save_seq(seq_file, data)
+        return []
+
+
+def fetch_issue_labels(issue_ref: str) -> set[str]:
+    """Fetch existing `<role>-<N>` labels from a GitHub issue (`owner/repo#num`)."""
+    repo_part, num_part = issue_ref.split("#", 1)
+    proc = subprocess.run(
+        [
+            "gh",
+            "api",
+            f"repos/{repo_part}/issues/{num_part}/comments?per_page=100",
+            "--paginate",
+            "--jq",
+            ".[].body",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or f"gh api failed ({proc.returncode})")
+    found: set[str] = set()
+    for line in proc.stdout.splitlines():
+        label = extract_label(line)
+        if label is not None:
+            found.add(f"{label[0]}-{label[1]}")
+    return found
+
+
+def check_live_duplicate(
+    text: str,
+    issue_ref: str,
+    *,
+    fetcher: Callable[[str], set[str]] = fetch_issue_labels,
+) -> list[str]:
+    """Fail closed if the post's `<role>-<N>` label already exists on `issue_ref`."""
+    label = extract_label(text)
+    if label is None:
+        return []
+    tag = f"{label[0]}-{label[1]}"
+    existing = fetcher(issue_ref)
+    if tag in existing:
+        return [f"Duplicate label '{tag}' already exists on {issue_ref}."]
+    return []
+
+
+def compute_host_tag(hostname: str | None = None) -> str:
+    """Return a deterministic anonymized host tag (`host-<8hex>`)."""
+    raw = (hostname if hostname is not None else socket.gethostname()).strip().lower()
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    return f"host-{digest}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Fail-closed content-free & duplicate-label linter for #419 board posts."
+    )
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--file", type=Path, help="Path to draft Markdown file.")
+    source.add_argument("--text", type=str, help="Draft post text directly.")
+    source.add_argument(
+        "--next-label",
+        type=str,
+        help="Atomically allocate and print the next `<role>-<N>` label using --seq-file.",
+    )
+    source.add_argument(
+        "--host-tag",
+        action="store_true",
+        help="Print this machine's anonymized `host-<8hex>` tag and exit.",
+    )
+    parser.add_argument(
+        "--min-next",
+        type=int,
+        default=1,
+        help="Minimum number when allocating via --next-label (default: 1).",
+    )
+    parser.add_argument(
+        "--seq-file",
+        type=Path,
+        default=None,
+        help="Local JSON sequence file for atomic duplicate-label prevention.",
+    )
+    parser.add_argument(
+        "--claim",
+        action="store_true",
+        help="When linting with --seq-file, atomically claim the post's label if all checks pass.",
+    )
+    parser.add_argument(
+        "--check-issue",
+        type=str,
+        default=None,
+        help="Optional GitHub issue (`owner/repo#num`) to check for duplicate labels live.",
+    )
+    parser.add_argument(
+        "--max-bullets",
+        type=int,
+        default=5,
+        help="Maximum allowed top-level/indented bullets (default: 5; -1 disables).",
+    )
+    parser.add_argument(
+        "--max-quote-chars",
+        type=int,
+        default=40,
+        help="Maximum allowed quoted span length in chars (default: 40).",
+    )
+    parser.add_argument(
+        "--no-header-check",
+        action="store_true",
+        help="Skip validating the `[<role> @ <harness> | host-<id>]` header.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.host_tag:
+        print(compute_host_tag())
+        return 0
+
+    if args.next_label is not None:
+        if args.seq_file is None:
+            print("BLOCKED: --next-label requires --seq-file.", file=sys.stderr)
+            return 2
+        print(allocate_next_label(args.next_label, args.seq_file, min_next=args.min_next))
+        return 0
+
+    if args.file is not None:
+        text = args.file.read_text(encoding="utf-8")
+    elif args.text is not None:
+        text = args.text
+    else:
+        text = sys.stdin.read()
+
+    violations = check_post(
+        text,
+        max_bullets=args.max_bullets,
+        max_quote_chars=args.max_quote_chars,
+        require_header=not args.no_header_check,
+    )
+    if args.check_issue is not None:
+        try:
+            violations.extend(check_live_duplicate(text, args.check_issue))
+        except Exception as exc:  # noqa: BLE001
+            violations.append(f"Failed live duplicate check on {args.check_issue}: {exc}")
+    if args.seq_file is not None:
+        # Only claim the label if content and live checks already passed.
+        violations.extend(
+            check_and_claim_label(text, args.seq_file, claim=args.claim and not violations)
+        )
+    if violations:
+        for item in violations:
+            print(f"BLOCKED: {item}", file=sys.stderr)
+        return 2
+    print("OK: post passed content-free checks.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -138,6 +138,7 @@ prevail; CDL/GLP add no write, integration, release or deployment authority.
 | When you are... | Read first |
 |---|---|
 | Selecting a subagent model | [.agents/subagent-models.md](.agents/subagent-models.md) |
+| Following shared operating principles or posting to the collab board | [.agents/common/core-principles.md](.agents/common/core-principles.md) and [.agents/common/board.md](.agents/common/board.md) |
 | Asking the developer to decide | [.agents/decisions.md](.agents/decisions.md) |
 | Coordinating delegates or child sessions | [.agents/development.md](.agents/development.md#orchestrating-delegates-and-child-sessions) |
 | Changing code, running tests, or building | [.agents/development.md](.agents/development.md) |

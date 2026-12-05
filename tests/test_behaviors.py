@@ -13815,6 +13815,104 @@ class TestCoordinatorCheck(unittest.TestCase):
             self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["findings"]["x"]["band"],
                              "unknown")
 
+    def test_corrupt_state_lock_contention_and_board_liveness(self) -> None:
+        tool = self.tool
+        main = tool["main"]
+        main.__globals__["collect"] = lambda *_args: ([], [], {}, False)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "state.json"
+            state.write_text("{not valid json", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(["--state", str(state)]), 2)
+            self.assertIn("UNKNOWN state file unreadable or corrupt", out.getvalue())
+            self.assertEqual(
+                json.loads(state.read_text(encoding="utf-8"))["findings"]["state"]["band"],
+                "unknown",
+            )
+
+            lock_path = state.with_suffix(".json.lock")
+            lock_path.write_text("99999\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as locked_out:
+                self.assertEqual(main(["--state", str(state)]), 2)
+            self.assertIn("state lock held", locked_out.getvalue())
+            lock_path.unlink()
+
+            board_state = root / "board.json"
+            check_board = tool["check_board_watch"]
+            self.assertIsNone(check_board(board_state, self.now, 600, required=False))
+            self.assertEqual(check_board(board_state, self.now, 600, required=True).band, "concern")
+            board_state.write_text(json.dumps({"last_check_utc": "2026-11-22T11:55:00Z"}), encoding="utf-8")
+            self.assertEqual(check_board(board_state, self.now, 600).band, "ok")
+            board_state.write_text(json.dumps({"last_check_utc": "2026-11-22T11:40:00Z"}), encoding="utf-8")
+            stale = check_board(board_state, self.now, 600)
+            self.assertEqual(stale.band, "concern")
+            self.assertIn("STALE board watcher", stale.text)
+
+    def test_collect_exercises_real_git_repo_and_worktree(self) -> None:
+        tool = self.tool
+        collect = tool["collect"]
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            remote = base / "origin.git"
+            primary = base / "repo"
+            wt = base / "wt-feature"
+            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(remote), str(primary)], check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "-b", "main"], cwd=primary, check=True, capture_output=True)
+            (primary / "README.md").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=primary, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=primary, env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=primary, check=True, capture_output=True)
+            first_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=primary, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            subprocess.run(["git", "worktree", "add", "-b", "feat/x", str(wt), "origin/main"],
+                           cwd=primary, check=True, capture_output=True)
+            (wt / "note.txt").write_text("wip\n", encoding="utf-8")
+            subprocess.run(["git", "add", "note.txt"], cwd=wt, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "wip"], cwd=wt, env=git_env, check=True, capture_output=True)
+
+            # Advance origin/main so MAIN-NEW and primary-behind are both detected.
+            (primary / "README.md").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=primary, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "second"], cwd=primary, env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "push", "origin", "main"], cwd=primary, check=True, capture_output=True)
+            subprocess.run(["git", "reset", "--hard", first_sha], cwd=primary, check=True, capture_output=True)
+
+            g = collect.__globals__
+            saved = {k: g[k] for k in ("ROOT", "open_prs", "registered_repos", "run")}
+            orig_run = saved["run"]
+            try:
+                g["ROOT"] = primary
+                g["open_prs"] = lambda: []
+                g["registered_repos"] = lambda: []
+                g["run"] = lambda args, cwd=primary, timeout=45: (
+                    "agents-live 6.9.5" if args[:2] == ["agents-live", "--version"]
+                    else orig_run(args, cwd=cwd, timeout=timeout)
+                )
+                findings, events, extra, failed = collect(
+                    {"main": first_sha}, datetime.now(timezone.utc), timedelta(minutes=20), lambda s: s
+                )
+            finally:
+                g.update(saved)
+
+            self.assertFalse(failed)
+            self.assertTrue(any(e.startswith("MAIN-NEW 1 commit(s)") for e in events), events)
+            by_key = {f.key: f for f in findings}
+            self.assertEqual(by_key["primary"].band, "concern")
+            self.assertIn("behind origin/main", by_key["primary"].text)
+            self.assertEqual(by_key["worktree:wt-feature"].band, "concern")
+            self.assertIn("UNPUBLISHED", by_key["worktree:wt-feature"].text)
+            self.assertNotEqual(extra["main"], first_sha)
+
 
 class TestSteeringHook(unittest.TestCase):
     """The repository hooks that keep the CDL steering line from being skipped."""

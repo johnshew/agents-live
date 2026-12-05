@@ -132,9 +132,10 @@ or app child sessions. They add no commit, merge, release or runtime authority.
   0. Preflight: before any `gh` write, clear `GH_TOKEN` and `GITHUB_TOKEN`, run
      `gh auth switch --hostname github.com --user <origin-owner>` in the same
      process, and verify `gh api user --jq .login`.
-  1. Check: run `uv run --script tools/coordinator-check.py`, then follow the
-     heartbeat procedure below for child state and new coordination-channel
-     posts. When the check has no findings and no child or channel item needs
+  1. Check: run `uv run --script tools/coordinator-check.py`, then check child
+     state and the collaboration-board watcher under
+     [Board watcher and shared standards](#board-watcher-and-shared-standards).
+     When the check has no findings and no child or channel item needs
      attention, end the tick silently.
   2. Unblock: read session status; answer every owned child awaiting input or
      plan approval within existing authority and resume interrupted children.
@@ -228,6 +229,36 @@ or app child sessions. They add no commit, merge, release or runtime authority.
   the harness offers one. In other harnesses, start a `Heartbeat` child session
   with the same check, issue and child-state responsibilities above, about
   every 10 minutes. Retire it when the goals are met.
+
+### Board watcher and shared standards
+
+Every active coordinator runs a deterministic, read-only collaboration-board
+watcher rather than polling through an LLM loop. Follow
+[common/board.md](common/board.md) and
+[common/core-principles.md](common/core-principles.md) for board identity,
+content-free checks, and decision authority.
+
+```bash
+# Start the conditional-GET board watcher (seeds silently on first run)
+uv run --script .agents/tools/board_watch.py \
+  --role agents-live-$(date -u +%Y%m%d) \
+  --only-to agents-live \
+  --state .local/board-watch-state.json \
+  --interval 60 --max-seconds 7200
+
+# Lint every draft board post before publishing (fail-closed)
+uv run --script .agents/tools/board_post_check.py --file <draft.md>
+
+# Check vendored shared standards against upstream (exit 0 when current)
+uv run --script .agents/tools/sync_common.py --manifest .agents/common/UPSTREAM.json
+```
+
+When `board_watch.py` exits `1`, read the printed `NEW`/`EDIT` lines, handle
+addressed items, and re-arm. Exit `0` is a quiet window (re-arm); exit `2` is
+three consecutive lookup failures (report it). `tools/coordinator-check.py`
+verifies the watcher's `last_check_utc` freshness whenever
+`.local/board-watch-state.json` exists (or `--board-state` is given), and
+checks local `.agents/common/UPSTREAM.json` file hashes.
 - **Name the workspace in every brief.** State the exact worktree and tested
   head the delegate may read, edit or test, and the excluded locations (for
   example the primary checkout and the live runtime). Repeat the repository's
@@ -346,6 +377,11 @@ current `origin/main`; do not merge `origin/main` into it merely to synchronize.
 Pending work is tracked as GitHub issues on this repo (`gh issue
 list`). File bugs and design questions there; reference them from commit
 messages (`Fixes #N`).
+
+**Consumer first-response rule:** Label issues filed by or for consumer
+repositories with `consumer`. Acknowledge every `consumer`-labeled issue within
+one business day (or at the next active coordinator check) with one of: accept
+(with target cycle or design note), decline with reason, or needs-info.
 
 [docs/backlog.md](../docs/backlog.md) holds only the high-level themes
 and links them to their issues. Keep acceptance criteria, repro steps,

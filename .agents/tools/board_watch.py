@@ -1,0 +1,585 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Deterministic, conditional-GET watcher for the agent collaboration board.
+
+Usage:
+  python .agents/tools/board_watch.py
+      [--repo johnshew/life] [--issue 419] [--gh-user johnshew]
+      [--state .local/board-watch-state.json]
+      [--ignore-prefix "[cos"]... [--role NAME]... [--only-to NAME]...
+      [--interval 60] [--max-seconds 3600] [--once] [--seed-id N]
+
+Design:
+  - Acquires a non-blocking exclusive OS file lock (<state>.lock) before any
+    sleep so duplicate watcher processes exit immediately (code 0, empty
+    stdout) instead of stacking timers.
+  - Polls GitHub REST API directly with ``If-None-Match: <ETag>`` and
+    ``since=<ISO_UTC>`` so unchanged polls return ``304 Not Modified`` (zero
+    GitHub rate-limit cost, zero payload bytes, zero LLM tokens).
+  - Ignores self-authored comments matching any ``--ignore-prefix`` while still
+    advancing the persisted watermark.
+  - ``--role NAME`` (repeatable) adds the ignore prefixes ``[NAME `` and
+    ``[NAME @`` (case-insensitive). Defaults apply only when neither
+    ``--ignore-prefix`` nor ``--role`` is given.
+  - ``--only-to NAME`` (repeatable) reports a non-self post only when its first
+    line has a ``(TO: ...)`` group naming ALL or one of the NAMEs, has `` ASK ``
+    as post type, or has no ``(TO:`` group at all. Filtered posts still advance
+    the watermark.
+  - Comments edited in place are reported as ``EDIT <id> <updated_at> <first_line>``.
+    A bounded map of comment id -> updated_at is kept in the state file
+    (``seen_updates``); legacy state without it only reports comments whose
+    updated_at is strictly newer than the state ``since``.
+  - Liveness: every successful poll writes ``last_check_utc``; every poll that
+    returned content (not 304) also writes ``last_non_304_utc``. Run
+    ``--check-liveness [--max-age 600]`` from the coordinator check: it reads
+    the state file only and prints one ``STALE`` line (exit 1) when the
+    watcher has died, hung or was never re-armed.
+  - Exits immediately with code 1 and compact content-free lines
+    (``BOARD <id> <created_at> <first_line>``) when new external comments
+    arrive; exits 0 with empty stdout on quiet completion; exits 2 after 3
+    consecutive lookup failures without advancing the comment watermark.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_REPO = "johnshew/life"
+DEFAULT_ISSUE = 419
+DEFAULT_GH_USER = "johnshew"
+DEFAULT_STATE = ROOT / ".local" / "board-watch-state.json"
+DEFAULT_IGNORE_PREFIXES = ("[cos ", "[cos-coord ")
+MIN_INTERVAL_SECONDS = 15
+MAX_WINDOW_SECONDS = 7200
+REQUEST_TIMEOUT_SECONDS = 20
+MAX_CONSECUTIVE_ERRORS = 3
+MAX_SEEN_UPDATES = 300
+
+_ABS_PATH_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s'"`<>]*|(?<!:)\\\\[^\s'"`<>]+"""
+)
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    status: int
+    etag: str | None
+    comments: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class BoardPost:
+    comment_id: int
+    created_at: str  # for kind == "EDIT" this holds updated_at
+    first_line: str
+    kind: str = "BOARD"
+
+
+def utc_now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sanitize_first_line(body: str, limit: int = 200) -> str:
+    first = body.splitlines()[0] if body else ""
+    cleaned = "".join(ch for ch in first if ch.isprintable()).strip()
+    cleaned = _ABS_PATH_RE.sub("[path]", cleaned)
+    return cleaned[:limit]
+
+
+def is_ignored(first_line: str, prefixes: tuple[str, ...]) -> bool:
+    lowered = first_line.lstrip("` ").lower()
+    return any(lowered.startswith(prefix.lower()) for prefix in prefixes)
+
+
+def build_ignore_prefixes(
+    ignore_prefixes: list[str] | None, roles: list[str] | None
+) -> tuple[str, ...]:
+    if not ignore_prefixes and not roles:
+        return DEFAULT_IGNORE_PREFIXES
+    out: list[str] = list(ignore_prefixes or [])
+    for role in roles or []:
+        name = role.strip()
+        if name:
+            out.extend([f"[{name} ", f"[{name} @"])
+    return tuple(out)
+
+
+_TO_GROUP_RE = re.compile(r"\(\s*TO:\s*([^)]*)\)", re.IGNORECASE)
+_TO_SPLIT_RE = re.compile(r"[,;&/]|\band\b", re.IGNORECASE)
+
+
+def passes_addressee_filter(first_line: str, only_to: tuple[str, ...]) -> bool:
+    if not only_to:
+        return True
+    match = _TO_GROUP_RE.search(first_line)
+    if match is None:
+        return True  # unaddressed posts still wake
+    if " ASK " in first_line:
+        return True
+    wanted = {n.strip("` ").lower() for n in only_to if n.strip("` ")} | {"all"}
+    names = {
+        part.strip("` ").lower()
+        for part in _TO_SPLIT_RE.split(match.group(1))
+        if part.strip("` ")
+    }
+    return bool(names & wanted)
+
+
+class LockHeldError(RuntimeError):
+    """Raised when another board_watch process already holds the lock."""
+
+
+@contextmanager
+def exclusive_file_lock(lock_path: Path) -> Iterator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    locked = False
+    try:
+        if sys.platform == "win32":
+            handle.seek(0)
+            if handle.tell() == 0 and lock_path.stat().st_size == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                locked = True
+            except OSError as exc:
+                raise LockHeldError("board_watch lock already held") from exc
+        else:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError as exc:
+                raise LockHeldError("board_watch lock already held") from exc
+        yield
+    finally:
+        if locked:
+            try:
+                if sys.platform == "win32":
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+def resolve_gh_token(gh_user: str) -> str:
+    env_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if env_token:
+        return env_token.strip()
+    cmd = ["gh", "auth", "token"]
+    if gh_user:
+        cmd.extend(["--user", gh_user])
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        detail = (proc.stderr or proc.stdout).strip().splitlines()
+        msg = detail[-1] if detail else f"exit {proc.returncode}"
+        raise RuntimeError(f"gh auth token failed: {msg}")
+    return proc.stdout.strip()
+
+
+def fetch_comments_http(
+    repo: str,
+    issue: int,
+    token: str,
+    *,
+    since: str | None = None,
+    etag: str | None = None,
+    timeout: int = REQUEST_TIMEOUT_SECONDS,
+) -> FetchResult:
+    """Fetch issue comments with conditional GET (ETag) and optional since."""
+    params: dict[str, Any] = {"per_page": 100}
+    if since:
+        params["since"] = since
+    query = urllib.parse.urlencode(params)
+    url: str | None = f"https://api.github.com/repos/{repo}/issues/{issue}/comments?{query}"
+
+    all_comments: list[dict[str, Any]] = []
+    first_etag: str | None = etag
+    page_index = 0
+
+    while url:
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "cos-board-watch/1.0",
+        }
+        if page_index == 0 and etag:
+            headers["If-None-Match"] = etag
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if page_index == 0:
+                    first_etag = resp.headers.get("ETag")
+                payload = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(payload, list):
+                    raise ValueError("GitHub returned non-list comment payload")
+                all_comments.extend(payload)
+                url = _next_link(resp.headers.get("Link"))
+                page_index += 1
+        except urllib.error.HTTPError as exc:
+            if exc.code == 304 and page_index == 0:
+                return FetchResult(status=304, etag=etag, comments=[])
+            raise RuntimeError(f"GitHub HTTP {exc.code}") from None
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"GitHub request failed: {type(exc).__name__}") from None
+
+    return FetchResult(status=200, etag=first_etag, comments=all_comments)
+
+
+def _next_link(link_header: str | None) -> str | None:
+    if not link_header:
+        return None
+    for part in link_header.split(","):
+        match = re.match(r'\s*<([^>]+)>;\s*rel="next"', part.strip())
+        if match:
+            return match.group(1)
+    return None
+
+
+def load_state(state_path: Path) -> dict[str, Any]:
+    if not state_path.exists():
+        return {}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(state_path: Path, state: dict[str, Any]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_path.with_suffix(state_path.suffix + ".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(state_path)
+
+
+def evaluate_poll(
+    result: FetchResult,
+    state: dict[str, Any],
+    *,
+    ignore_prefixes: tuple[str, ...],
+    now_iso: str,
+    seed_id: int | None = None,
+    only_to: tuple[str, ...] = (),
+) -> tuple[list[BoardPost], dict[str, Any]]:
+    """Process one poll result and return (external_posts, next_state)."""
+    next_state = dict(state)
+    next_state["last_check_utc"] = now_iso
+    if result.status != 304:
+        # Proof the watcher can still see content, not only "not modified".
+        next_state["last_non_304_utc"] = now_iso
+
+    if result.status == 304:
+        return [], next_state
+
+    comments = sorted(
+        (c for c in result.comments if isinstance(c, dict) and isinstance(c.get("id"), int)),
+        key=lambda c: c["id"],
+    )
+    prev_id = seed_id if seed_id is not None else state.get("last_comment_id")
+    raw_seen = state.get("seen_updates")
+    seen: dict[str, str] = (
+        {str(k): str(v) for k, v in raw_seen.items()} if isinstance(raw_seen, dict) else {}
+    )
+
+    def stamp(c: dict[str, Any]) -> tuple[str, str]:
+        created = str(c.get("created_at") or "")
+        return created, str(c.get("updated_at") or created)
+
+    # First-ever run with no watermark: seed at the newest comment silently.
+    if prev_id is None:
+        if comments:
+            newest = comments[-1]
+            newest_since = newest.get("created_at") or now_iso
+            for c in comments:
+                _created, updated = stamp(c)
+                if updated:
+                    seen[str(c["id"])] = updated
+                    newest_since = max(newest_since, updated)
+            next_state["last_comment_id"] = newest["id"]
+            next_state["since"] = newest_since
+            next_state["seen_updates"] = _prune_seen(seen)
+            next_state["etag"] = None
+        else:
+            next_state["last_comment_id"] = 0
+            next_state["since"] = now_iso
+            next_state["etag"] = result.etag
+        return [], next_state
+
+    posts: list[BoardPost] = []
+    highest_id = int(prev_id)
+    old_since = state.get("since")
+    newest_since = old_since
+
+    for comment in comments:
+        cid = comment["id"]
+        created_at, updated_at = stamp(comment)
+        is_new = cid > int(prev_id)
+        edited = False
+        if is_new:
+            highest_id = max(highest_id, cid)
+        else:
+            recorded = seen.get(str(cid))
+            if recorded is not None:
+                edited = bool(updated_at) and updated_at > recorded
+            else:
+                edited = bool(old_since) and bool(updated_at) and updated_at > old_since
+        for ts in (created_at, updated_at):
+            if ts and (not newest_since or ts > newest_since):
+                newest_since = ts
+        if updated_at:
+            seen[str(cid)] = max(updated_at, seen.get(str(cid), ""))
+        if not (is_new or edited):
+            continue
+        first_line = sanitize_first_line(str(comment.get("body") or ""))
+        if is_ignored(first_line, ignore_prefixes):
+            continue
+        if not passes_addressee_filter(first_line, only_to):
+            continue
+        if is_new:
+            posts.append(BoardPost(comment_id=cid, created_at=created_at, first_line=first_line))
+        else:
+            posts.append(
+                BoardPost(comment_id=cid, created_at=updated_at, first_line=first_line, kind="EDIT")
+            )
+
+    # Never persist an ETag for an unbounded (no since=) query: page 1 of a
+    # long thread does not change when comments are appended, so the watcher
+    # would see 304 forever (seen with --seed-id on an empty state file).
+    if not newest_since:
+        newest_since = now_iso
+    since_changed = newest_since != old_since
+    next_state["last_comment_id"] = highest_id
+    if newest_since:
+        next_state["since"] = newest_since
+    next_state["seen_updates"] = _prune_seen(seen)
+    # Keep ETag only when the query URL (since=) did not change.
+    next_state["etag"] = None if since_changed else result.etag
+    return posts, next_state
+
+
+def _prune_seen(seen: dict[str, str]) -> dict[str, str]:
+    if len(seen) <= MAX_SEEN_UPDATES:
+        return seen
+    keep = sorted(seen.items(), key=lambda kv: (kv[1], int(kv[0]) if kv[0].isdigit() else 0))
+    return dict(keep[-MAX_SEEN_UPDATES:])
+
+
+def run_watcher(
+    *,
+    repo: str,
+    issue: int,
+    state_path: Path,
+    ignore_prefixes: tuple[str, ...],
+    interval: int,
+    max_seconds: int,
+    once: bool,
+    seed_id: int | None,
+    fetcher: Callable[..., FetchResult],
+    token_provider: Callable[[], str],
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+    now_fn: Callable[[], str] = utc_now,
+    out: Any = None,
+    only_to: tuple[str, ...] = (),
+) -> int:
+    stream = sys.stdout if out is None else out
+    lock_path = state_path.with_suffix(".lock")
+    try:
+        lock_cm = exclusive_file_lock(lock_path)
+        lock_cm.__enter__()
+    except LockHeldError:
+        return 0
+
+    try:
+        token = token_provider()
+        state = load_state(state_path)
+        deadline = clock_fn() + max_seconds
+        consecutive_errors = 0
+
+        while True:
+            try:
+                result = fetcher(
+                    repo,
+                    issue,
+                    token,
+                    since=state.get("since"),
+                    etag=state.get("etag"),
+                )
+                consecutive_errors = 0
+                posts, next_state = evaluate_poll(
+                    result,
+                    state,
+                    ignore_prefixes=ignore_prefixes,
+                    now_iso=now_fn(),
+                    seed_id=seed_id,
+                    only_to=only_to,
+                )
+                seed_id = None  # Only apply explicit seed on first poll.
+                if posts:
+                    for post in posts:
+                        print(
+                            f"{post.kind} {post.comment_id} {post.created_at} {post.first_line}",
+                            file=stream,
+                            flush=True,
+                        )
+                    save_state(state_path, next_state)
+                    return 1
+                state = next_state
+                save_state(state_path, state)
+            except Exception as exc:
+                consecutive_errors += 1
+                if once or consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                    print(
+                        f"ERROR board_watch {repo}#{issue}: {exc}",
+                        file=stream,
+                        flush=True,
+                    )
+                    return 2
+
+            if once:
+                return 0
+            remaining = deadline - clock_fn()
+            if remaining <= 0:
+                return 0
+            sleep_fn(min(interval, remaining))
+    finally:
+        lock_cm.__exit__(None, None, None)
+
+
+def check_liveness(
+    state_path: Path, max_age: int, *, now: datetime | None = None, out: Any = None
+) -> int:
+    """Report a missing, unreadable or stale watcher state file.
+
+    Read-only and lock-free, so it is safe to run beside a live watcher.
+    Exit 0 with empty stdout when the last successful poll is within
+    ``max_age`` seconds; otherwise print one ``STALE`` line and exit 1.
+    """
+    stream = sys.stdout if out is None else out
+    current = now or datetime.now(UTC)
+    state = load_state(state_path)
+    stamp = state.get("last_check_utc")
+    try:
+        last = datetime.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        print("STALE board_watch: no readable last_check_utc in state", file=stream, flush=True)
+        return 1
+    age = int((current - last).total_seconds())
+    if age > max_age:
+        print(
+            f"STALE board_watch: last_check_utc={stamp} age={age}s limit={max_age}s "
+            f"last_non_304_utc={state.get('last_non_304_utc') or 'never'}",
+            file=stream,
+            flush=True,
+        )
+        return 1
+    return 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Deterministic conditional-GET watcher for johnshew/life#419."
+    )
+    parser.add_argument("--repo", default=DEFAULT_REPO)
+    parser.add_argument("--issue", type=int, default=DEFAULT_ISSUE)
+    parser.add_argument("--gh-user", default=DEFAULT_GH_USER)
+    parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    parser.add_argument(
+        "--ignore-prefix",
+        action="append",
+        dest="ignore_prefixes",
+        default=None,
+        help="Comment first-line prefix to ignore (repeatable).",
+    )
+    parser.add_argument(
+        "--role",
+        action="append",
+        dest="roles",
+        default=None,
+        help="Ignore posts whose first line starts with '[NAME ' or '[NAME @' (repeatable).",
+    )
+    parser.add_argument(
+        "--only-to",
+        action="append",
+        dest="only_to",
+        default=None,
+        help="Report non-self posts only if addressed (TO: ...) to ALL or NAME, ASK, "
+        "or unaddressed (repeatable).",
+    )
+    parser.add_argument("--interval", type=int, default=60)
+    parser.add_argument("--max-seconds", type=int, default=3600)
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--seed-id", type=int, default=None)
+    parser.add_argument(
+        "--check-liveness",
+        action="store_true",
+        help="Do not poll. Exit 1 with one STALE line if the state file's last "
+        "successful poll is older than --max-age seconds; else exit 0 silently.",
+    )
+    parser.add_argument("--max-age", type=int, default=600)
+    args = parser.parse_args(argv)
+    if args.interval < MIN_INTERVAL_SECONDS:
+        parser.error(f"--interval must be at least {MIN_INTERVAL_SECONDS} seconds")
+    if not 1 <= args.max_seconds <= MAX_WINDOW_SECONDS:
+        parser.error(f"--max-seconds must be between 1 and {MAX_WINDOW_SECONDS}")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.check_liveness:
+        return check_liveness(args.state, args.max_age)
+    prefixes = build_ignore_prefixes(args.ignore_prefixes, args.roles)
+    return run_watcher(
+        repo=args.repo,
+        issue=args.issue,
+        state_path=args.state,
+        ignore_prefixes=prefixes,
+        interval=args.interval,
+        max_seconds=args.max_seconds,
+        once=args.once,
+        seed_id=args.seed_id,
+        fetcher=fetch_comments_http,
+        token_provider=lambda: resolve_gh_token(args.gh_user),
+        only_to=tuple(args.only_to or ()),
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
