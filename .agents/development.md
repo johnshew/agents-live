@@ -239,12 +239,13 @@ watcher rather than polling through an LLM loop. Follow
 content-free checks, and decision authority.
 
 ```bash
-# Mint or reuse a session tag (s-<8hex>) persisted in the watcher state file
+# Mint a fresh session tag (s-<8hex>) for this session (never inherit a predecessor's tag)
 uv run --script .agents/tools/board_post_check.py \
-  --session-tag --state .local/board-watch-state.json
+  --session-tag --new --state .local/board-watch-state.json
 
 # Start the conditional-GET board watcher (seeds silently on first run)
 uv run --script .agents/tools/board_watch.py \
+  --repo johnshew/life --issue 419 \
   --session <s-8hex> \
   --only-to agents-live \
   --state .local/board-watch-state.json \
@@ -398,5 +399,57 @@ agents-live framework; the earlier flow that assembled releases from a
 private source repository is retired. Consumer repositories receive the skill
 payload through `agents-live init`/`upgrade`; never treat an installed payload
 as a source checkout or propose back-porting changes into one.
+
+## Standard Workflow and Detailed Rules
+
+The standard loop for any change that lands as commits:
+
+1. Read the guide matching the task in [AGENTS.md](../AGENTS.md), check
+   `gh issue list` for related backlog, then refresh and read the release report
+   before choosing a target branch:
+   `git fetch origin --prune && uv run --script tools/release-report.py`.
+2. Investigate in place; reads and searches are fine in the primary checkout.
+3. Use the primary checkout only when it is clean and already on the intended
+   target branch. Otherwise, create a dedicated worktree from that target;
+   verify its ancestry before committing or pushing, and remove it when the task
+   is complete.
+4. Edit, then run focused tests (`tools/validate.py focused <selector>`), PR
+   gates (`tools/validate.py pr`), smoke tests, and `tools/pre-release-audit.py`.
+   Reuse passing evidence when tested inputs and environment are unchanged; see
+   [testing.md](testing.md).
+5. Commit, push, and open a pull request. Reference an existing issue only when
+   one already covers the work.
+6. After explicit developer approval and passing checks, merge with
+   `gh pr merge <n> --merge` (`--delete-branch` only with a clean tree), then
+   fast-forward `main` and delete the remote head branch if not already deleted.
+
+Additional repository rules:
+
+- **GitHub write account:** An enterprise-managed account may be active by
+  default and return 403 on writes. Before every `gh` write, clear tokens,
+  switch to the `origin` owner, and verify in the same process:
+  `$env:GH_TOKEN = $null; $env:GITHUB_TOKEN = $null; gh auth switch --hostname github.com --user <origin-owner>; gh api user --jq .login; gh ...`.
+  When an app issue/PR tool returns 403, any existing authority to open that
+  issue or PR also authorizes `gh issue create` / `gh pr create` under
+  `<origin-owner>`.
+- **GitHub issue dates are UTC:** Use `updated:>=YYYY-MM-DD` and omit a
+  local-calendar upper bound so late-evening issues are not excluded.
+- **Dashboards are foreground servers:** Start in a persistent/async terminal,
+  prove readiness via `/api/agents` or the packaged readiness gate, and do not
+  wait for exit. `dashboard list` shows managed dashboards only. During local
+  install/activation, record running dashboards (repo, port, modes), stop via
+  CLI, verify exit, and restore only those previously running dashboards
+  afterward (or via recovered runtime on failure); never stop unrelated
+  processes holding a port. See [testing.md](testing.md).
+- **Commit and branch hygiene:** Keep every commit meaningful and reviewable
+  (no empty or planning-only commits). Before first push, fold superseded fixes
+  into the commit they correct. Do not rewrite shared branches without explicit
+  developer approval, never rewrite `main` or released tags, and do not merge
+  `origin/main` into a feature branch merely to synchronize it (rebase local
+  unshared branches instead).
+- **Memory pointers:** Keep agent memory to pointers to canonical repo docs and
+  GitHub issues. Machine-specific facts (personal paths, hostnames, deployment
+  details) belong only in local memory because the repo and issues must stay
+  export-clean.
 
 <!-- GLP consolidation: 2026-11-26T16:11:04Z; base=4cdf0fbad92c9ae9d3ddc1952ba8d9d435c79c1a -->

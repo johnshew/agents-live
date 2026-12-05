@@ -24,12 +24,20 @@ replaces the older dated-instance convention (`<role>-<YYYYMMDD>`).
 - **Anonymized machine tag (`host-<8hex>`):** Always include the first 8
   lowercase hex characters of `SHA-256(hostname.lower())` - never the real
   computer name, username, or local path. Print it deterministically with:
-  `python .agents/tools/board_post_check.py --host-tag`
-- **Session tag (`s-<8hex>`):** Generate 8 lowercase hex characters once at
-  session start with `python .agents/tools/board_post_check.py --session-tag`
-  (and persist it in your watcher state file). Pass `--session s-<8hex>` to
-  `board_watch.py` so the watcher ignores only your own session's posts and
-  still wakes on posts from a successor or sibling session.
+  `python .agents/tools/board_post_check.py --host-tag`.
+  `board_post_check.py` automatically verifies any `host-<8hex>` tag in the
+  header against the local machine's `--host-tag` and blocks copy-pasted
+  mismatches (pass `--allow-host-mismatch` only for cross-host dry-runs or
+  historical posts).
+- **Session tag (`s-<8hex>`):** Mint and persist 8 lowercase hex characters
+  once at session start (before `CLAIM`) with
+  `python .agents/tools/board_post_check.py --session-tag --new --state .local/board-watch-state.json`
+  so a new session in the same checkout never inherits its predecessor's tag.
+  To read the current tag back after context compaction, run plain
+  `python .agents/tools/board_post_check.py --session-tag --state .local/board-watch-state.json`.
+  Pass `--session s-<8hex>` to `board_watch.py` so the watcher ignores only
+  your own session's posts and still wakes on posts from a successor or
+  sibling session.
   - Transition window: `s-<8hex>` is optional in `board_post_check.py`
     through **2026-12-12**; `cos` flips `--require-session` to default-on in
     `agent-standards` on **2026-12-12**, and teams pick up enforcement on
@@ -43,7 +51,10 @@ replaces the older dated-instance convention (`<role>-<YYYYMMDD>`).
   ask's label in `RE:` (for example, `ANSWER cos-31 (TO: life, coach; RE: lf-2)`).
   The next label is the highest seen on the board for that role plus one.
   Allocate and verify labels with:
-  `board_post_check.py --next-label <role> --seq-file .local/board-seq.json --check-issue <owner/repo#num>`
+  `board_post_check.py --next-label <role> --seq-file .local/board-seq.json --check-issue <owner/repo#num>`.
+  In multi-account environments, pass `--gh-user <login>` to bind `GH_TOKEN`
+  per-process for live `--check-issue` lookups without switching global `gh`
+  authentication.
 
 ## 2. Post types and coordinator handoff
 

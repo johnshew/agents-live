@@ -1,7 +1,7 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "06665a9cdc1e92cb8a3abfe8e0f7077d024ca19c",
-  "synced_at_utc": "2026-12-05T19:53:27Z",
+  "synced_sha": "7c68eefdeb422aa13227494622850b44db8053a3",
+  "synced_at_utc": "2026-12-05T20:55:00Z",
   "wave": 1,
   "files": {
     "common/README.md": {
@@ -18,7 +18,7 @@
     },
     "common/board.md": {
       "local_path": ".agents/common/board.md",
-      "sha256": "8eff0ead7380fdc136dc6a7ce590d3f03a7aac237a1907200f6ed7abdafdd253"
+      "sha256": "feab5c9f6b2bd95db08f8f20212bd92f9c292bd91d93d255d389b6a116f5c5b8"
     },
     "common/delegation-and-slices.md": {
       "local_path": ".agents/common/delegation-and-slices.md",
@@ -34,7 +34,7 @@
     },
     "tools/board_post_check.py": {
       "local_path": ".agents/tools/board_post_check.py",
-      "sha256": "312f1b0d2ec4b7624038f16d4815dba9d9b2e7d97dce8c367c58ab4ccaa8de93"
+      "sha256": "5ec541f542a2bc94d71f19664bc85808ad5dae262a4a6c7dbf997a87be704bb3"
     },
     "tools/sync_common.py": {
       "local_path": ".agents/tools/sync_common.py",
@@ -46,7 +46,7 @@
     },
     "tools/test_board_post_check.py": {
       "local_path": ".agents/tools/test_board_post_check.py",
-      "sha256": "f2a9ba2d15f9e6c83feeb89bad13620de342c2ac924dc4c985eb621145a0a9aa"
+      "sha256": "99e35d4ad4c0b68e9d04f1adec86b0994a7aee74d850ffefab948d3a4a2fe53a"
     },
     "tools/test_sync_common.py": {
       "local_path": ".agents/tools/test_sync_common.py",

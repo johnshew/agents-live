@@ -588,4 +588,80 @@ conflict. Never relabel historical deployment observations as package acceptance
 or overwrite a published tag. Remote testing distribution requires separate
 authorization and does not confer stable-publication approval.
 
+## Release Cycle Routing and History
+
+Read [.github/release-cycles.toml](../.github/release-cycles.toml) and the
+generated `.reports/release-report.md`. Develop on `main` unless the selected
+cycle explicitly needs a stabilization branch. Test numbered RCs within each
+release cycle. A branch or passing PR does not establish acceptance or
+publication. There is no bake branch, bake worktree, or bake-to-main promotion
+stage. Short-lived development worktrees are cleaned up after integration.
+Retained numbered-attempt worktrees under the common Git directory are immutable
+release evidence, not development or bake worktrees; preserve them with their
+receipts. Release refs are retained as tags: `rc/<attempt>` for each prepared
+RC, `v<version>` for stable finals and `archive/...` for retired legacy
+attempts. Branches kept are `main`, release branches for the last two official
+releases, the active cycle's branch and only the current RC's candidate branch.
+
+Local activation is an official part of RC testing:
+
+```bash
+git pull --ff-only origin <configured-source-branch>
+uv run --script tools/local-deploy.py --repo <live-repository> --rc <configured-next-rc>
+```
+
+Use a clean synchronized checkout or isolated worktree. The command preserves
+immutable packages and restores dashboards and watchers, with rollback on failed
+activation. Advance the RC number for changed bytes; never reuse a consumed
+identity. Local readiness is not full operational acceptance or permission to
+publish.
+
+Record explicit publication approval in `[cycles."<target>".approval]`, binding
+`decision = "approved"`, the RC `attempt`, full source `commit`, `wheel_sha256`,
+and `decided_on = "YYYY-MM-DD"`. Developer acceptance of the exact deployed RC
+authorizes publication without rebuilding RC bytes or functional retesting.
+Prepare stable version metadata once with the export/privacy audit and build,
+then finalize and publish retained files. The publishing workflow audits the
+tagged source without rebuilding artifacts or running functional tests. No
+stable acceptance receipt, runtime activation, provider probe, or CI test matrix
+is required. Later runtime changes require a new RC and user feedback. See
+[release-requirements.md](../docs/release-requirements.md) and
+[development-release-process.md](../docs/development-release-process.md). Do not
+prepare or publish an already published version again; report GitHub, PyPI and
+package-proxy availability separately. Keep [AGENTS.md](../AGENTS.md),
+[release-report.md](release-report.md), and `tools/release-report.py` aligned
+when branch-routing or release-cycle guidance changes.
+
+### Cycle Ledger (6.9.2 through 6.9.5)
+
+- **6.9.2 (published):** retains developer-approved RC5 runtime source. Retained
+  6.9.2 RC6 does not supersede the approved RC5 selection. Preserve all
+  historical packages, receipts and tags, including the rejected unpublished
+  stable-tag conflict.
+- **6.9.3 (published):** retains developer-approved `6.9.3rc1`, including #528,
+  #532 and initial #530/#531 work. Preserve its exact source and wheel approval
+  identity independently; #533 remains outside requested scope.
+- **6.9.4 (published 2026-10-09):** `6.9.4rc1` (`cd0be2e`), `6.9.4rc2`
+  (`243ec7e`, failed packaged dashboard readiness), `6.9.4rc3` (`8cda101`,
+  locally activated), `6.9.4rc4` (`dccdc4b`, locally activated), `6.9.4rc5`
+  (#565 lock fix; validator pipe fix #571, requalification allowlist fix #572 /
+  PR #573; never locally activated, superseded by RC6), and `6.9.4rc6`
+  (`3733230d61b5f94e67cd33bf4d5482bb4fa38601`, #574 activation fix, #578 / PR
+  #579 local-deploy source check fix, locally activated 2026-10-09). Developer
+  approved exact deployed RC6 for `6.9.4` publication, moving #582 (with #581
+  folded in) to `6.9.5`. Published through `6.9.4-final-1`; GitHub and PyPI
+  digests verified. Do not reuse consumed RC1 through RC6 or republish `6.9.4`.
+- **6.9.5 (published 2026-11-27):** `6.9.5rc1` (`98b4b4d`, #582, #591, #590),
+  `6.9.5rc2` (`7743abd`, #601, #602, #603, #539), `6.9.5rc3` (`fff7743`, #609,
+  #616), `6.9.5rc4` (`6a9a261`, #627, rolled back to RC3 under #630),
+  `6.9.5rc5` (`8c90b97`, #631), and `6.9.5rc6` (`4cdf0fb`, PR #635 watcher
+  startup timeout and exit-log schema fixes, locally activated 2026-11-26).
+  Developer approved exact deployed `6.9.5rc6` on 2026-11-27; published through
+  `6.9.5-final-1` at commit `99574617825640aebd6adc512dfd172fcd331bb8`, tag
+  `v6.9.5` (`94dcc8c54f1af03fce0c14611d6b597b223ee85e`). GitHub Release and PyPI
+  hashes verified; local runtime remains `6.9.5rc6`. Delivered: #582, #591,
+  #590, #601, #602, #603, #539, #609, #616, #627, #630, #631. Deferred: #588,
+  #566, #567, #604, #613, #636. Do not reuse consumed RC1 through RC6 or
+  republish `6.9.5`.
+
 <!-- GLP consolidation: 2026-11-26T16:18:24Z; base=bf448a385a11c723af7188a763d1bdb6c22eb2f3 -->
