@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import board_watch as bw
 
@@ -419,6 +421,120 @@ class EditAndFilterTests(unittest.TestCase):
             )
             self.assertEqual(rc, 1)
             self.assertTrue(out.startswith("BOARD 14 "))
+
+    def test_session_filter_ignores_own_tag_and_wakes_on_same_role_other_session(self) -> None:
+        self.assertEqual(bw.normalize_sessions(["AAAA1111", " s-bbbb2222 ", ""]), ("s-aaaa1111", "s-bbbb2222"))
+        self.assertTrue(
+            bw.is_ignored_session("[cos @ copilot | host-6710b81e | s-aaaa1111] STATUS cos-1", ("s-aaaa1111",))
+        )
+        self.assertFalse(
+            bw.is_ignored_session("[cos @ copilot | host-6710b81e | s-bbbb2222] CLAIM cos-2", ("s-aaaa1111",))
+        )
+        self.assertFalse(
+            bw.is_ignored_session("[cos @ copilot | host-6710b81e] STATUS cos-3", ("s-aaaa1111",))
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            bw.save_state(sp, {"last_comment_id": 20, "since": "2026-12-05T13:10:00Z"})
+            own_sessions = bw.normalize_sessions(["s-aaaa1111"])
+
+            # Own session tag is ignored silently and persists session_tag in state.
+            rc, out = _poll(
+                sp,
+                [_c(21, "[cos @ copilot | host-6710b81e | s-aaaa1111] STATUS cos-10", created="2026-12-05T13:15:00Z")],
+                ignore_sessions=own_sessions,
+            )
+            self.assertEqual((rc, out), (0, ""))
+            saved = json.loads(sp.read_text(encoding="utf-8"))
+            self.assertEqual(saved["last_comment_id"], 21)
+            self.assertEqual(saved["session_tag"], "s-aaaa1111")
+
+            # Same role with a different session tag wakes the watcher.
+            rc, out = _poll(
+                sp,
+                [_c(22, "[cos @ copilot | host-6710b81e | s-bbbb2222] CLAIM cos-11 (TO: ALL)", created="2026-12-05T13:16:00Z")],
+                ignore_sessions=own_sessions,
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("BOARD 22 ", out)
+            self.assertIn("s-bbbb2222", out)
+            saved = json.loads(sp.read_text(encoding="utf-8"))
+            self.assertEqual(saved["last_comment_id"], 22)
+            self.assertEqual(saved["session_tag"], "s-aaaa1111")
+
+    def test_combined_role_and_session_warns_and_wakes_on_successor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            bw.save_state(sp, {"last_comment_id": 20, "since": "2026-12-05T13:10:00Z"})
+
+            own_post = _c(
+                21,
+                "[cos @ copilot | host-6710b81e | s-aaaa1111] STATUS cos-10",
+                created="2026-12-05T13:15:00Z",
+            )
+            successor_post = _c(
+                22,
+                "[cos @ copilot | host-6710b81e | s-bbbb2222] CLAIM cos-11 (TO: cos)",
+                created="2026-12-05T13:16:00Z",
+            )
+            responses = iter(
+                [
+                    bw.FetchResult(status=200, etag='"e1"', comments=[own_post]),
+                    bw.FetchResult(status=200, etag='"e2"', comments=[successor_post]),
+                ]
+            )
+
+            with (
+                mock.patch.object(bw, "fetch_comments_http", side_effect=lambda *_a, **_k: next(responses)),
+                mock.patch.object(bw, "resolve_gh_token", return_value="tok"),
+            ):
+                out1, err1 = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out1), contextlib.redirect_stderr(err1):
+                    rc1 = bw.main(["--state", str(sp), "--role", "cos", "--session", "s-aaaa1111", "--once"])
+                self.assertEqual(rc1, 0)
+                self.assertEqual(out1.getvalue(), "")
+                self.assertIn("WARNING board_watch:", err1.getvalue())
+                self.assertIn("--role", err1.getvalue())
+
+                out2, err2 = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+                    rc2 = bw.main(["--state", str(sp), "--role", "cos", "--session", "s-aaaa1111", "--once"])
+                self.assertEqual(rc2, 1)
+                self.assertIn("BOARD 22 ", out2.getvalue())
+                self.assertIn("s-bbbb2222", out2.getvalue())
+                self.assertIn("WARNING board_watch:", err2.getvalue())
+
+    def test_rearmed_watcher_without_session_reuses_state_session_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            bw.save_state(
+                sp,
+                {
+                    "last_comment_id": 20,
+                    "since": "2026-12-05T13:10:00Z",
+                    "session_tag": "s-aaaa1111",
+                },
+            )
+
+            # Re-armed watcher omits --session; own stored s- tag is still ignored.
+            rc1, out1 = _poll(
+                sp,
+                [_c(21, "[cos @ copilot | host-6710b81e | s-aaaa1111] STATUS cos-10", created="2026-12-05T13:15:00Z")],
+            )
+            self.assertEqual((rc1, out1), (0, ""))
+            saved = json.loads(sp.read_text(encoding="utf-8"))
+            self.assertEqual(saved["last_comment_id"], 21)
+            self.assertEqual(saved["session_tag"], "s-aaaa1111")
+
+            # Successor with different s- tag wakes the re-armed watcher.
+            rc2, out2 = _poll(
+                sp,
+                [_c(22, "[cos @ copilot | host-6710b81e | s-bbbb2222] CLAIM cos-11 (TO: cos)", created="2026-12-05T13:16:00Z")],
+            )
+            self.assertEqual(rc2, 1)
+            self.assertIn("BOARD 22 ", out2)
+            self.assertIn("s-bbbb2222", out2)
 
 
 if __name__ == "__main__":

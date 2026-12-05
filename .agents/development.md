@@ -239,9 +239,13 @@ watcher rather than polling through an LLM loop. Follow
 content-free checks, and decision authority.
 
 ```bash
+# Mint or reuse a session tag (s-<8hex>) persisted in the watcher state file
+uv run --script .agents/tools/board_post_check.py \
+  --session-tag --state .local/board-watch-state.json
+
 # Start the conditional-GET board watcher (seeds silently on first run)
 uv run --script .agents/tools/board_watch.py \
-  --role agents-live-$(date -u +%Y%m%d) \
+  --session <s-8hex> \
   --only-to agents-live \
   --state .local/board-watch-state.json \
   --interval 60 --max-seconds 7200

@@ -38,6 +38,11 @@ def fetch_upstream_head(repo: str, branch: str = "main") -> str:
     return sha
 
 
+def normalized_sha256(data: bytes) -> str:
+    """Return SHA-256 hex digest with CRLF normalized to LF."""
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
 def check_local_hashes(repo_root: Path, manifest: dict) -> list[str]:
     """Verify each vendored file's SHA-256 matches the manifest."""
     drifted: list[str] = []
@@ -51,7 +56,7 @@ def check_local_hashes(repo_root: Path, manifest: dict) -> list[str]:
         if not target.exists():
             drifted.append(f"MISSING {local_rel} ({rel_key})")
             continue
-        actual = hashlib.sha256(target.read_bytes()).hexdigest()
+        actual = normalized_sha256(target.read_bytes())
         if actual != expected:
             drifted.append(f"MODIFIED {local_rel} ({rel_key})")
     return drifted

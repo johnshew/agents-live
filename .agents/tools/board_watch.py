@@ -114,6 +114,30 @@ def is_ignored(first_line: str, prefixes: tuple[str, ...]) -> bool:
     return any(lowered.startswith(prefix.lower()) for prefix in prefixes)
 
 
+_HEADER_SESSION_RE = re.compile(r"^`?\s*\[[^\]]*\|\s*(s-[a-f0-9]{8})\s*\]", re.IGNORECASE)
+
+
+def normalize_sessions(sessions: list[str] | None) -> tuple[str, ...]:
+    out: list[str] = []
+    for raw in sessions or []:
+        tag = raw.strip().lower()
+        if not tag:
+            continue
+        if not tag.startswith("s-"):
+            tag = f"s-{tag}"
+        out.append(tag)
+    return tuple(out)
+
+
+def is_ignored_session(first_line: str, sessions: tuple[str, ...]) -> bool:
+    if not sessions:
+        return False
+    match = _HEADER_SESSION_RE.match(first_line)
+    if not match:
+        return False
+    return match.group(1).lower() in sessions
+
+
 def build_ignore_prefixes(
     ignore_prefixes: list[str] | None, roles: list[str] | None
 ) -> tuple[str, ...]:
@@ -297,6 +321,7 @@ def evaluate_poll(
     now_iso: str,
     seed_id: int | None = None,
     only_to: tuple[str, ...] = (),
+    ignore_sessions: tuple[str, ...] = (),
 ) -> tuple[list[BoardPost], dict[str, Any]]:
     """Process one poll result and return (external_posts, next_state)."""
     next_state = dict(state)
@@ -368,7 +393,9 @@ def evaluate_poll(
         if not (is_new or edited):
             continue
         first_line = sanitize_first_line(str(comment.get("body") or ""))
-        if is_ignored(first_line, ignore_prefixes):
+        if is_ignored(first_line, ignore_prefixes) or is_ignored_session(
+            first_line, ignore_sessions
+        ):
             continue
         if not passes_addressee_filter(first_line, only_to):
             continue
@@ -418,6 +445,7 @@ def run_watcher(
     now_fn: Callable[[], str] = utc_now,
     out: Any = None,
     only_to: tuple[str, ...] = (),
+    ignore_sessions: tuple[str, ...] = (),
 ) -> int:
     stream = sys.stdout if out is None else out
     lock_path = state_path.with_suffix(".lock")
@@ -430,6 +458,11 @@ def run_watcher(
     try:
         token = token_provider()
         state = load_state(state_path)
+        effective_sessions = ignore_sessions
+        if not effective_sessions:
+            stored_session = state.get("session_tag")
+            if isinstance(stored_session, str) and stored_session.strip():
+                effective_sessions = normalize_sessions([stored_session])
         deadline = clock_fn() + max_seconds
         consecutive_errors = 0
 
@@ -450,7 +483,10 @@ def run_watcher(
                     now_iso=now_fn(),
                     seed_id=seed_id,
                     only_to=only_to,
+                    ignore_sessions=effective_sessions,
                 )
+                if effective_sessions:
+                    next_state["session_tag"] = effective_sessions[0]
                 seed_id = None  # Only apply explicit seed on first poll.
                 if posts:
                     for post in posts:
@@ -529,11 +565,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Comment first-line prefix to ignore (repeatable).",
     )
     parser.add_argument(
+        "--session",
+        action="append",
+        dest="sessions",
+        default=None,
+        help="Ignore posts whose header carries '| s-<8hex>]' (repeatable; preferred over --role).",
+    )
+    parser.add_argument(
         "--role",
         action="append",
         dest="roles",
         default=None,
-        help="Ignore posts whose first line starts with '[NAME ' or '[NAME @' (repeatable).",
+        help="Deprecated for self-filtering (drops successor posts). Prefer --session s-<8hex> --only-to NAME.",
     )
     parser.add_argument(
         "--only-to",
@@ -566,7 +609,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.check_liveness:
         return check_liveness(args.state, args.max_age)
-    prefixes = build_ignore_prefixes(args.ignore_prefixes, args.roles)
+    sessions = normalize_sessions(args.sessions)
+    if not sessions:
+        stored_session = load_state(args.state).get("session_tag")
+        if isinstance(stored_session, str) and stored_session.strip():
+            sessions = normalize_sessions([stored_session])
+    if args.roles:
+        print(
+            "WARNING board_watch: --role is deprecated for self-filtering (drops posts from "
+            "successor coordinators); prefer --session s-<8hex> --only-to <role>.",
+            file=sys.stderr,
+            flush=True,
+        )
+    prefixes = build_ignore_prefixes(args.ignore_prefixes, None if sessions else args.roles)
     return run_watcher(
         repo=args.repo,
         issue=args.issue,
@@ -579,6 +634,7 @@ def main(argv: list[str] | None = None) -> int:
         fetcher=fetch_comments_http,
         token_provider=lambda: resolve_gh_token(args.gh_user),
         only_to=tuple(args.only_to or ()),
+        ignore_sessions=sessions,
     )
 
 

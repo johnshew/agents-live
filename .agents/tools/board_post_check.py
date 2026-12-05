@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -30,7 +31,10 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 HEADER_RE = re.compile(
-    r"^\[[a-z0-9][a-z0-9_-]*\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+host-[a-z0-9-]+\]"
+    r"^\[[a-z0-9][a-z0-9_-]*\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+host-[a-z0-9-]+(?:\s+\|\s+s-[a-f0-9]{8})?\]"
+)
+SESSION_HEADER_RE = re.compile(
+    r"^\[[a-z0-9][a-z0-9_-]*\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+host-[a-z0-9-]+\s+\|\s+s-[a-f0-9]{8}\]"
 )
 LABEL_RE = re.compile(
     r"^\[[^\]]+\]\s+(?:[A-Z]+\s+)?([a-z][a-z0-9_-]*)-(\d+)\b"
@@ -65,6 +69,7 @@ def check_post(
     max_bullets: int = 5,
     max_quote_chars: int = 40,
     require_header: bool = True,
+    require_session: bool = False,
 ) -> list[str]:
     """Return a list of violation descriptions; empty list means clean."""
     violations: list[str] = []
@@ -74,11 +79,17 @@ def check_post(
 
     lines = stripped.splitlines()
     first_line = lines[0].strip()
-    if require_header and not HEADER_RE.match(first_line):
-        violations.append(
-            "Missing or malformed board header on line 1 "
-            "(expected `[<role> @ <harness> | host-<id>] ...`)."
-        )
+    if require_header:
+        header_re = SESSION_HEADER_RE if require_session else HEADER_RE
+        if not header_re.match(first_line):
+            expected = (
+                "`[<role> @ <harness> | host-<id> | s-<8hex>] ...`"
+                if require_session
+                else "`[<role> @ <harness> | host-<id> (| s-<8hex>)] ...`"
+            )
+            violations.append(
+                f"Missing or malformed board header on line 1 (expected {expected})."
+            )
 
     for idx, line in enumerate(lines, start=1):
         if WINDOWS_ABS_PATH_RE.search(line):
@@ -235,14 +246,15 @@ def check_live_duplicate(
     text: str,
     issue_ref: str,
     *,
-    fetcher: Callable[[str], set[str]] = fetch_issue_labels,
+    fetcher: Callable[[str], set[str]] | None = None,
 ) -> list[str]:
     """Fail closed if the post's `<role>-<N>` label already exists on `issue_ref`."""
     label = extract_label(text)
     if label is None:
         return []
     tag = f"{label[0]}-{label[1]}"
-    existing = fetcher(issue_ref)
+    fetch_fn = fetcher if fetcher is not None else fetch_issue_labels
+    existing = fetch_fn(issue_ref)
     if tag in existing:
         return [f"Duplicate label '{tag}' already exists on {issue_ref}."]
     return []
@@ -253,6 +265,57 @@ def compute_host_tag(hostname: str | None = None) -> str:
     raw = (hostname if hostname is not None else socket.gethostname()).strip().lower()
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
     return f"host-{digest}"
+
+
+SESSION_TAG_RE = re.compile(r"^s-[a-f0-9]{8}$", re.IGNORECASE)
+
+
+def generate_session_tag() -> str:
+    """Return a fresh random session tag (`s-<8hex>`)."""
+    return f"s-{secrets.token_hex(4)}"
+
+
+def get_or_create_session_tag(state_file: Path | None = None) -> str:
+    """Return `session_tag` from `state_file` if present, else generate and persist one."""
+    if state_file is None:
+        return generate_session_tag()
+    with _seq_lock(state_file):
+        data: dict[str, object] = {}
+        if state_file.exists():
+            try:
+                loaded = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (OSError, json.JSONDecodeError):
+                data = {}
+        existing = data.get("session_tag")
+        if isinstance(existing, str) and SESSION_TAG_RE.match(existing.strip()):
+            return existing.strip().lower()
+        tag = generate_session_tag()
+        data["session_tag"] = tag
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state_file.with_suffix(state_file.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.replace(state_file)
+        return tag
+
+
+def highest_role_label_on_issue(
+    role: str,
+    issue_ref: str,
+    *,
+    fetcher: Callable[[str], set[str]] | None = None,
+) -> int:
+    """Return the highest `<role>-<N>` number seen on `issue_ref` (or 0)."""
+    prefix = f"{role}-"
+    highest = 0
+    fetch_fn = fetcher if fetcher is not None else fetch_issue_labels
+    for tag in fetch_fn(issue_ref):
+        if tag.startswith(prefix):
+            tail = tag[len(prefix) :]
+            if tail.isdigit():
+                highest = max(highest, int(tail))
+    return highest
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -271,6 +334,17 @@ def main(argv: list[str] | None = None) -> int:
         "--host-tag",
         action="store_true",
         help="Print this machine's anonymized `host-<8hex>` tag and exit.",
+    )
+    source.add_argument(
+        "--session-tag",
+        action="store_true",
+        help="Print a `s-<8hex>` session tag (reusing/persisting via --state if given) and exit.",
+    )
+    parser.add_argument(
+        "--state",
+        type=Path,
+        default=None,
+        help="Optional state JSON file for --session-tag to read or persist `session_tag`.",
     )
     parser.add_argument(
         "--min-next",
@@ -310,7 +384,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-header-check",
         action="store_true",
-        help="Skip validating the `[<role> @ <harness> | host-<id>]` header.",
+        help="Skip validating the `[<role> @ <harness> | host-<id> | s-<8hex>]` header.",
+    )
+    parser.add_argument(
+        "--require-session",
+        action="store_true",
+        help="Require the `| s-<8hex>` session tag in the line-1 header.",
     )
     args = parser.parse_args(argv)
 
@@ -318,11 +397,26 @@ def main(argv: list[str] | None = None) -> int:
         print(compute_host_tag())
         return 0
 
+    if args.session_tag:
+        print(get_or_create_session_tag(args.state))
+        return 0
+
     if args.next_label is not None:
         if args.seq_file is None:
             print("BLOCKED: --next-label requires --seq-file.", file=sys.stderr)
             return 2
-        print(allocate_next_label(args.next_label, args.seq_file, min_next=args.min_next))
+        min_next = args.min_next
+        if args.check_issue is not None:
+            try:
+                highest = highest_role_label_on_issue(args.next_label, args.check_issue)
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"BLOCKED: Failed live label check on {args.check_issue}: {exc}",
+                    file=sys.stderr,
+                )
+                return 2
+            min_next = max(min_next, highest + 1)
+        print(allocate_next_label(args.next_label, args.seq_file, min_next=min_next))
         return 0
 
     if args.file is not None:
@@ -337,6 +431,7 @@ def main(argv: list[str] | None = None) -> int:
         max_bullets=args.max_bullets,
         max_quote_chars=args.max_quote_chars,
         require_header=not args.no_header_check,
+        require_session=args.require_session,
     )
     if args.check_issue is not None:
         try:

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from sync_common import check_sync
+from sync_common import check_sync, normalized_sha256
 
 
 class SyncCommonTests(unittest.TestCase):
@@ -17,8 +17,8 @@ class SyncCommonTests(unittest.TestCase):
         common = tmp / ".agents" / "common"
         common.mkdir(parents=True)
         sample = common / "core-principles.md"
-        sample.write_text("# Core\n", encoding="utf-8")
-        digest = hashlib.sha256(sample.read_bytes()).hexdigest()
+        sample.write_bytes(b"# Core\n")
+        digest = normalized_sha256(sample.read_bytes())
         manifest = common / "UPSTREAM.json"
         manifest.write_text(
             json.dumps(
@@ -79,6 +79,27 @@ class SyncCommonTests(unittest.TestCase):
         )
         self.assertEqual(code, 1)
         self.assertTrue(any("MISSING" in m for m in msgs))
+
+    def test_crlf_local_file_matches_lf_upstream_hash(self) -> None:
+        root, manifest = self._setup_repo("1111222233334444")
+        upstream_bytes = b"# Core\nSecond line\n"
+        crlf_bytes = b"# Core\r\nSecond line\r\n"
+        upstream_hash = hashlib.sha256(upstream_bytes).hexdigest()
+        self.assertEqual(normalized_sha256(upstream_bytes), upstream_hash)
+        self.assertEqual(normalized_sha256(crlf_bytes), upstream_hash)
+
+        (root / ".agents/common/core-principles.md").write_bytes(crlf_bytes)
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["files"]["common/core-principles.md"]["sha256"] = upstream_hash
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+
+        code, msgs = check_sync(
+            manifest,
+            repo_root=root,
+            check_remote=False,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(msgs, [])
 
 
 if __name__ == "__main__":

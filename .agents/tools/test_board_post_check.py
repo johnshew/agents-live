@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import board_post_check
 from board_post_check import (
     allocate_next_label,
     check_and_claim_label,
@@ -13,6 +18,9 @@ from board_post_check import (
     check_post,
     compute_host_tag,
     extract_label,
+    generate_session_tag,
+    get_or_create_session_tag,
+    highest_role_label_on_issue,
 )
 
 VALID_POST = """[cos @ copilot | host-6710b81e] ASK cos-6 (TO: ALL): Adopt factory practices?
@@ -138,6 +146,91 @@ class BoardPostCheckTests(unittest.TestCase):
         )
         self.assertEqual(check_post(dated_post), [])
         self.assertEqual(extract_label(dated_post), ("life", 12))
+
+    def test_session_header_optional_vs_required(self) -> None:
+        with_session = "[cos @ copilot | host-6710b81e | s-1a2b3c4d] STATUS cos-10 (TO: ALL): ok.\n"
+        without_session = "[cos @ copilot | host-6710b81e] STATUS cos-10 (TO: ALL): ok.\n"
+        bad_session = "[cos @ copilot | host-6710b81e | s-xyz] STATUS cos-10 (TO: ALL): ok.\n"
+
+        self.assertEqual(check_post(with_session), [])
+        self.assertEqual(check_post(without_session), [])
+        self.assertTrue(check_post(bad_session))
+
+        self.assertEqual(check_post(with_session, require_session=True), [])
+        violations = check_post(without_session, require_session=True)
+        self.assertTrue(any("s-<8hex>" in v for v in violations))
+        self.assertTrue(check_post(bad_session, require_session=True))
+
+    def test_generate_session_tag_format(self) -> None:
+        tag1 = generate_session_tag()
+        tag2 = generate_session_tag()
+        self.assertRegex(tag1, r"^s-[0-9a-f]{8}$")
+        self.assertRegex(tag2, r"^s-[0-9a-f]{8}$")
+        self.assertNotEqual(tag1, tag2)
+
+    def test_highest_role_label_on_issue(self) -> None:
+        labels = {"cos-3", "cos-12", "cos-9", "coach-25", "cos-work-99"}
+        self.assertEqual(
+            highest_role_label_on_issue("cos", "johnshew/life#419", fetcher=lambda _ref: labels),
+            12,
+        )
+        self.assertEqual(
+            highest_role_label_on_issue("coach", "johnshew/life#419", fetcher=lambda _ref: labels),
+            25,
+        )
+        self.assertEqual(
+            highest_role_label_on_issue("life", "johnshew/life#419", fetcher=lambda _ref: labels),
+            0,
+        )
+
+    def test_session_tag_with_state_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "watch-state.json"
+            state_path.write_text(json.dumps({"last_comment_id": 42}) + "\n", encoding="utf-8")
+
+            out1 = io.StringIO()
+            with contextlib.redirect_stdout(out1):
+                rc1 = board_post_check.main(["--session-tag", "--state", str(state_path)])
+            self.assertEqual(rc1, 0)
+            tag1 = out1.getvalue().strip()
+            self.assertRegex(tag1, r"^s-[0-9a-f]{8}$")
+
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["session_tag"], tag1)
+            self.assertEqual(saved["last_comment_id"], 42)
+
+            out2 = io.StringIO()
+            with contextlib.redirect_stdout(out2):
+                rc2 = board_post_check.main(["--session-tag", "--state", str(state_path)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(out2.getvalue().strip(), tag1)
+            self.assertEqual(get_or_create_session_tag(state_path), tag1)
+
+    def test_next_label_check_issue_fails_closed_on_fetcher_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            seq_path = Path(tmp) / "board-seq.json"
+            with mock.patch.object(
+                board_post_check,
+                "fetch_issue_labels",
+                side_effect=RuntimeError("gh api failed (1)"),
+            ):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = board_post_check.main(
+                        [
+                            "--next-label",
+                            "cos",
+                            "--seq-file",
+                            str(seq_path),
+                            "--check-issue",
+                            "johnshew/life#419",
+                        ]
+                    )
+            self.assertEqual(rc, 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("BLOCKED:", err.getvalue())
+            self.assertIn("gh api failed (1)", err.getvalue())
+            self.assertFalse(seq_path.exists())
 
 
 if __name__ == "__main__":
