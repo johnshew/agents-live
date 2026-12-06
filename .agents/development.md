@@ -141,9 +141,10 @@ or app child sessions. They add no commit, merge, release or runtime authority.
      plan approval within existing authority and resume interrupted children.
      Investigate each `STALLED` worker. Escalate only new scope or authority,
      with options and a recommendation.
-  3. Pull requests: for each PR the check reports ready, merge only a PR the
-     developer authorized, one head at a time with the full-SHA guard, then
-     read the result back; otherwise report it ready for review.
+  3. Pull requests: for each PR the check reports ready, merge only a PR
+     authorized by the developer or Chief of Staff (`cos`), one head at a time
+     with the full-SHA guard, then read the result back; otherwise report it
+     ready for review.
   4. Runtime health: for reported runtime errors, query detail with
      `agents-live logs --all --since 15m --errors`; investigate through a
      delegate and never change the live runtime without authority.
@@ -419,9 +420,10 @@ The standard loop for any change that lands as commits:
    [testing.md](testing.md).
 5. Commit, push, and open a pull request. Reference an existing issue only when
    one already covers the work.
-6. After explicit developer approval and passing checks, merge with
-   `gh pr merge <n> --merge` (`--delete-branch` only with a clean tree), then
-   fast-forward `main` and delete the remote head branch if not already deleted.
+6. After explicit developer or Chief of Staff (`cos`) approval and passing
+   checks, merge with `gh pr merge <n> --merge` (`--delete-branch` only with a
+   clean tree), then fast-forward `main` and delete the remote head branch if
+   not already deleted.
 
 Additional repository rules:
 
