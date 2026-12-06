@@ -63,6 +63,21 @@ class BoardPostCheckTests(unittest.TestCase):
         violations = check_post(post)
         self.assertTrue(any("email" in v.lower() for v in violations))
 
+    def test_host_qualified_addressees_allowed_and_real_email_still_blocked(self) -> None:
+        other_host = "host-8bd8d5c6" if LOCAL_HOST_TAG != "host-8bd8d5c6" else "host-bce24f2e"
+        post = (
+            f"[cos @ copilot | {LOCAL_HOST_TAG} | s-1a2b3c4d] STATUS cos-20 "
+            f"(TO: knav-coord@{other_host}, cos@{LOCAL_HOST_TAG}; "
+            f"CC: life@host-bce24f2e; FYI: coach@host-1db83383): ready.\n\n"
+            f"- Handed off to knav-coord@{other_host}.\n"
+        )
+        self.assertEqual(check_post(post), [])
+        self.assertEqual(extract_label(post), ("cos", 20))
+
+        email_lookalike = post + f"\n- Not a host tag: knav-coord@{other_host}.com\n"
+        violations = check_post(email_lookalike)
+        self.assertTrue(any("email" in v.lower() for v in violations))
+
     def test_secret_token_blocked(self) -> None:
         post = VALID_POST + "\n- Token: ghp_1234567890abcdefghij1234567890abcd\n"
         violations = check_post(post)

@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Delegation model covering coordinator-vs-worker split, execution-slice matrix, context-preserving operational slices, Phase 0 design consensus, cross-family review/fix loops, VERIFY, and break-decider rules.
-ms.date: 2026-12-05
+ms.date: 2026-12-06
 ---
 # Delegation, operational slices, and cross-family review
 
@@ -16,6 +16,9 @@ ms.date: 2026-12-05
 - **Coordinator verification ownership:** verify every worker's key claim
   against the actual source (diff, test output, commit on `origin`) before
   reporting it as done, and name any workers still running at handoff.
+- **Terse `Ack.` on non-actionable updates:** Reply with a terse `Ack.` (and
+  nothing else) on non-actionable status updates or relays from background
+  agents, watchers, and workers to minimize turn and token overhead.
 - **Context-preserving operational slices:** decompose non-trivial
   modifications into **self-contained operational slices** so each coding and
   review pass stays focused and preserves clean context. Each slice states its

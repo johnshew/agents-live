@@ -17,11 +17,11 @@ the tool does; this Tier 2 file routes how to work on it.
    **Precedence:** `.agents/common/` wins on overlapping general rules; stricter
    `agents-live` boundary rules (such as reserving PR merges, pushes, and
    releases for explicit developer approval) always win.
-2. **Start the collaboration board watcher:** mint a fresh session tag with
-   `uv run --script .agents/tools/board_post_check.py --session-tag --new --state .local/board-watch-state.json`
-   (never inherit a predecessor's tag), then run the detached watcher
-   `uv run --script .agents/tools/board_watch.py --repo johnshew/life --issue 419 --session <s-8hex> --only-to agents-live --state .local/board-watch-state.json --interval 60 --max-seconds 7200`
-   and re-arm on exit. See [.agents/development.md](.agents/development.md#orchestrating-delegates-and-child-sessions).
+2. **Start the collaboration board watcher:** follow
+   [Copilot's `harness-copilot.md` section 3](.agents/common/harness-copilot.md)
+   and use `board_watch.py --print-child-prompts` to create the `gpt-6-luna`
+   child sessions. End every turn with no running attached shells. See
+   [.agents/development.md](.agents/development.md#orchestrating-delegates-and-child-sessions).
 3. **Before changing code:** check `gh issue list` and refresh
    `.reports/release-report.md` (`git fetch origin --prune && uv run --script tools/release-report.py`)
    to confirm active release cycles and target branches.
@@ -45,6 +45,7 @@ CDL and GLP are active by default: follow [CDL](.agents/cdl-glp/cdl.md),
 | When you are... | Read first |
 |---|---|
 | Managing instruction tiers, vendoring, or execution slices (Tier 1 on-demand) | [.agents/common/instructions-structure.md](.agents/common/instructions-structure.md), [.agents/common/delegation-and-slices.md](.agents/common/delegation-and-slices.md), and [.agents/common/README.md](.agents/common/README.md) |
+| Coordinating Copilot board watchers | [.agents/common/harness-copilot.md](.agents/common/harness-copilot.md) section 3 and [.agents/common/watchers.md](.agents/common/watchers.md) |
 | Selecting a subagent model | [.agents/subagent-models.md](.agents/subagent-models.md) |
 | Asking the developer to decide | [.agents/decisions.md](.agents/decisions.md) |
 | Changing code, coordinating delegates, or running tests | [.agents/development.md](.agents/development.md) |
