@@ -14,8 +14,9 @@ from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from . import agent, obs, runtime, state
+from . import agent, obs, paths, runtime, state
 from .agent import Outcome, RawOutput, Request, Step, StepContext
+from .obs.events import append as append_event
 from .runtime import ChildRunner, handoff, parse_schedule
 from .runtime.budget import claim as claim_budget
 from .runtime.hosts import system as hostruntime
@@ -26,6 +27,8 @@ from .obs import timing
 _LOCK_MAX_AGE_SECONDS = 24 * 60 * 60
 # A log line, not the artifact: enough to diagnose, not enough to bloat.
 _RECORDED_MAX_CHARS = 4096
+# Concise single-line failure summary written to an optional failure sink.
+_SINK_SUMMARY_MAX_CHARS = 500
 # Where run-scoped provider configuration lives for the length of a run.
 PROVIDER_DIRECTORY = "provider"
 _CLOCK_ACTIVATION_WAIT_SECONDS = 60.0
@@ -88,16 +91,18 @@ def dispatch(
         else "disabled" if not accounting.transcript_enabled
         else "missing"
     )
-    obs.record(_event_path(Path(firing.root).resolve(), accounting.identifier), obs.create(
+    duration_s = time.monotonic() - started
+    resolved_root = Path(firing.root).resolve()
+    obs.record(_event_path(resolved_root, accounting.identifier), obs.create(
         "firing" if result.status == "skipped" and not accounting.durations else "run",
         result.status,
         repository=firing.root, agent=accounting.identifier,
         run_id=result.run_id, origin=firing.origin,
         category=result.category, message=_recorded(result),
-        transcript=result.transcript, usage=result.usage,
+        transcript=result.transcript, exit_code=result.exit_code, usage=result.usage,
         attributes=(
             *_firing_attributes(firing),
-            ("duration_s", time.monotonic() - started),
+            ("duration_s", duration_s),
             ("pre_duration_s", accounting.durations.get(Step.PRE)),
             ("agent_duration_s", accounting.durations.get(Step.AGENT)),
             ("post_duration_s", accounting.durations.get(Step.POST)),
@@ -118,6 +123,14 @@ def dispatch(
              if firing.origin == "clock" else None),
         ),
     ))
+    if not result.ok:
+        _notify_failure_sink(
+            resolved_root,
+            agent_id=accounting.identifier,
+            firing=firing,
+            result=result,
+            duration_s=duration_s,
+        )
     return result
 
 
@@ -755,6 +768,63 @@ def _recorded(result: Outcome) -> str:
     if len(joined) <= _RECORDED_MAX_CHARS:
         return joined
     return joined[:_RECORDED_MAX_CHARS] + "... (truncated)"
+
+
+def _failure_summary(result: Outcome) -> str:
+    """Concise single-line failure summary without model output or prompts."""
+    raw = " ".join(result.message.split())
+    if not raw:
+        raw = result.category or result.status
+    if len(raw) <= _SINK_SUMMARY_MAX_CHARS:
+        return raw
+    return raw[:_SINK_SUMMARY_MAX_CHARS - 3] + "..."
+
+
+def _notify_failure_sink(
+    root: Path,
+    *,
+    agent_id: str,
+    firing: Firing,
+    result: Outcome,
+    duration_s: float,
+) -> None:
+    """Append one compact JSONL failure record to the configured sink, if any.
+
+    Sink configuration and I/O errors are logged locally and never affect
+    dispatch completion.
+    """
+    try:
+        sink = paths.failure_sink(root)
+        if sink is None:
+            return
+        record = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "repo": firing.root,
+            "agent": agent_id,
+            "run_id": result.run_id,
+            "trigger": firing.origin,
+            "status": result.status,
+            "category": result.category,
+            "exit_code": result.exit_code,
+            "duration_s": round(duration_s, 3),
+            "summary": _failure_summary(result),
+        }
+        sink.parent.mkdir(parents=True, exist_ok=True)
+        payload = (
+            json.dumps(record, sort_keys=True, separators=(",", ":"),
+                       ensure_ascii=False)
+            + "\n"
+        ).encode("utf-8")
+        append_event(sink, payload)
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            obs.record(_event_path(root, agent_id), obs.create(
+                "failure-sink", "failed",
+                repository=firing.root, agent=agent_id,
+                run_id=result.run_id or "", origin=firing.origin,
+                category="notification_sink_error",
+                message=f"failed to write failure sink: {exc}",
+            ))
 
 
 def _skip(run_id: str, reason: str) -> Outcome:

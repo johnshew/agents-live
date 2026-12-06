@@ -1,7 +1,7 @@
 ---
 title: Diagnostics
 description: Diagnose definitions, convergence, dispatch, and WSL liveness
-ms.date: 2026-10-09
+ms.date: 2026-12-06
 ms.topic: troubleshooting
 ---
 
@@ -79,6 +79,29 @@ agents-live logs --columns run_id,usage,attempts
 Older records without these measurements remain null. This accounting does
 not introduce nested spans, tracing exporters, aggregate usage summaries, or
 a model-bypass processor signal.
+
+## Failure notifications
+
+To append a structured record whenever a dispatched run fails (error, timeout,
+crash, or invalid definition), configure an optional append-only JSONL sink in
+`.agents-live.toml` (or `[tool.agents-live.notifications]` in
+`pyproject.toml`):
+
+```toml
+[notifications]
+failure_sink = ".local/failed-runs.jsonl"
+```
+
+Relative paths resolve against the repository root; absolute paths are used as
+given. Successful and skipped runs do not write to the sink. Each failed run
+appends one compact JSONL line with `ts` (UTC ISO-8601), `repo`, `agent`,
+`run_id`, `trigger`, `status`, `category`, `exit_code`, `duration_s`, and a
+bounded one-line `summary` derived only from the diagnostic error message
+(never model output, full prompts, or invocation instructions).
+
+Sink configuration or write failures (such as an unwritable path or permission
+error) are logged locally as `failure-sink` events and never break or hang
+dispatch completion.
 
 ## Locks, clock fires and runtime identity
 
