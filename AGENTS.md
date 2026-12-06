@@ -16,8 +16,9 @@ the tool does; this Tier 2 file routes how to work on it.
    - [.agents/common/board.md](.agents/common/board.md)
    **Precedence:** `.agents/common/` wins on overlapping general rules; stricter
    `agents-live` boundary rules (such as reserving PR merges for explicit
-   developer or Chief of Staff (`cos`) approval, and reserving shared-history
-   rewrites and releases for explicit developer approval) always win.
+   developer or Chief of Staff (`cos`) approval as defined below, and reserving
+   shared-history rewrites and releases for explicit developer approval) always
+   win.
 2. **Start the collaboration board watcher:** mint a fresh session tag with
    `uv run --script .agents/tools/board_post_check.py --session-tag --new --state .local/board-watch-state.json`
    (never inherit a predecessor's tag), then run the detached watcher
@@ -83,10 +84,14 @@ uv run --script tools/release.py --publish --attempt <final-attempt> --yes
   target, verify ancestry before committing or pushing, and remove it when done.
   Never `git checkout`, `git reset`, or `git stash` tracked files.
 - **Explicit approval for merges and releases.** Open PRs for review; PR merges
-  require explicit approval from the developer or Chief of Staff (`cos`) with
-  passing CI checks. Never rewrite shared history or publish a release without
-  explicit developer approval. See [.agents/release.md](.agents/release.md) for
-  numbered RC routing, cycle history, and approval rules.
+  require passing CI checks and explicit approval from the developer or Chief
+  of Staff (`cos`). A valid `cos` approval is a collaboration-board post on
+  `johnshew/life#419` from the current active `cos` session explicitly naming
+  the PR number and full head commit SHA; `cos` cannot approve a PR that `cos`
+  itself authored or directed (those require explicit developer approval). Never
+  rewrite shared history or publish a release without explicit developer
+  approval. See [.agents/release.md](.agents/release.md) for numbered RC
+  routing, cycle history, and approval rules.
 - **Use the `origin` owner's GitHub account for writes.** Clear `GH_TOKEN` /
   `GITHUB_TOKEN`, switch with `gh auth switch`, and verify in the same process.
   See [.agents/development.md](.agents/development.md#standard-workflow-and-detailed-rules)

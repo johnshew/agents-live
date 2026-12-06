@@ -142,9 +142,12 @@ or app child sessions. They add no commit, merge, release or runtime authority.
      Investigate each `STALLED` worker. Escalate only new scope or authority,
      with options and a recommendation.
   3. Pull requests: for each PR the check reports ready, merge only a PR
-     authorized by the developer or Chief of Staff (`cos`), one head at a time
-     with the full-SHA guard, then read the result back; otherwise report it
-     ready for review.
+     authorized by the developer or Chief of Staff (`cos`) (for `cos`, a board
+     post on `johnshew/life#419` from the current active `cos` session
+     explicitly naming the PR number and full head commit SHA, and only when
+     `cos` did not author or direct the PR), one head at a time with the
+     full-SHA guard, then read the result back; otherwise report it ready for
+     review.
   4. Runtime health: for reported runtime errors, query detail with
      `agents-live logs --all --since 15m --errors`; investigate through a
      delegate and never change the live runtime without authority.
@@ -423,7 +426,10 @@ The standard loop for any change that lands as commits:
 6. After explicit developer or Chief of Staff (`cos`) approval and passing
    checks, merge with `gh pr merge <n> --merge` (`--delete-branch` only with a
    clean tree), then fast-forward `main` and delete the remote head branch if
-   not already deleted.
+   not already deleted. A valid `cos` approval is a board post on
+   `johnshew/life#419` from the current active `cos` session explicitly naming
+   the PR number and full head commit SHA; `cos` cannot approve a PR that `cos`
+   itself authored or directed (those require explicit developer approval).
 
 Additional repository rules:
 
