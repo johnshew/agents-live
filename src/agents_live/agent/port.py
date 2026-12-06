@@ -288,6 +288,8 @@ def interpret(
             if not raw.timed_out and not raw.output_limited and not raw.completion_limited and raw.returncode == 0:
                 raise
     result = _interpret(spec, step, launch, raw, signals, completion)
+    if result.exit_code is None and not raw.timed_out:
+        result = replace(result, exit_code=raw.returncode)
     if completion is not None:
         result = replace(
             result, usage=completion.usage, transcript=completion.transcript)
@@ -372,11 +374,13 @@ def outcome(spec: AgentSpec, results: Mapping[Step, StepResult]) -> Outcome:
                 False, "failed", result.text, result.structured,
                 result.category or "agent_error", result.message,
                 telemetry.usage, telemetry.transcript,
+                exit_code=result.exit_code,
             )
     pre = results.get(Step.PRE)
     if pre is not None and pre.skip:
         return Outcome(True, "success", pre.text, pre.structured,
-                       message=pre.message, usage=pre.usage, transcript=pre.transcript)
+                       message=pre.message, usage=pre.usage,
+                       transcript=pre.transcript, exit_code=pre.exit_code)
     final = results.get(Step.POST) or results.get(Step.AGENT) or pre
     telemetry = results.get(Step.AGENT) or final
     return Outcome(
@@ -387,6 +391,7 @@ def outcome(spec: AgentSpec, results: Mapping[Step, StepResult]) -> Outcome:
         message=final.message if final else "",
         usage=telemetry.usage if telemetry else (),
         transcript=telemetry.transcript if telemetry else None,
+        exit_code=final.exit_code if final else None,
     )
 
 
