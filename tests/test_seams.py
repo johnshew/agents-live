@@ -4292,6 +4292,35 @@ class TestProviderPromptDelivery(TempRepository):
         )
         self.assertIsNone(hostruntime.command_line_overflow(launch.argv))
 
+    def test_claude_definition_can_restrict_write_tools(self) -> None:
+        tools = (
+            "Read",
+            "Grep",
+            "Glob",
+            "Edit(/Notes/**)",
+            "Write(/Updates/**)",
+            "mcp__mail-ro__graph",
+        )
+        encoded_tools = json.dumps(list(tools), separators=(",", ":"))
+        self.skill("restricted-write", [
+            'agents-live.selector: "claude"',
+            'agents-live.mode: "write"',
+            f'agents-live.allow-tools: \'{encoded_tools}\'',
+        ], version="2")
+        spec = agent.load("restricted-write", root=self.root)
+
+        launch = agent.prepare(
+            spec, agent.Step.AGENT, agent.StepContext(agent.Request()))
+
+        self.assertIn(
+            ("--permission-mode", "default"),
+            tuple(zip(launch.argv, launch.argv[1:])),
+        )
+        allowed_index = launch.argv.index("--allowedTools")
+        self.assertEqual(list(tools), list(launch.argv[allowed_index + 1:
+                                                       allowed_index + 1 + len(tools)]))
+        self.assertNotIn("--dangerously-skip-permissions", launch.argv)
+
     def test_copilot_sends_the_prompt_on_stdin_not_the_command_line(self) -> None:
         self.skill("large-prompt", [
             'agents-live.selector: "copilot"',

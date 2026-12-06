@@ -107,6 +107,8 @@ class ClaudeProvider(ProviderBase):
                 "--allowedTools",
                 "mcp__pipeline__get", "mcp__pipeline__put",
             ]
+        elif spec.mode == "write" and tools:
+            mode = ["--permission-mode", "default", "--allowedTools", *tools]
         else:
             mode = ["--dangerously-skip-permissions"]
         argv = [
