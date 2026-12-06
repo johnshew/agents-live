@@ -17,10 +17,11 @@ the tool does; this Tier 2 file routes how to work on it.
    **Precedence:** `.agents/common/` wins on overlapping general rules; stricter
    `agents-live` boundary rules (such as reserving PR merges, pushes, and
    releases for explicit developer approval) always win.
-2. **Start the collaboration board watcher:** follow
+2. **For responsive coordinators, start the board watcher:** follow
    [Copilot's `harness-copilot.md` section 3](.agents/common/harness-copilot.md)
    and use `board_watch.py --print-child-prompts` to create the `gpt-6-luna`
-   child sessions. End every turn with no running attached shells. See
+   child sessions. End each turn with no running attached shells or background
+   task agents. See
    [.agents/development.md](.agents/development.md#orchestrating-delegates-and-child-sessions).
 3. **Before changing code:** check `gh issue list` and refresh
    `.reports/release-report.md` (`git fetch origin --prune && uv run --script tools/release-report.py`)

@@ -178,3 +178,34 @@ is ending first. A `SessionStart` hook that prints the handoff file puts it
 in the new session's context, so the developer only opens a session. The new
 session runs section 2 step 1, then, if the old session is still alive,
 confirms with it locally before posting.
+
+#### One-click VS Code editor-tab URI
+
+**Untried:** No rotation has used this URI yet. `coach` will trial it on its
+next rotation and report back.
+
+When rotating into a VS Code editor tab, the outgoing session can also
+provide a one-click URI for the developer to open a pre-seeded Claude Code
+tab:
+
+```text
+vscode://anthropic.claude-code/open?prompt=<URL-encoded prompt>
+```
+
+Cautions:
+
+- **Keep the prompt short and point at the handoff file:** Put only a short
+  URL-encoded bootstrap instruction pointing to the checkout's handoff file
+  rather than inlining large state (long URIs can hit length limits or
+  truncate). The short prompt must still state the role's standing duties
+  (condition 11), or the handoff file it points at must carry them.
+- **Settings are inherited, not pinned:** The new tab inherits model, effort,
+  and permission mode from the editor's settings; the URI pins none of them.
+  The incoming session must report all three, and the outgoing session must
+  check them as in self-rotation step 3 before confirming handover.
+- **Verify the new tab is alive first:** Confirm the new editor-tab session
+  has started, read the handoff, and armed its watcher loops before closing
+  the old session.
+- **Editor-tab convenience only:** This URI opens a VS Code editor tab for a
+  developer-started rotation; it is not a headless CLI mechanism (use
+  `claude --bg` self-rotation when headless launch is required).

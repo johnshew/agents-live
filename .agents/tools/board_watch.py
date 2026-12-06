@@ -663,21 +663,24 @@ def build_child_prompts(
         "and never restart the primary watcher."
     )
     # create_session has no effort parameter; child-session effort stays at default.
+    # Omit worktree because create_session rejects worktree when workspace is omitted.
     return {
         "primary": {
             "relationship": "currentSession",
             "model": "gpt-6-luna",
-            "worktree": False,
             "title": "Board watcher primary",
             "prompt": primary_prompt,
         },
         "watchdog": {
             "relationship": "currentSession",
             "model": "gpt-6-luna",
-            "worktree": False,
             "title": "Board watcher watchdog",
             "prompt": watchdog_prompt,
         },
+        "notes": [
+            "worktree is omitted because create_session requires workspace when worktree is set; pass workspace explicitly if setting worktree.",
+            "Responsive coordinators must keep 0 running attached shells and 0 running background task agents at turn end so queued send_message deliveries drain immediately.",
+        ],
     }
 
 
@@ -744,7 +747,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "Print ready-to-use Copilot create_session payloads for the primary "
             "watcher and watchdog child sessions (effort stays at default because "
-            "create_session has no effort parameter), then exit 0."
+            "create_session has no effort parameter; worktree is omitted because "
+            "worktree requires workspace; responsive coordinators must keep 0 "
+            "running attached shells and 0 running background task agents), then exit 0."
         ),
     )
     parser.add_argument(
