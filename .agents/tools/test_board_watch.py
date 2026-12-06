@@ -311,6 +311,33 @@ class EditAndFilterTests(unittest.TestCase):
             self.assertIn("age=4200s", out.getvalue())
             self.assertIn("last_non_304_utc=never", out.getvalue())
 
+    def test_check_liveness_reasons_are_distinct_and_never_writes(self) -> None:
+        from datetime import UTC, datetime
+        now = datetime(2026, 12, 5, 12, 10, 0, tzinfo=UTC)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            out = io.StringIO()
+            self.assertEqual(bw.check_liveness(path, 600, now=now, out=out), 1)
+            self.assertIn("state missing", out.getvalue())
+            self.assertFalse(path.exists())
+            path.write_text("{not json", encoding="utf-8")
+            out = io.StringIO()
+            self.assertEqual(bw.check_liveness(path, 600, now=now, out=out), 1)
+            self.assertIn("state unreadable", out.getvalue())
+            self.assertEqual(path.read_text(encoding="utf-8"), "{not json")
+
+    def test_check_liveness_sleeps_first_and_never_locks_or_fetches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            bw.save_state(path, {"last_check_utc": bw.utc_now()})
+            order: list[str] = []
+            with mock.patch.object(bw.time, "sleep", lambda s: order.append(f"sleep {s}")),                 mock.patch.object(bw, "exclusive_file_lock", side_effect=AssertionError("lock")),                 mock.patch.object(bw, "fetch_comments_http", side_effect=AssertionError("fetch")),                 mock.patch.object(bw, "resolve_gh_token", side_effect=AssertionError("token")):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = bw.main(["--check-liveness", "--state", str(path), "--sleep", "7"])
+            self.assertEqual((rc, out.getvalue(), order), (0, "", ["sleep 7"]))
+            self.assertFalse(path.with_suffix(".lock").exists())
+
     def test_edit_of_old_comment_reported_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sp = Path(tmp) / "state.json"
@@ -400,6 +427,78 @@ class EditAndFilterTests(unittest.TestCase):
         self.assertFalse(f("[a @ b] POST (TO: knav) x", names))
         self.assertFalse(f("[a @ b] POST (TO: knav, cos/life) x", names))
         self.assertTrue(f("[a @ b] POST (TO: knav) x", ()))
+
+    def test_only_to_host_qualified_and_cc_fyi(self) -> None:
+        f = bw.passes_addressee_filter
+        # Bare --only-to matches both bare and host-qualified addressees.
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: knav-coord): x", ("knav-coord",)))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: knav-coord@host-8bd8d5c6): x", ("knav-coord",)))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; CC: knav-coord): x", ("knav-coord",)))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; CC: knav-coord@host-8bd8d5c6): x", ("knav-coord",)))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; FYI: knav-coord): x", ("knav-coord",)))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; FYI: knav-coord@host-8bd8d5c6): x", ("knav-coord",)))
+        self.assertFalse(f("[a @ b] STATUS a-1 (TO: cos@host-1db83383): x", ("knav-coord",)))
+
+        # Host-qualified --only-to matches its own host and bare <role>, not other hosts.
+        hq = ("knav-coord@host-8bd8d5c6",)
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: knav-coord@host-8bd8d5c6): x", hq))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: knav-coord@HOST-8BD8D5C6): x", hq))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: knav-coord): x", hq))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: ALL): x", hq))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; CC: knav-coord@host-8bd8d5c6): x", hq))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; FYI: knav-coord@host-8bd8d5c6): x", hq))
+        self.assertFalse(f("[a @ b] STATUS a-1 (TO: knav-coord@host-1db83383): x", hq))
+        self.assertFalse(f("[a @ b] STATUS a-1 (TO: cos@host-8bd8d5c6): x", hq))
+
+    def test_only_to_ignores_summary_lookalikes(self) -> None:
+        f = bw.passes_addressee_filter
+        target = ("knav-coord",)
+        hq = ("knav-coord@host-8bd8d5c6",)
+        # Summary text containing CC:/FYI:/TO: or parenthesized lookalikes after "): " must not match.
+        self.assertFalse(
+            f("[a @ b] STATUS a-1 (TO: other): mentions CC: knav-coord or FYI: knav-coord", target)
+        )
+        self.assertFalse(
+            f("[a @ b] STATUS a-1 (TO: other): summary (CC: knav-coord)", target)
+        )
+        self.assertFalse(
+            f("[a @ b] STATUS a-1 (TO: other): summary (FYI: knav-coord@host-8bd8d5c6)", target)
+        )
+        self.assertFalse(
+            f("[a @ b] STATUS a-1 (TO: other): summary (TO: knav-coord)", target)
+        )
+        self.assertFalse(
+            f("[a @ b] STATUS a-1 (TO: other): summary (CC: knav-coord@host-8bd8d5c6)", hq)
+        )
+        # Unaddressed header whose summary happens to mention "(TO: other)" still wakes.
+        self.assertTrue(
+            f("[a @ b] STATUS a-1: summary mentions (TO: other)", target)
+        )
+
+    def test_only_to_post_type_from_header_and_ignores_re_labels(self) -> None:
+        f = bw.passes_addressee_filter
+        # Header ASK still wakes even when addressed to another role.
+        self.assertTrue(f("[a @ b] ASK a-1 (TO: other): please review", ("knav-coord",)))
+        # Summary-only ASK in STATUS/INFO posts must NOT trigger ASK matching.
+        self.assertFalse(
+            f("[a @ b] STATUS a-1 (TO: other): answered ASK cos-75", ("knav-coord",))
+        )
+        self.assertFalse(
+            f("[a @ b] INFO a-1 (TO: other): follow-up on ASK coach-100", ("knav-coord",))
+        )
+        # RE: labels must not be treated as TO/CC/FYI recipients.
+        self.assertFalse(
+            f("[a @ b] ANSWER a-1 (TO: other; RE: cos-75): done", ("cos-75", "cos"))
+        )
+        self.assertFalse(
+            f("[a @ b] ANSWER a-1 (TO: other; RE: coach-100): done", ("coach-100", "coach"))
+        )
+        self.assertFalse(
+            f(
+                "[a @ b] ANSWER a-1 (TO: other; RE: cos-75, knav-coord): done",
+                ("knav-coord",),
+            )
+        )
 
     def test_filtered_post_advances_watermark_silently(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -535,6 +634,76 @@ class EditAndFilterTests(unittest.TestCase):
             self.assertEqual(rc2, 1)
             self.assertIn("BOARD 22 ", out2)
             self.assertIn("s-bbbb2222", out2)
+
+    def test_print_child_prompts_outputs_create_session_payloads(self) -> None:
+        parent_uri = "agent-host-session://parent-123"
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = bw.main(
+                [
+                    "--print-child-prompts",
+                    "--state",
+                    ".local/board-watch-state.json",
+                    "--session",
+                    "s-deadbeef",
+                    "--parent",
+                    parent_uri,
+                    "--only-to",
+                    "cos",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err.getvalue(), "")
+        payload = json.loads(out.getvalue())
+        self.assertEqual(set(payload.keys()), {"primary", "watchdog", "notes"})
+
+        for key in ("primary", "watchdog"):
+            self.assertEqual(payload[key]["relationship"], "currentSession")
+            self.assertEqual(payload[key]["model"], "gpt-6-luna")
+            self.assertNotIn("worktree", payload[key])
+            self.assertIn(parent_uri, payload[key]["prompt"])
+
+        notes_text = " ".join(payload["notes"])
+        self.assertIn("worktree", notes_text)
+        self.assertIn("workspace", notes_text)
+        self.assertIn("0 running attached shells", notes_text)
+        self.assertIn("0 running background task agents", notes_text)
+
+        primary_prompt = payload["primary"]["prompt"]
+        self.assertIn("--state .local/board-watch-state.json", primary_prompt)
+        self.assertIn("--session s-deadbeef", primary_prompt)
+        self.assertIn("--only-to cos", primary_prompt)
+        self.assertIn("--interval 60 --max-seconds 1200", primary_prompt)
+
+        watchdog_prompt = payload["watchdog"]["prompt"]
+        self.assertIn("--check-liveness", watchdog_prompt)
+        self.assertIn("--state .local/board-watch-state.json", watchdog_prompt)
+        self.assertIn("--max-age 2700 --sleep 900", watchdog_prompt)
+        self.assertIn("After forwarding a stale line, run the command again", watchdog_prompt)
+
+    def test_print_child_prompts_uses_stored_session_and_rejects_missing_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            bw.save_state(sp, {"session_tag": "s-cafe1234"})
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = bw.main(
+                    [
+                        "--print-child-prompts",
+                        "--state",
+                        str(sp),
+                        "--parent",
+                        "agent-host-session://p1",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(out.getvalue())
+            self.assertIn("--session s-cafe1234", payload["primary"]["prompt"])
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                bw.main(["--print-child-prompts", "--session", "s-deadbeef"])
+        self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":

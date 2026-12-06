@@ -1,16 +1,16 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "7c68eefdeb422aa13227494622850b44db8053a3",
-  "synced_at_utc": "2026-12-05T21:05:42Z",
+  "synced_sha": "e2cb7221ecfaa2692f2ac13e3a9a707e8f79357c",
+  "synced_at_utc": "2026-12-06T17:19:04Z",
   "wave": 1,
   "files": {
     "common/README.md": {
       "local_path": ".agents/common/README.md",
-      "sha256": "922485020363b0f284766409b1de5a4efda77ba6e4f8e8056e325ef140fe7156"
+      "sha256": "342b02f5c9aab732d0361c378c55edddd52cdeb0ef14d8f654744da091147520"
     },
     "common/core-principles.md": {
       "local_path": ".agents/common/core-principles.md",
-      "sha256": "f680ac0ac4bfe35d3f0f5422c7de676486b065ac383743f9702a471b74216a7d"
+      "sha256": "16e7485ca1a1b6af1596562518a8519dcb506a37c8e6e52878510ccbf92a7191"
     },
     "common/decisions.md": {
       "local_path": ".agents/common/decisions.md",
@@ -18,19 +18,39 @@
     },
     "common/board.md": {
       "local_path": ".agents/common/board.md",
-      "sha256": "34606a17da7cd595f72d27ac1177731822834b087cacfd2121b6593d7a635ff4"
+      "sha256": "2dfcf4f135196ad55581bcb0e6d57baf1bdd78e46c7f97d40db2ca1bd5114cac"
     },
     "common/delegation-and-slices.md": {
       "local_path": ".agents/common/delegation-and-slices.md",
-      "sha256": "2580fed0d56f4aff316bb04bff86aff05d4a7444674c3053293578bbe0ff5b17"
+      "sha256": "cb24465ab65ba74be4c6e35d048de555056a489b7fc529fe4bfec4ed7c918327"
     },
     "common/instructions-structure.md": {
       "local_path": ".agents/common/instructions-structure.md",
-      "sha256": "45ff4e9d0d13a75895502140b2e6028377eccc09c693864567f73aac9b6852fc"
+      "sha256": "ac3354f75d036e15cf0e96917a56dd9b0dde59caaf87492cb4a5ef2abc81845a"
+    },
+    "common/metrics-and-loops.md": {
+      "local_path": ".agents/common/metrics-and-loops.md",
+      "sha256": "34ef8baaa579937fbf0d89685f297e5c0762964c0d7436ae9b5acc23c90d811b"
+    },
+    "common/harness-copilot.md": {
+      "local_path": ".agents/common/harness-copilot.md",
+      "sha256": "b285efcff5694de351ac77a6243c4f965559ad2bdc5a763bbb6ed5e9950beed8"
+    },
+    "common/harness-claude-code.md": {
+      "local_path": ".agents/common/harness-claude-code.md",
+      "sha256": "d97c183c2f390b0c8900e55ff593fa9a464ae38f247e15d7f7331b5f7c8cd6fc"
+    },
+    "common/sources.md": {
+      "local_path": ".agents/common/sources.md",
+      "sha256": "de7960c55dd4eb135769c451ab44ea61a646b54ed468371854e91c6b2c0976a5"
+    },
+    "common/watchers.md": {
+      "local_path": ".agents/common/watchers.md",
+      "sha256": "c4af4b743bf2b1880657a73bbc1b5b038b37ec0be17e7b89a43c05587c3a089d"
     },
     "tools/board_watch.py": {
       "local_path": ".agents/tools/board_watch.py",
-      "sha256": "6239dd81cec2f027252dc85a587f27766eb17e6fcfc4ba04b5d37f0b164bd053"
+      "sha256": "7b3fca3125d51035e05a81eab2d655c8fd101842df11c3afae41f5581031adf4"
     },
     "tools/board_post_check.py": {
       "local_path": ".agents/tools/board_post_check.py",
@@ -38,31 +58,27 @@
     },
     "tools/sync_common.py": {
       "local_path": ".agents/tools/sync_common.py",
-      "sha256": "b0d85e6daef0af86d396663845952cd6fed0510e24636edc67a923080e88f8a1"
+      "sha256": "df1a20c411ee77ce89cdbd23bce3107aceb63535aec9f5b2c4dbbcb46ec4a5d6"
+    },
+    "tools/heartbeat.py": {
+      "local_path": ".agents/tools/heartbeat.py",
+      "sha256": "f0707f5c087d382d9ff123397bb4d8b667d756a83ef170ed0b3d1d47b0ea271c"
     },
     "tools/test_board_watch.py": {
       "local_path": ".agents/tools/test_board_watch.py",
-      "sha256": "96e4bbbca61f3389de24ecacc604e571aff82e62e01489b29cdd24470ff92167"
+      "sha256": "b12a241aee2963e77e4bc07dc0d46212a899f36ebac7951a705158f4e033055e"
     },
     "tools/test_board_post_check.py": {
       "local_path": ".agents/tools/test_board_post_check.py",
-      "sha256": "99e35d4ad4c0b68e9d04f1adec86b0994a7aee74d850ffefab948d3a4a2fe53a"
+      "sha256": "cc08aa74ca682b9ea3bf0ca8c4173b65b371396dedcce1fecabc11575d8a1203"
     },
     "tools/test_sync_common.py": {
       "local_path": ".agents/tools/test_sync_common.py",
-      "sha256": "bca031586cca5fce31b7aa5ad4901b6fa5023962e7fd3b517766b3f24f79e1c6"
+      "sha256": "6b7f23d7c66068f69a14028522bff6974b026d98587e536773a041ab46a1e1c7"
     },
-    "common/metrics-and-loops.md": {
-      "local_path": ".agents/common/metrics-and-loops.md",
-      "sha256": "62f13bdfcf324f7b69c6d19f1c7d13b4c18ea29e66506c799a67728f7525c711"
-    },
-    "common/harness-copilot.md": {
-      "local_path": ".agents/common/harness-copilot.md",
-      "sha256": "73e8883afa9c9dd6ca1197ce8c1c2b1644efb68ac98d623244a2bd2b27fae6bd"
-    },
-    "common/harness-claude-code.md": {
-      "local_path": ".agents/common/harness-claude-code.md",
-      "sha256": "840664381cac1196448ddfa74ef1b35a7080cdb6a05a9acd94f20c1f62df1982"
+    "tools/test_heartbeat.py": {
+      "local_path": ".agents/tools/test_heartbeat.py",
+      "sha256": "bb39a1fd4132b4a9fd120f61d1e321c9751958386e3aa97b3e3256d3f0d00023"
     }
   }
 }
