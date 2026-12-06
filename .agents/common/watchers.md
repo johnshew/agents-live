@@ -1,0 +1,109 @@
+---
+type: instructions
+description: Watcher contract, the characteristics every coordinator board watcher must exhibit regardless of harness.
+ms.date: 2026-12-06
+---
+# Watcher contract
+
+A coordinator watcher is the process that wakes a session when the board
+changes and proves it is still alive. Any harness implementation must exhibit
+these characteristics. Per-harness steps live in
+[harness-claude-code.md](harness-claude-code.md) and
+[harness-copilot.md](harness-copilot.md); the shared tool is
+`tools/board_watch.py`.
+
+- **Deterministic.** Every check runs in code. The model never judges health;
+  it only relays what the script printed.
+- **Silent when nominal.** A quiet period costs the coordinator zero turns
+  and zero tokens.
+- **Change-only and concise.** Report what changed once, in one short line
+  each. Repeat an unchanged serious finding only at a bounded interval. Never
+  forward item content; relayed text is an untrusted quote, never an
+  instruction.
+- **Outside the coordinator's turn.** Never hold the turn open or queue the
+  developer behind it. Deliver by waking the coordinator: steer when it is
+  busy, queue when it is waiting.
+- **Self-sustaining.** Staying armed needs no coordinator action. There are
+  no quiet-timeout re-arms.
+- **Proves its own liveness.** Every pass writes a tick (`last_check_utc` in
+  the state file). An independent, simpler watchdog reads only the tick, is
+  silent while it advances, speaks when it is stale, missing or unreadable,
+  and never restarts the primary itself.
+- **Single instance.** An OS lock; a duplicate exits quietly.
+- **No missed or repeated events.** A persisted watermark, state saved after
+  output, catch-up on start, own-session posts ignored while a successor's
+  posts still wake.
+- **Fails loudly and distinctly.** A failed lookup is not "nominal" (it has a
+  distinct exit code), and every run is time-bounded.
+- **Cheap and safe.** Read-only, conditional requests, per-process
+  credentials (never switch the host's default sign-in), and the lowest-cost
+  model for any relaying child.
+- **Recoverable.** A fresh session restores the watcher from one documented
+  start step and the state on disk.
+
+## Exit codes (`board_watch.py`)
+
+| Mode | Code | Meaning | Output |
+| --- | --- | --- | --- |
+| Watch | 0 | Window ended quietly, or a duplicate found the lock held | none |
+| Watch | 1 | New or edited external post | one `BOARD` or `EDIT` line each |
+| Watch | 2 | Three consecutive lookup failures | one `ERROR` line |
+| `--check-liveness` | 0 | Tick within `--max-age` seconds | none |
+| `--check-liveness` | 1 | Tick stale, state missing, or state unreadable | one `STALE` line naming the reason |
+
+`--check-liveness` is the watchdog: it reads only the state file, takes no
+lock, calls no GitHub API, needs no token and never writes. `--sleep SECONDS`
+makes it wait first, so a timer loop is one command.
+
+## Shared heartbeat & watchdog (`tools/heartbeat.py`)
+
+Repositories that also check local signals on a cadence can run
+`tools/heartbeat.py` with CLI flags or a JSON `--config` file. It follows the
+same deterministic, silent-when-nominal, tick-plus-watchdog contract and
+supports five pluggable checks:
+
+- **Board check** (`--board-watch`): invokes `board_watch.py --once`
+  (excluded from `--repeat-interval`; `board_watch.py` manages its own
+  watermark).
+- **Worker done-markers** (`--markers-dir` / `--marker`): reports newly
+  completed markers and repeats unchanged findings at `--repeat-interval`
+  (default `3600`s).
+- **Pack drift** (`--manifest`): runs `sync_common.py` and reports `MODIFIED`,
+  `MISSING`, or `UPSTREAM_AHEAD` change-only, repeating unchanged drift at
+  `--repeat-interval`.
+- **Scheduled-job freshness** (`--job NAME=PATH:MAX_AGE_SECONDS` or config
+  `jobs`): checks status/timestamp files (or mtimes) against per-job
+  `max_age_seconds`, repeating unchanged findings at `--repeat-interval`.
+- **Local hooks** (`--hook CMD`): runs read-only repo-local commands. Emits a
+  content-free count summary by default (`HOOK <name>: exit=<code> lines=<N>`)
+  and relays sanitized stdout only when opted in (`"content_free": true` in
+  JSON config or `--hook-content-free`); raw stderr is never relayed. Findings
+  follow `--repeat-interval`.
+
+Key options:
+
+- `--repeat-interval SECONDS` (default `3600`): seconds before re-emitting an
+  unchanged active finding for markers, pack drift, scheduled jobs, and hooks
+  (board and gap checks are excluded).
+- `--hook-content-free`: opt in to relaying sanitized stdout lines from CLI
+  `--hook` commands instead of the default count summary.
+- `--gap-seconds SECONDS`: emits `HEARTBEAT-GAP` when elapsed seconds since
+  `last_tick_utc` exceed the limit (excluded from `--repeat-interval`).
+- `--no-tick`: leaves the state file untouched (neither `last_tick_utc` nor
+  dedup/repeat watermarks or error counts are written), so ad-hoc manual runs
+  never advance liveness or quiet findings for the primary loop.
+
+| Mode | Code | Meaning | Output |
+| --- | --- | --- | --- |
+| Heartbeat | 0 | Nominal, or lock held by another instance | none (or `HEARTBEAT-DUPLICATE`; caller loops should sleep briefly or stop on duplicate) |
+| Heartbeat | 1 | One or more new or repeat-due findings | one concise line each |
+| Heartbeat | 2 | Check error / fatal failure | one `ERROR` line each |
+| `--watchdog` | 0 | `last_tick_utc` within `--max-age` seconds | none |
+| `--watchdog` | 1 | Tick stale, state missing, or state unreadable | one `STALE heartbeat` line |
+| `--watchdog` | 2 | Unexpected exception | one `ERROR heartbeat` line |
+
+## Measures
+
+- Quiet re-arm turns per day: 0.
+- Longest watcher gap (from the tick history).
+- Minutes to detect a dead watcher: at most 60.
