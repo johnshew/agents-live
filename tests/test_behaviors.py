@@ -1092,6 +1092,72 @@ class TestProviderRegistry(unittest.TestCase):
         self.assertLessEqual({"claude", "codex", "copilot", "fake"},
                              set(providers.names()))
 
+    def test_claude_write_mode_restricts_tools_when_allowlist_is_present(self) -> None:
+        provider = providers.get("claude")
+        tools = (
+            "Read",
+            "Grep",
+            "Glob",
+            "Edit(/Notes/**)",
+            "Edit(/Updates/**)",
+            "Write(/Updates/**)",
+            "mcp__mail-ro__graph",
+            "mcp__mail-ro__graph_batch",
+        )
+        spec = agent.ResolvedSpec(
+            "claude-write-tools", "Update the notes.", "write", tools, (), (),
+            "claude", None, None,
+        )
+
+        self.assertIsNone(provider.validate(spec))
+        launch = provider.prepare(spec, agent.Request())
+
+        self.assertEqual(
+            ("--permission-mode", "default"),
+            launch.argv[launch.argv.index("--permission-mode"):
+                       launch.argv.index("--permission-mode") + 2],
+        )
+        allowed_index = launch.argv.index("--allowedTools")
+        self.assertEqual(list(tools), list(launch.argv[allowed_index + 1:
+                                                       allowed_index + 1 + len(tools)]))
+        self.assertNotIn("--dangerously-skip-permissions", launch.argv)
+
+    def test_claude_write_mode_without_allowlist_keeps_unrestricted_launch(self) -> None:
+        provider = providers.get("claude")
+        spec = agent.ResolvedSpec(
+            "claude-write", "Update the notes.", "write", (), (), (),
+            "claude", None, None,
+        )
+
+        launch = provider.prepare(spec, agent.Request())
+
+        self.assertIn("--dangerously-skip-permissions", launch.argv)
+        self.assertNotIn("--allowedTools", launch.argv)
+
+    def test_claude_plan_mode_keeps_its_read_only_allowlist(self) -> None:
+        provider = providers.get("claude")
+        tools = ("Read", "Glob", "Grep")
+        allowed = agent.ResolvedSpec(
+            "claude-plan-tools", "Inspect the notes.", "plan", tools, (), (),
+            "claude", None, None,
+        )
+
+        self.assertIsNone(provider.validate(allowed))
+        launch = provider.prepare(allowed, agent.Request())
+        allowed_index = launch.argv.index("--allowedTools")
+        self.assertEqual(list(tools), list(launch.argv[allowed_index + 1:
+                                                       allowed_index + 1 + len(tools)]))
+        self.assertNotIn("--dangerously-skip-permissions", launch.argv)
+
+        rejected = agent.ResolvedSpec(
+            "claude-plan-edit", "Edit the notes.", "plan", ("Edit(/Notes/**)",),
+            (), (), "claude", None, None,
+        )
+        self.assertEqual(
+            "plan mode cannot allow tools: Edit(/Notes/**)",
+            provider.validate(rejected),
+        )
+
     def test_codex_declares_official_host_installers(self) -> None:
         cli = providers.get("codex").cli
 
