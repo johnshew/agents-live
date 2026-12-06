@@ -32,21 +32,38 @@ shell, watcher, or subagent edge cases.
 
 ## 3. Staying responsive & board watcher runbook
 
+**Scope:** These rules apply **only to responsive agents** (coordinators,
+Chief of Staff, Coach, or any agent that must stay responsive to humans and
+other agents). **Code workers and single-task execution subagents do NOT
+need to follow this** — they may freely use `powershell(mode="async")` and
+`task(mode="background")` because they are not maintaining an open message
+queue.
+
 **Hard rule — stay responsive:**
 
-- **Never** run watchers with `powershell(mode="async")` or
-  `task(mode="background")` inside a Copilot coordinator session. Attached
-  background shells keep the session `inProgress` and silently block queued
-  `send_message` deliveries.
-- **Always** launch watchers as separate child sessions via `create_session`
-  (`relationship: "currentSession"`, `model: "gpt-6-luna"`, `worktree: false`;
-  effort is left at default because `create_session` has no effort parameter).
-- Before ending any turn, the coordinator itself must have **zero** running
-  attached shells (`list_powershell` shows nothing running) so the session
-  returns to `idle` and drains its message queue immediately.
+- **Never** run watchers or background workers with `powershell(mode="async")`
+  or `task(mode="background")` inside a responsive Copilot coordinator
+  session. **Both** attached background shells **and** background `task`
+  subagents hold the Copilot session `inProgress` and silently block queued
+  `send_message` deliveries until they exit.
+- **Always** delegate both watchers and background workers as separate child
+  sessions via `create_session` (`relationship: "currentSession"`). For
+  watchers, use `model: "gpt-6-luna"` (effort is left at default because
+  `create_session` has no effort parameter).
+- **`create_session` parameter gotcha:** Passing `worktree: false` without
+  `workspace` fails validation (`worktree requires workspace`). For
+  `relationship: "currentSession"` in the current repo, omit `worktree` (or
+  pass `workspace` explicitly).
+- Before ending any turn, a responsive coordinator must have **zero** running
+  attached shells (`list_powershell` shows nothing running) **and zero**
+  running background `task` agents (`list_agents(include_completed: false)`
+  shows nothing running) so the session returns to `idle` and drains its
+  message queue immediately.
 - If the developer says messages are queued or you are blocking, immediately
-  call `list_powershell`, stop every running attached shell, and end your turn
-  with no further tool calls so the queue drains first.
+  call `list_powershell` and `list_agents(include_completed: false)`, stop or
+  clear every running attached shell, wait for or stop any running background
+  `task` agents, and end your turn with no further tool calls so the queue
+  drains first.
 
 Contract: [watchers.md](watchers.md). Reference design: a low-cost child
 session loops one script call, relays only non-empty output, and a second,
@@ -60,9 +77,10 @@ python .agents/tools/board_watch.py --print-child-prompts --state <state> --sess
 ```
 
 1. **Primary loop.** Start a separate child session via `create_session`
-   (`relationship: "currentSession"`, `model: "gpt-6-luna"`, `worktree: false`)
-   whose only tools are the shell and `send_message`. Each cycle it runs
-   exactly one command and nothing else (no `gh`, no ad-hoc checks):
+   (`relationship: "currentSession"`, `model: "gpt-6-luna"`; omit `worktree`
+   unless `workspace` is also set) whose only tools are the shell and
+   `send_message`. Each cycle it runs exactly one command and nothing else
+   (no `gh`, no ad-hoc checks):
 
    ```powershell
    python .agents/tools/board_watch.py --state <state> --session s-<8hex> --interval 60 --max-seconds 1200

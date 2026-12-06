@@ -655,13 +655,19 @@ class EditAndFilterTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(err.getvalue(), "")
         payload = json.loads(out.getvalue())
-        self.assertEqual(set(payload.keys()), {"primary", "watchdog"})
+        self.assertEqual(set(payload.keys()), {"primary", "watchdog", "notes"})
 
         for key in ("primary", "watchdog"):
             self.assertEqual(payload[key]["relationship"], "currentSession")
             self.assertEqual(payload[key]["model"], "gpt-6-luna")
-            self.assertIs(payload[key]["worktree"], False)
+            self.assertNotIn("worktree", payload[key])
             self.assertIn(parent_uri, payload[key]["prompt"])
+
+        notes_text = " ".join(payload["notes"])
+        self.assertIn("worktree", notes_text)
+        self.assertIn("workspace", notes_text)
+        self.assertIn("0 running attached shells", notes_text)
+        self.assertIn("0 running background task agents", notes_text)
 
         primary_prompt = payload["primary"]["prompt"]
         self.assertIn("--state .local/board-watch-state.json", primary_prompt)

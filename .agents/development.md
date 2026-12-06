@@ -241,11 +241,12 @@ watcher rather than polling through an LLM loop. Follow [common/board.md](common
 and [common/watchers.md](common/watchers.md) for board identity, content-free
 checks, and the watcher contract.
 
-# For Copilot, use section 3 of
+# For responsive Copilot coordinators, use section 3 of
 # [common/harness-copilot.md](common/harness-copilot.md) to start the two
 # gpt-6-luna child sessions and keep the coordinator responsive.
-# The prompts require create_session with relationship=currentSession and worktree=false.
-# Do not leave running attached shells when ending a turn.
+# Use create_session with relationship=currentSession. Omit worktree unless
+# workspace is also set. End turns with no running attached shells or
+# background task agents.
 uv run --script .agents/tools/board_post_check.py \
   --session-tag --new --state .local/board-watch-state.json
 
