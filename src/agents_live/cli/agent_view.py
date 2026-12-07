@@ -90,7 +90,7 @@ def runtime_observations(
     *,
     failure_streaks: dict[str, int] | None = None,
     include_failure_history: bool = True,
-) -> dict[str, tuple[int | None, str, str | None]]:
+) -> dict[str, tuple[int | None, str, str | None, str]]:
     """Canonical failure and watcher state for status consumers."""
     observation_error = None
     if include_failure_history and failure_streaks is None:
@@ -102,55 +102,108 @@ def runtime_observations(
             failure_streaks = {}
             observation_error = str(exc)
     liveness = {spec.identifier: "not-required" for spec in specs}
-    watched = [
+    trigger_liveness = {spec.identifier: "not-required" for spec in specs}
+    trigger_specs = [
         spec for spec in specs
         if spec.execution is not None
-        and spec.execution.watch
         and spec.identifier in started
         and is_owner.get(spec.identifier, False)
+        and (spec.execution.schedules or spec.execution.watch)
     ]
-    if watched:
+    if trigger_specs:
         try:
-            host = runtime.current()
-            installed = {item.key: item for item in host.trigger_store.list()}
-            processes = {
-                item.key: item for item in host.supervisor.owned(role="watcher")}
-            from ..runtime import handoff
-            busy = handoff.running_watchers(tuple(processes.values()))
-            for spec in watched:
+            subscriptions = []
+            for spec in trigger_specs:
                 execution = spec.execution
-                assert execution is not None and execution.watch
-                subscription = runtime.Subscription.create(
-                    scope=f"repo:{root}", target=f"agent:{spec.identifier}",
-                    kind="watch",
-                    trigger=runtime.parse_watch(execution.watch).canonical,
+                assert execution is not None
+                target = f"agent:{spec.identifier}"
+                scope = f"repo:{root.resolve()}"
+                subscriptions.extend(
+                    runtime.Subscription.create(
+                        scope=scope, target=target, kind="schedule",
+                        trigger=runtime.parse_schedule(schedule).canonical,
+                    )
+                    for schedule in execution.schedules
                 )
-                expected = host.render(subscription)
-                trigger = installed.get(expected.key)
-                process = processes.get(expected.key)
-                if process is None:
-                    liveness[spec.identifier] = "missing"
-                elif (
-                    trigger is None
-                    or trigger.fingerprint != expected.fingerprint
-                    or process.fingerprint != expected.fingerprint
-                    or process.pid not in busy
-                    and host.supervisor.watcher_health(process) not in {"watching", "starting"}
-                ):
-                    liveness[spec.identifier] = "degraded"
-                else:
-                    liveness[spec.identifier] = "alive"
-        except Exception as exc:
+                if execution.watch:
+                    subscriptions.append(runtime.Subscription.create(
+                        scope=scope, target=target, kind="watch",
+                        trigger=runtime.parse_watch(execution.watch).canonical,
+                    ))
+            gaps = trigger_registration_gaps(tuple(subscriptions))
+            for spec in trigger_specs:
+                reasons = gaps.get(spec.identifier, ())
+                trigger_liveness[spec.identifier] = (
+                    "missing: " + "; ".join(reasons) if reasons else "registered")
+                if spec.execution is not None and spec.execution.watch:
+                    watcher_reasons = tuple(
+                        reason for reason in reasons if "watcher" in reason)
+                    if not watcher_reasons:
+                        liveness[spec.identifier] = "alive"
+                    elif any("missing active watcher" in reason
+                             for reason in watcher_reasons):
+                        liveness[spec.identifier] = "missing"
+                    else:
+                        liveness[spec.identifier] = "degraded"
+        except (OSError, RuntimeError, ValueError) as exc:
             observation_error = str(exc)
-            for spec in watched:
-                liveness[spec.identifier] = "unavailable"
+            for spec in trigger_specs:
+                trigger_liveness[spec.identifier] = "unavailable"
+                if spec.execution is not None and spec.execution.watch:
+                    liveness[spec.identifier] = "unavailable"
     return {
         spec.identifier: (
             failure_streaks.get(spec.identifier, 0)
             if failure_streaks is not None else None,
-            liveness[spec.identifier], observation_error)
+            liveness[spec.identifier], observation_error,
+            trigger_liveness[spec.identifier])
         for spec in specs
     }
+
+
+def trigger_registration_gaps(
+    subscriptions: tuple[runtime.Subscription, ...],
+) -> dict[str, tuple[str, ...]]:
+    """Return absent or inactive registrations for started-agent triggers."""
+    relevant = tuple(
+        item for item in subscriptions if item.target.startswith("agent:"))
+    if not relevant:
+        return {}
+    host = runtime.current()
+    installed = {item.key: item for item in host.trigger_store.list()}
+    processes = {
+        item.key: item for item in host.supervisor.owned(role="watcher")}
+    from ..runtime import handoff
+    busy = handoff.running_watchers(tuple(processes.values()))
+    gaps: dict[str, list[str]] = {}
+    for item in relevant:
+        identifier = item.target.removeprefix("agent:")
+        expected = host.render(item)
+        trigger = installed.get(expected.key)
+        messages = gaps.setdefault(identifier, [])
+        if trigger is None:
+            messages.append(f"missing {item.kind} registration")
+        elif trigger.fingerprint != expected.fingerprint:
+            messages.append(f"registered {item.kind} does not match definition")
+        if item.kind != "watch":
+            continue
+        process = processes.get(expected.key)
+        if process is None:
+            messages.append("missing active watcher")
+        elif (
+            trigger is None
+            or trigger.fingerprint != expected.fingerprint
+            or process.fingerprint != expected.fingerprint
+        ):
+            messages.append("watcher registration does not match definition")
+        elif (
+            process.pid not in busy
+            and host.supervisor.watcher_health(process)
+            not in {"watching", "starting"}
+        ):
+            messages.append("watcher is not active")
+    return {identifier: tuple(messages) for identifier, messages in gaps.items()
+            if messages}
 
 
 def repository_agents(
