@@ -450,6 +450,36 @@ class EditAndFilterTests(unittest.TestCase):
         self.assertFalse(f("[a @ b] STATUS a-1 (TO: knav-coord@host-1db83383): x", hq))
         self.assertFalse(f("[a @ b] STATUS a-1 (TO: cos@host-8bd8d5c6): x", hq))
 
+    def test_only_to_role_matches_host_names_without_prefix_matches(self) -> None:
+        target = ("knav-coord",)
+        for address in ("knav-coord@host-1db83383", "KNAV-COORD@HOST-OTHER"):
+            for routing in (f"TO: {address}", f"TO: cos; CC: {address}"):
+                with self.subTest(routing=routing):
+                    self.assertTrue(
+                        bw.passes_addressee_filter(f"[a @ b] STATUS a-1 ({routing}): x", target)
+                    )
+        for address in ("knav-coord-other", "knav@host-1db83383"):
+            with self.subTest(address=address):
+                self.assertFalse(
+                    bw.passes_addressee_filter(f"[a @ b] STATUS a-1 (TO: {address}): x", target)
+                )
+
+    def test_only_to_explicit_host_preserves_bare_role_and_all(self) -> None:
+        for target in ("knav-coord@host-1db83383", "knav-coord@host-other"):
+            for address in (target.upper(), "knav-coord", "ALL"):
+                with self.subTest(target=target, address=address):
+                    self.assertTrue(
+                        bw.passes_addressee_filter(
+                            f"[a @ b] STATUS a-1 (TO: {address}): x", (target,)
+                        )
+                    )
+        self.assertFalse(
+            bw.passes_addressee_filter(
+                "[a @ b] STATUS a-1 (TO: knav-coord@host-other): x",
+                ("knav-coord@host-1db83383",),
+            )
+        )
+
     def test_only_to_ignores_summary_lookalikes(self) -> None:
         f = bw.passes_addressee_filter
         target = ("knav-coord",)

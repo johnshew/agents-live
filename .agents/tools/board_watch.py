@@ -30,8 +30,8 @@ Design:
     line has a ``(TO: ...)`` group naming ALL or one of the NAMEs (including
     ``CC:`` / ``FYI:`` tokens), has `` ASK `` as post type, or has no ``(TO:``
     group at all. Bare ``<role>`` matches both bare ``<role>`` and
-    host-qualified ``<role>@host-<8hex>``; host-qualified
-    ``<role>@host-<8hex>`` matches that exact host-qualified address and bare
+    host-qualified ``<role>@<host>``; host-qualified
+    ``<role>@<host>`` matches that exact host-qualified address and bare
     ``<role>`` (ignoring posts addressed only to a different host). Filtered
     posts still advance the watermark.
   - Comments edited in place are reported as ``EDIT <id> <updated_at> <first_line>``.
@@ -65,7 +65,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, TypedDict
 
 if sys.platform == "win32":
     import msvcrt
@@ -162,7 +162,7 @@ _TO_GROUP_RE = re.compile(r"\(\s*TO:\s*([^)]*)\)", re.IGNORECASE)
 _TO_SPLIT_RE = re.compile(r"[,&/]|\band\b", re.IGNORECASE)
 _ADDR_PREFIX_RE = re.compile(r"^(?:to|cc|fyi):\s*", re.IGNORECASE)
 _HOST_QUALIFIED_ADDR_RE = re.compile(
-    r"^([a-z0-9][a-z0-9_-]*)@(host-[a-f0-9]{8})$", re.IGNORECASE
+    r"^([a-z0-9][a-z0-9_-]*)@([a-z0-9][a-z0-9_-]*)$", re.IGNORECASE
 )
 
 
@@ -198,7 +198,7 @@ def _address_matches(addr: str, wanted: str) -> bool:
     want_role, want_host = _parse_address_token(wanted)
     if addr_role != want_role:
         return False
-    # Bare <role> matches <role>@host-<8hex>, and <role>@host-<8hex> matches
+    # Bare <role> matches <role>@<host>, and <role>@<host> matches
     # bare <role> (while rejecting a different explicit host tag).
     return addr_host is None or want_host is None or addr_host == want_host
 
@@ -442,7 +442,7 @@ def evaluate_poll(
             if recorded is not None:
                 edited = bool(updated_at) and updated_at > recorded
             else:
-                edited = bool(old_since) and bool(updated_at) and updated_at > old_since
+                edited = bool(old_since and updated_at and updated_at > old_since)
         for ts in (created_at, updated_at):
             if ts and (not newest_since or ts > newest_since):
                 newest_since = ts
@@ -609,6 +609,12 @@ def check_liveness(
     return 0
 
 
+class ChildPrompts(TypedDict):
+    primary: dict[str, str]
+    watchdog: dict[str, str]
+    notes: list[str]
+
+
 def build_child_prompts(
     *,
     state_path: Path,
@@ -618,7 +624,7 @@ def build_child_prompts(
     issue: int = DEFAULT_ISSUE,
     gh_user: str = DEFAULT_GH_USER,
     only_to: tuple[str, ...] = (),
-) -> dict[str, dict[str, Any]]:
+) -> ChildPrompts:
     """Build ready-to-use Copilot create_session payloads for watcher children."""
     state_arg = state_path.as_posix()
     primary_parts = [

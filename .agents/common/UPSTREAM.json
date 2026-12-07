@@ -1,7 +1,7 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "708217d4811502b1d11014224d1ab87f1784608e",
-  "synced_at_utc": "2026-12-07T13:33:43Z",
+  "synced_sha": "277251b85b00a5c6385f2902654bf410750f6cf1",
+  "synced_at_utc": "2026-12-07T14:39:53Z",
   "wave": 1,
   "files": {
     "common/README.md": {
@@ -50,7 +50,7 @@
     },
     "tools/board_watch.py": {
       "local_path": ".agents/tools/board_watch.py",
-      "sha256": "7b3fca3125d51035e05a81eab2d655c8fd101842df11c3afae41f5581031adf4"
+      "sha256": "3ac0859507ae4036680675fea8e6baaee39bd56d02e98d6795820758fbbc1100"
     },
     "tools/board_post_check.py": {
       "local_path": ".agents/tools/board_post_check.py",
@@ -66,7 +66,7 @@
     },
     "tools/test_board_watch.py": {
       "local_path": ".agents/tools/test_board_watch.py",
-      "sha256": "b12a241aee2963e77e4bc07dc0d46212a899f36ebac7951a705158f4e033055e"
+      "sha256": "a4414197e31e056610b73f72877aa67339daac4d3b74bd7b92ab62329ca15605"
     },
     "tools/test_board_post_check.py": {
       "local_path": ".agents/tools/test_board_post_check.py",
