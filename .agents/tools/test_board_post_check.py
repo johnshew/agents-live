@@ -1,0 +1,398 @@
+"""Unit tests for board_post_check.py."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import board_post_check
+from board_post_check import (
+    allocate_next_label,
+    check_and_claim_label,
+    check_live_duplicate,
+    check_post,
+    compute_host_tag,
+    extract_label,
+    fetch_issue_labels,
+    generate_session_tag,
+    get_or_create_session_tag,
+    highest_role_label_on_issue,
+)
+
+LOCAL_HOST_TAG = compute_host_tag()
+
+VALID_POST = f"""[cos @ copilot | {LOCAL_HOST_TAG}] ASK cos-6 (TO: ALL): Adopt factory practices?
+
+- VERIFY: prove regression tests fail without the fix.
+- Safety in tools: run board_post_check.py before posting.
+- Phase 0: coder + reviewer agree on plan before coding.
+- Check time: 2026-12-05T18:00Z.
+"""
+
+
+class BoardPostCheckTests(unittest.TestCase):
+    def test_valid_post_passes(self) -> None:
+        self.assertEqual(check_post(VALID_POST), [])
+
+    def test_empty_post_fails(self) -> None:
+        self.assertTrue(check_post("   \n"))
+
+    def test_missing_header_fails(self) -> None:
+        violations = check_post("ASK cos-6 (TO: ALL): missing header")
+        self.assertTrue(any("header" in v.lower() for v in violations))
+
+    def test_windows_path_blocked(self) -> None:
+        post = VALID_POST + "\n- See D:\\cos\\AGENTS.md for details.\n"
+        violations = check_post(post)
+        self.assertTrue(any("Windows absolute" in v for v in violations))
+
+    def test_unix_path_blocked(self) -> None:
+        post = VALID_POST + "\n- See /Users/example/repo/file.md.\n"
+        violations = check_post(post)
+        self.assertTrue(any("Unix absolute" in v for v in violations))
+
+    def test_email_blocked_but_board_header_at_allowed(self) -> None:
+        post = VALID_POST + "\n- Contact someone@example.com.\n"
+        violations = check_post(post)
+        self.assertTrue(any("email" in v.lower() for v in violations))
+
+    def test_secret_token_blocked(self) -> None:
+        post = VALID_POST + "\n- Token: ghp_1234567890abcdefghij1234567890abcd\n"
+        violations = check_post(post)
+        self.assertTrue(any("secret" in v.lower() for v in violations))
+
+    def test_long_blockquote_blocked(self) -> None:
+        post = (
+            VALID_POST
+            + "\n> This is a quoted source body that clearly exceeds forty characters in length.\n"
+        )
+        violations = check_post(post)
+        self.assertTrue(any("blockquote" in v.lower() for v in violations))
+
+    def test_long_double_quoted_string_blocked(self) -> None:
+        post = (
+            VALID_POST
+            + '\n- Body: "This quoted source excerpt is definitely longer than forty characters."\n'
+        )
+        violations = check_post(post)
+        self.assertTrue(any("quoted string" in v.lower() for v in violations))
+
+    def test_short_quote_allowed(self) -> None:
+        post = (
+            f"[cos @ copilot | {LOCAL_HOST_TAG}] Note:\n\n"
+            '- Short phrase "a test that cannot fail" is fine.\n'
+        )
+        self.assertEqual(check_post(post), [])
+
+    def test_bullet_limit_enforced(self) -> None:
+        post = (
+            f"[cos @ copilot | {LOCAL_HOST_TAG}] Too many bullets:\n"
+            "- 1\n- 2\n- 3\n- 4\n- 5\n- 6\n"
+        )
+        violations = check_post(post)
+        self.assertTrue(any("Too many bullets" in v for v in violations))
+
+    def test_extract_label(self) -> None:
+        self.assertEqual(extract_label(VALID_POST), ("cos", 6))
+        self.assertEqual(
+            extract_label("[coach @ claude-code | host-6710b81e] coach-17: hi"),
+            ("coach", 17),
+        )
+        self.assertIsNone(extract_label("[cos @ copilot | host-6710b81e] Note: hi"))
+
+    def test_atomic_allocate_next_label_prevents_collision(self) -> None:
+        seq = Path(tempfile.mkdtemp()) / "board-seq.json"
+        self.assertEqual(allocate_next_label("cos", seq, min_next=14), "cos-14")
+        self.assertEqual(allocate_next_label("cos", seq, min_next=14), "cos-15")
+        self.assertEqual(allocate_next_label("coach", seq), "coach-1")
+
+    def test_check_and_claim_blocks_duplicate_label(self) -> None:
+        seq = Path(tempfile.mkdtemp()) / "board-seq.json"
+        allocate_next_label("cos", seq, min_next=13)
+        dup_post = "[cos @ copilot | host-6710b81e] ANNOUNCE cos-12 (TO: ALL): dup\n"
+        violations = check_and_claim_label(dup_post, seq, claim=True)
+        self.assertTrue(any("Duplicate" in v and "cos-14" in v for v in violations))
+
+        fresh_post = "[cos @ copilot | host-6710b81e] ASK cos-14 (TO: ALL): fresh\n"
+        self.assertEqual(check_and_claim_label(fresh_post, seq, claim=True), [])
+        # Second tab trying cos-14 is now blocked.
+        self.assertTrue(check_and_claim_label(fresh_post, seq, claim=True))
+
+    def test_check_live_duplicate_blocks_existing_issue_label(self) -> None:
+        post = "[cos @ copilot | host-6710b81e] ANNOUNCE cos-12 (TO: ALL): hi\n"
+        violations = check_live_duplicate(
+            post,
+            "johnshew/life#419",
+            fetcher=lambda _ref: {"cos-12", "coach-17"},
+        )
+        self.assertTrue(any("cos-12" in v for v in violations))
+        self.assertEqual(
+            check_live_duplicate(
+                "[cos @ copilot | host-6710b81e] ASK cos-14 (TO: ALL): hi\n",
+                "johnshew/life#419",
+                fetcher=lambda _ref: {"cos-12", "coach-17"},
+            ),
+            [],
+        )
+
+    def test_host_tag_and_dated_coordinator_header(self) -> None:
+        tag = compute_host_tag("My-Workstation")
+        self.assertEqual(tag, compute_host_tag("my-workstation"))
+        self.assertRegex(tag, r"^host-[0-9a-f]{8}$")
+        dated_post = (
+            f"[life-20261205 @ claude-code | {tag}] STATUS life-12 (TO: ALL): online.\n"
+        )
+        self.assertEqual(check_post(dated_post, allow_host_mismatch=True), [])
+        self.assertEqual(extract_label(dated_post), ("life", 12))
+
+    def test_host_tag_matching_local_machine_passes(self) -> None:
+        post = f"[cos @ copilot | {LOCAL_HOST_TAG} | s-1a2b3c4d] STATUS cos-10 (TO: ALL): ok.\n"
+        self.assertEqual(check_post(post), [])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = board_post_check.main(["--text", post])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_host_tag_mismatch_fails_with_helpful_error(self) -> None:
+        other_tag = "host-00000000" if LOCAL_HOST_TAG != "host-00000000" else "host-ffffffff"
+        post = f"[cos @ copilot | {other_tag} | s-1a2b3c4d] STATUS cos-10 (TO: ALL): ok.\n"
+        violations = check_post(post)
+        self.assertEqual(len(violations), 1)
+        self.assertIn(other_tag, violations[0])
+        self.assertIn(LOCAL_HOST_TAG, violations[0])
+        self.assertIn("python .agents/tools/board_post_check.py --host-tag", violations[0])
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = board_post_check.main(["--text", post])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("BLOCKED:", err.getvalue())
+        self.assertIn(other_tag, err.getvalue())
+        self.assertIn(LOCAL_HOST_TAG, err.getvalue())
+        self.assertIn("--host-tag", err.getvalue())
+
+    def test_allow_host_mismatch_overrides_mismatch(self) -> None:
+        other_tag = "host-00000000" if LOCAL_HOST_TAG != "host-00000000" else "host-ffffffff"
+        post = f"[cos @ copilot | {other_tag} | s-1a2b3c4d] STATUS cos-10 (TO: ALL): ok.\n"
+        self.assertEqual(check_post(post, allow_host_mismatch=True), [])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = board_post_check.main(["--text", post, "--allow-host-mismatch"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_malformed_host_tag_fails_header_check(self) -> None:
+        for bad_tag in ("host-laptop", "host-6710b81", "host-6710b81e9"):
+            post = f"[cos @ copilot | {bad_tag} | s-1a2b3c4d] STATUS cos-10 (TO: ALL): ok.\n"
+            violations = check_post(post)
+            self.assertTrue(
+                any("header" in v.lower() for v in violations),
+                f"Expected header violation for {bad_tag}, got: {violations}",
+            )
+            self.assertTrue(
+                any("header" in v.lower() for v in check_post(post, require_session=True)),
+                f"Expected session header violation for {bad_tag}",
+            )
+
+    def test_session_header_optional_vs_required(self) -> None:
+        with_session = f"[cos @ copilot | {LOCAL_HOST_TAG} | s-1a2b3c4d] STATUS cos-10 (TO: ALL): ok.\n"
+        without_session = f"[cos @ copilot | {LOCAL_HOST_TAG}] STATUS cos-10 (TO: ALL): ok.\n"
+        bad_session = f"[cos @ copilot | {LOCAL_HOST_TAG} | s-xyz] STATUS cos-10 (TO: ALL): ok.\n"
+
+        self.assertEqual(check_post(with_session), [])
+        self.assertEqual(check_post(without_session), [])
+        self.assertTrue(check_post(bad_session))
+
+        self.assertEqual(check_post(with_session, require_session=True), [])
+        violations = check_post(without_session, require_session=True)
+        self.assertTrue(any("s-<8hex>" in v for v in violations))
+        self.assertTrue(check_post(bad_session, require_session=True))
+
+    def test_generate_session_tag_format(self) -> None:
+        tag1 = generate_session_tag()
+        tag2 = generate_session_tag()
+        self.assertRegex(tag1, r"^s-[0-9a-f]{8}$")
+        self.assertRegex(tag2, r"^s-[0-9a-f]{8}$")
+        self.assertNotEqual(tag1, tag2)
+
+    def test_highest_role_label_on_issue(self) -> None:
+        labels = {"cos-3", "cos-12", "cos-9", "coach-25", "cos-work-99"}
+        self.assertEqual(
+            highest_role_label_on_issue("cos", "johnshew/life#419", fetcher=lambda _ref: labels),
+            12,
+        )
+        self.assertEqual(
+            highest_role_label_on_issue("coach", "johnshew/life#419", fetcher=lambda _ref: labels),
+            25,
+        )
+        self.assertEqual(
+            highest_role_label_on_issue("life", "johnshew/life#419", fetcher=lambda _ref: labels),
+            0,
+        )
+
+    def test_session_tag_with_state_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "watch-state.json"
+            state_path.write_text(json.dumps({"last_comment_id": 42}) + "\n", encoding="utf-8")
+
+            out1 = io.StringIO()
+            with contextlib.redirect_stdout(out1):
+                rc1 = board_post_check.main(["--session-tag", "--state", str(state_path)])
+            self.assertEqual(rc1, 0)
+            tag1 = out1.getvalue().strip()
+            self.assertRegex(tag1, r"^s-[0-9a-f]{8}$")
+
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["session_tag"], tag1)
+            self.assertEqual(saved["last_comment_id"], 42)
+
+            out2 = io.StringIO()
+            with contextlib.redirect_stdout(out2):
+                rc2 = board_post_check.main(["--session-tag", "--state", str(state_path)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(out2.getvalue().strip(), tag1)
+            self.assertEqual(get_or_create_session_tag(state_path), tag1)
+
+    def test_session_tag_new_flag_mints_fresh_tag_while_plain_reuses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "watch-state.json"
+            state_path.write_text(json.dumps({"last_comment_id": 99}) + "\n", encoding="utf-8")
+
+            # Session 1 mints a fresh tag with --new.
+            out1 = io.StringIO()
+            with contextlib.redirect_stdout(out1):
+                rc1 = board_post_check.main(["--session-tag", "--new", "--state", str(state_path)])
+            self.assertEqual(rc1, 0)
+            tag1 = out1.getvalue().strip()
+            self.assertRegex(tag1, r"^s-[0-9a-f]{8}$")
+
+            # Plain --session-tag --state reuses Session 1's tag (e.g. after compaction).
+            out1_reuse = io.StringIO()
+            with contextlib.redirect_stdout(out1_reuse):
+                rc1_reuse = board_post_check.main(["--session-tag", "--state", str(state_path)])
+            self.assertEqual(rc1_reuse, 0)
+            self.assertEqual(out1_reuse.getvalue().strip(), tag1)
+
+            # Session 2 on the same state file mints a distinct tag with --new.
+            out2 = io.StringIO()
+            with contextlib.redirect_stdout(out2):
+                rc2 = board_post_check.main(["--session-tag", "--new", "--state", str(state_path)])
+            self.assertEqual(rc2, 0)
+            tag2 = out2.getvalue().strip()
+            self.assertRegex(tag2, r"^s-[0-9a-f]{8}$")
+            self.assertNotEqual(tag2, tag1)
+
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["session_tag"], tag2)
+            self.assertEqual(saved["last_comment_id"], 99)
+
+            # Plain --session-tag --state now reuses Session 2's tag.
+            out2_reuse = io.StringIO()
+            with contextlib.redirect_stdout(out2_reuse):
+                rc2_reuse = board_post_check.main(["--session-tag", "--state", str(state_path)])
+            self.assertEqual(rc2_reuse, 0)
+            self.assertEqual(out2_reuse.getvalue().strip(), tag2)
+
+            # Even on a simulated random collision, force_new retries for a distinct tag.
+            with mock.patch.object(
+                board_post_check,
+                "generate_session_tag",
+                side_effect=[tag2, "s-deadbeef"],
+            ):
+                tag3 = get_or_create_session_tag(state_path, force_new=True)
+            self.assertEqual(tag3, "s-deadbeef")
+            self.assertNotEqual(tag3, tag2)
+
+    def test_next_label_check_issue_fails_closed_on_fetcher_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            seq_path = Path(tmp) / "board-seq.json"
+            with mock.patch.object(
+                board_post_check,
+                "fetch_issue_labels",
+                side_effect=RuntimeError("gh api failed (1)"),
+            ):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = board_post_check.main(
+                        [
+                            "--next-label",
+                            "cos",
+                            "--seq-file",
+                            str(seq_path),
+                            "--check-issue",
+                            "johnshew/life#419",
+                        ]
+                    )
+            self.assertEqual(rc, 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("BLOCKED:", err.getvalue())
+            self.assertIn("gh api failed (1)", err.getvalue())
+            self.assertFalse(seq_path.exists())
+
+
+class AccountIsolationTests(unittest.TestCase):
+    def test_board_read_binds_personal_token_without_switching_auth(self) -> None:
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append((command, kwargs))
+            if command[:3] == ["gh", "auth", "token"]:
+                return subprocess.CompletedProcess(command, 0, "test-token\n", "")
+            return subprocess.CompletedProcess(command, 0, VALID_POST, "")
+
+        clean = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in {"GH_TOKEN", "GITHUB_TOKEN"}
+        }
+        with (
+            mock.patch.dict(os.environ, clean, clear=True),
+            mock.patch.object(board_post_check.subprocess, "run", side_effect=run),
+        ):
+            self.assertEqual(
+                fetch_issue_labels("johnshew/life#419", gh_user="johnshew"),
+                {"cos-6"},
+            )
+            self.assertNotIn("GH_TOKEN", os.environ)
+        self.assertEqual(
+            calls[0][0],
+            ["gh", "auth", "token", "--hostname", "github.com", "--user", "johnshew"],
+        )
+        self.assertEqual(calls[1][1]["env"]["GH_TOKEN"], "test-token")
+        self.assertFalse(
+            any(command[:3] == ["gh", "auth", "switch"] for command, _ in calls)
+        )
+
+    def test_explicit_process_token_is_preserved(self) -> None:
+        with (
+            mock.patch.dict(
+                os.environ, {"GH_TOKEN": "explicit-test-token"}, clear=False
+            ),
+            mock.patch.object(
+                board_post_check.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, VALID_POST, ""),
+            ) as run,
+        ):
+            self.assertEqual(
+                fetch_issue_labels("johnshew/life#419", gh_user="johnshew"),
+                {"cos-6"},
+            )
+            self.assertEqual(os.environ["GH_TOKEN"], "explicit-test-token")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(
+            run.call_args.kwargs["env"]["GH_TOKEN"], "explicit-test-token"
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

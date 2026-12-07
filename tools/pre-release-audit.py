@@ -102,6 +102,7 @@ SAFE_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"Path\.home\(\)"),  # Python dynamic home resolution
     re.compile(r"/home/user/"),  # Generic doc example paths
     re.compile(r"/home/you/"),  # Generic doc example paths
+    re.compile(r"/Users/example/"),  # Generic doc example paths
     re.compile(r"alice@|bob@|jane@"),  # Common doc example names
 ]
 
@@ -345,8 +346,11 @@ def scan_file(
     lines = content.splitlines()
     names = machine_names or []
 
+    rel_posix = relative.as_posix()
+    is_vendored_common = rel_posix.startswith(".agents/common/")
+
     for line_num, line in enumerate(lines, 1):
-        if path.suffix.lower() == ".md" and "—" in line:
+        if path.suffix.lower() == ".md" and not is_vendored_common and "—" in line:
             findings.append(f"  {relative}:{line_num}: Em dash in shipped Markdown")
 
         folded = line.casefold()
