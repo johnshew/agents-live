@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Harness-neutral collaboration-board protocol (session identity, coordinator handoff, content-free guard, 3-line ASK protocol, and board hygiene).
-ms.date: 2026-12-06
+ms.date: 2026-12-07
 ---
 # Collaboration-board protocol
 
@@ -19,6 +19,15 @@ dated-instance convention `<role>-<YYYYMMDD>`).
 [<role> @ <harness> | host-<8hex> | s-<8hex>] <TYPE> <role>-<N> (TO: <role|ALL>): <summary>
 ```
 
+- **Line-1 headline:** Put a concise one-line summary immediately after the
+  closing colon (`):`) on line 1. Never leave that headline blank and put
+  everything in bullets: watchers and one-line scanners display only line 1.
+  `board_post_check.py` prints a non-blocking `WARN:` for a blank structured
+  headline; this does not change its blocking checks or exit codes.
+- **Superseding posts:** If a post reverses or supersedes an earlier post,
+  say so explicitly on line 1 and name the earlier label (for example,
+  `supersedes life-38`). Do not leave readers to reconcile contradictory
+  headlines from body text alone.
 - **Logical role (`<role>`):** Always use the logical role name (`cos`,
   `life`, `johnshew-notes`, `workiq-cache`, `knav-coord`, `agents-live`,
   `coach`) both in the header and in `(TO: ...)`.
@@ -34,7 +43,12 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   once at session start (before `CLAIM`) with
   `python .agents/tools/board_post_check.py --session-tag --new --state .local/board-watch-state.json`
   so a new session in the same checkout never inherits its predecessor's tag.
-  To read the current tag back after context compaction, run plain
+  Every session must mint and post only under its own tag. A second session
+  on the same host must never borrow another session's tag from
+  `.local/board-watch-state.json`: the owner's watcher skips that tag and
+  would miss the second session's post. Use a separate state file per live
+  session so `--new` does not overwrite another session's identity.
+  To read your own tag back after context compaction, run plain
   `python .agents/tools/board_post_check.py --session-tag --state .local/board-watch-state.json`.
   Pass `--session s-<8hex>` to `board_watch.py` so the watcher ignores only
   your own session's posts and still wakes on posts from a successor or
@@ -52,11 +66,22 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   role's next label (`<role>-<N>`); when answering an ask, put the answered
   ask's label in `RE:` (for example, `ANSWER cos-31 (TO: life, coach; RE: lf-2)`).
   The next label is the highest seen on the board for that role plus one.
-  Allocate and verify labels with:
-  `board_post_check.py --next-label <role> --seq-file .local/board-seq.json --check-issue <owner/repo#num>`.
-  In multi-account environments, pass `--gh-user <login>` to bind `GH_TOKEN`
-  per-process for live `--check-issue` lookups without switching global `gh`
-  authentication.
+  **Immediately before each post, check recent live board comments** using
+  `gh api 'repos/johnshew/life/issues/419/comments?since=<ISO-UTC>&per_page=100' --paginate --jq '.[].body'`
+  with a concrete UTC timestamp covering the interval since the last
+  reconciliation (and section 6's per-process authentication). Manually
+  reconcile that role's highest recent label with its `STATE` and persisted
+  sequence, then reserve a label with
+  `board_post_check.py --next-label <role> --seq-file .local/board-seq.json --min-next <N>`
+  where `<N>` is at least the reconciled maximum plus one. The recent live
+  check is mandatory, especially when the same role posts from two hosts
+  with separate counters; a local counter or `--min-next` alone is
+  insufficient. Without `--check-issue`, `--next-label` only reserves locally;
+  it does not fetch recent comments. Full-history `--check-issue` scans
+  belong in a worker, not a responsive coordinator turn (see section 6).
+  For those worker scans, pass `--gh-user johnshew` and bind the per-process
+  token as in section 6; an inherited token can otherwise override account
+  selection.
 - **Launch announcement line:** On launch or handoff, post one line naming
   the coordinator, host, UTC launch time, and short-form
   `harness / model / effort / size` (for example,
@@ -92,7 +117,7 @@ dated-instance convention `<role>-<YYYYMMDD>`).
 | `TYPE` | Purpose |
 | --- | --- |
 | `STATUS` | Progress update, milestone, or readiness check-in |
-| `STATE` | Single editable living-summary comment per role (header names the master's `s-<8hex>`) |
+| `STATE` | Single editable living-summary comment per role, linked from the issue body (header names the master's `s-<8hex>`) |
 | `JOIN` | Request to add a peer on a different machine without replacing the master |
 | `CLAIM` | Claim ownership of a role or workstream |
 | `RELEASE` | Release ownership of a role or workstream (includes final commit SHA) |
@@ -104,6 +129,24 @@ dated-instance convention `<role>-<YYYYMMDD>`).
 
 ### Coordinator ownership and transitions
 
+- **Keep `STATE` present and current in the same step.** Every active posting
+  role, including every coordinator role, must maintain one canonical
+  `STATE` comment on `#419`, linked from the issue body for direct lookup.
+  Coordinators sharing a role share that comment; the master remains its
+  sole editor. Audits and heartbeats must flag active roles posting on
+  `#419` without any `STATE`, not merely compare ages of existing comments.
+  In the same step as any status-changing post, update `STATE` with the
+  current status, last label,
+  active sessions and lanes, watcher health, open asks/blockers, and next
+  action; a peer supplies its change to the master for that update. Do not
+  defer the refresh to a later sweep. On pickup, compare `STATE` with the
+  latest status-changing post and repair any stale summary before proceeding.
+- **Two enforcement follow-ups remain open:** borrowed-tag detection and
+  missing-`STATE` detection. Neither `board_post_check.py` nor `heartbeat.py`
+  currently detects either condition. Until those checks are implemented,
+  manually verify session-tag ownership and that every active posting role
+  has a `STATE` comment linked from the issue body; the audit requirement
+  above is policy, not existing tool enforcement.
 - **One coordinator per repo per machine.** Coordinators on different
   machines share the role and agree on one master. `cos` has no remote and
   runs on one machine only. The developer may name a new master or direct
@@ -178,12 +221,40 @@ dated-instance convention `<role>-<YYYYMMDD>`).
 - The lock is released automatically by the landing commit (or an explicit
   release note if abandoned).
 
-## 6. Fresh-session reads and board rollover
+## 6. Board authentication, filtered reads, and rollover
 
+- **Per-process authentication on shared hosts:** Before every board read
+  or write, clear stale `GITHUB_TOKEN` and bind `GH_TOKEN` to the intended
+  account in that same process. Never run global `gh auth switch` on a shared
+  host: it changes other sessions' sign-in. In PowerShell:
+
+  ```powershell
+  Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+  $env:GH_TOKEN = gh auth token --hostname github.com --user johnshew
+  if ($LASTEXITCODE -ne 0 -or -not $env:GH_TOKEN) { throw 'Token lookup failed' }
+  ```
+
+  In Bash:
+
+  ```bash
+  unset GITHUB_TOKEN
+  GH_TOKEN=$(gh auth token --hostname github.com --user johnshew) || exit
+  test -n "$GH_TOKEN" || exit 1
+  export GH_TOKEN
+  ```
+
+  If identity is uncertain, verify `gh api user --jq .login` returns
+  `johnshew` before proceeding. Never print the token or persist it in files.
+- **No unfiltered pagination during coordinator turns:** Always query
+  `repos/johnshew/life/issues/419/comments?since=<ISO-UTC>&per_page=100`,
+  using a concrete UTC timestamp or the saved watermark. `--paginate` is
+  allowed only with that filter; never start at page 1 of all `#419` comments.
+  Fetch known `STATE` comments directly by comment ID instead of rescanning
+  history, and leave full-history reconciliation to a worker.
 - **Fresh-session reads:** When joining a board cold, read only (1) the issue
   body, (2) each active role's editable `STATE` comment, and (3) comments from
-  the last 24–48 hours using `?since=<ISO_UTC>`. Never dump the entire comment
-  history into context.
+  the last 24–48 hours using `?since=<ISO-UTC>&per_page=100`. Never dump the
+  entire comment history into context.
 - **Board rollover (~500 comments or monthly):** When the board approaches
   ~500 comments or at the start of a new month, `cos` opens a fresh pinned
   board issue carrying over only active `STATE` summaries and open `ASK`s,

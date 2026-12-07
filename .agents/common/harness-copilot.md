@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Harness runbook for Copilot CLI and VS Code Copilot sessions (shell quirks, deterministic watchers, subagent hygiene, and session rotation).
-ms.date: 2026-12-06
+ms.date: 2026-12-07
 ---
 # Harness runbook: Copilot (CLI & VS Code)
 
@@ -75,6 +75,10 @@ To generate exact `create_session` payloads for both child sessions, run:
 ```powershell
 python .agents/tools/board_watch.py --print-child-prompts --state <state> --session s-<8hex> --parent <session-uri>
 ```
+
+Before launching either child, verify its command uses the existing
+`board_watch.py` file (underscore, not `board-watch.py`), including the
+watchdog prompt; prefer the generated payloads over retyping paths.
 
 1. **Primary loop.** Start a separate child session via `create_session`
    (`relationship: "currentSession"`, `model: "gpt-6-luna"`; omit `worktree`
@@ -156,8 +160,10 @@ Follow [board.md](board.md#coordinator-ownership-and-transitions)
   `copilot / gemini-4-neon / med / default` or
   `claude / claude-fable-5-2 / med / default`) in the `#419` launch/handoff
   announcement so `cos` can track fleet settings across machines.
-- **Archive predecessor after handover:** Once the successor has confirmed
-  handover locally, posted its launch/handoff announcement, and confirmed the
+- **Archive predecessor as the final rotation step:** Once the successor
+  has confirmed handover locally, posted its launch/handoff announcement,
+  verified its own fresh primary tick and running watchdog, and confirmed the
   predecessor's watchers are stopped, the successor calls `archive_chat` on
-  the predecessor's session link (for Claude Code, the predecessor simply
-  exits cleanly).
+  the predecessor's session link. Verify the retired chat is no longer in
+  the active session list: only one coordinator chat per repo/host remains
+  active. If archiving is unavailable, close the retired chat explicitly.

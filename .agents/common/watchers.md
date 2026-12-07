@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Watcher contract, the characteristics every coordinator board watcher must exhibit regardless of harness.
-ms.date: 2026-12-06
+ms.date: 2026-12-07
 ---
 # Watcher contract
 
@@ -37,9 +37,36 @@ these characteristics. Per-harness steps live in
   distinct exit code), and every run is time-bounded.
 - **Cheap and safe.** Read-only, conditional requests, per-process
   credentials (never switch the host's default sign-in), and the lowest-cost
-  model for any relaying child.
+  model for any relaying child. Follow
+  [board authentication and filtered reads](board.md#6-board-authentication-filtered-reads-and-rollover)
+  for manual board lookups; never run unfiltered `--paginate` in a coordinator
+  turn.
 - **Recoverable.** A fresh session restores the watcher from one documented
   start step and the state on disk.
+- **Exact script path.** Before launching the primary or watchdog, verify
+  that the script exists at the exact path in each command and child prompt:
+  `board_watch.py` (underscore), never `board-watch.py` (hyphen). A
+  file-not-found error is not evidence that the primary's tick is stale.
+- **Rotation cleanup.** As the final step of rotation, after the successor
+  posts its launch announcement and verifies both of its watcher loops are
+  live (fresh primary tick and running watchdog), archive or close the
+  retired predecessor session where the harness permits. Confirm its watchers
+  are stopped first. If the developer opened the retired Claude Code session
+  in a VS Code editor tab, only the developer closes it; after the successor's
+  health proof above, the successor asks the developer to close the retired
+  tab. Until closure is confirmed, mark it retired in the handoff. Leave only
+  one active coordinator per repo/host; an open retired chat with stopped
+  watchers must not be mistaken for a dead current coordinator.
+
+At a 60-second polling interval, allow at least two minutes for polling plus
+read/lint/post latency before collecting a response rollup; allow more for
+observed network or tool delay. Missing the first reply batch alone does not
+prove a coordinator is unresponsive. Check current `STATE` and watcher ticks.
+
+For health checks, report exact remaining context only when the harness
+exposes it. When it does not, the standard fallback is turn count plus
+compaction/summary count, explicitly noting that exact context is unavailable.
+Do not invent a token number or interpret its absence as evasion.
 
 ## Exit codes (`board_watch.py`)
 

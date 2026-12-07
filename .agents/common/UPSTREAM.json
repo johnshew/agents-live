@@ -1,7 +1,7 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "e2cb7221ecfaa2692f2ac13e3a9a707e8f79357c",
-  "synced_at_utc": "2026-12-06T17:19:04Z",
+  "synced_sha": "708217d4811502b1d11014224d1ab87f1784608e",
+  "synced_at_utc": "2026-12-07T13:33:43Z",
   "wave": 1,
   "files": {
     "common/README.md": {
@@ -18,7 +18,7 @@
     },
     "common/board.md": {
       "local_path": ".agents/common/board.md",
-      "sha256": "2dfcf4f135196ad55581bcb0e6d57baf1bdd78e46c7f97d40db2ca1bd5114cac"
+      "sha256": "b2c0a4632507c7000048902ee144c0c40f5c366698635fe4e9c535df830f448c"
     },
     "common/delegation-and-slices.md": {
       "local_path": ".agents/common/delegation-and-slices.md",
@@ -34,11 +34,11 @@
     },
     "common/harness-copilot.md": {
       "local_path": ".agents/common/harness-copilot.md",
-      "sha256": "b285efcff5694de351ac77a6243c4f965559ad2bdc5a763bbb6ed5e9950beed8"
+      "sha256": "303f63ade40b91c4efeff64cce52acc1ec6170c5b1f4b07a25d374c5abb3ce35"
     },
     "common/harness-claude-code.md": {
       "local_path": ".agents/common/harness-claude-code.md",
-      "sha256": "d97c183c2f390b0c8900e55ff593fa9a464ae38f247e15d7f7331b5f7c8cd6fc"
+      "sha256": "95a80a69bc723a6ac5fb37a8efb0f8c1883635b9cd097482c39af66a5e7230bd"
     },
     "common/sources.md": {
       "local_path": ".agents/common/sources.md",
@@ -46,7 +46,7 @@
     },
     "common/watchers.md": {
       "local_path": ".agents/common/watchers.md",
-      "sha256": "c4af4b743bf2b1880657a73bbc1b5b038b37ec0be17e7b89a43c05587c3a089d"
+      "sha256": "3555e23e614ac927825c8be52a17abe97b4dbda16c811a395d42f81b23095ed6"
     },
     "tools/board_watch.py": {
       "local_path": ".agents/tools/board_watch.py",
@@ -54,7 +54,7 @@
     },
     "tools/board_post_check.py": {
       "local_path": ".agents/tools/board_post_check.py",
-      "sha256": "5ec541f542a2bc94d71f19664bc85808ad5dae262a4a6c7dbf997a87be704bb3"
+      "sha256": "0e27d4cc250033a59da9df10fb7517a807ae0035c252b1f5b743b3df10affde3"
     },
     "tools/sync_common.py": {
       "local_path": ".agents/tools/sync_common.py",
@@ -70,7 +70,7 @@
     },
     "tools/test_board_post_check.py": {
       "local_path": ".agents/tools/test_board_post_check.py",
-      "sha256": "cc08aa74ca682b9ea3bf0ca8c4173b65b371396dedcce1fecabc11575d8a1203"
+      "sha256": "05a9e87acdfa8b45bcdc0b83cbc6df2a816a4e42447144092a50c0bffa390252"
     },
     "tools/test_sync_common.py": {
       "local_path": ".agents/tools/test_sync_common.py",
