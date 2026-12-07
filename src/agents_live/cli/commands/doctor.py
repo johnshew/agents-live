@@ -136,6 +136,22 @@ def main(argv: list[str] | None = None) -> int:
                         "a newer agents-live runtime"
                     ),
                 })
+            if isinstance(collected, lifecycle.Collected):
+                try:
+                    gaps = agent_view.trigger_registration_gaps(
+                        collected.subscriptions)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    checks.append({
+                        "check": "started triggers", "ok": False,
+                        "detail": f"registrations cannot be verified: {exc}",
+                    })
+                else:
+                    for identifier, reasons in sorted(gaps.items()):
+                        checks.append({
+                            "check": f"started trigger {identifier}",
+                            "ok": False,
+                            "detail": "; ".join(reasons),
+                        })
         if hostruntime.id() == hostruntime.WINDOWS:
             configured, required = _configured_provider_names({
                 "repos": dict(repository_items),

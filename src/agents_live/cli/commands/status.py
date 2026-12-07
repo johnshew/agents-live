@@ -162,6 +162,8 @@ def _rows(root: Path, selected: str | None = None) -> list[dict[str, object]]:
                              "not-required"))[0],
             "watcher_liveness": observations.get(
                 identifier, (0, "not-required"))[1],
+            "trigger_liveness": observations.get(
+                identifier, (0, "not-required", None, "unavailable"))[3],
             "error": load_error,
         })
     for item in unloadable:
@@ -182,6 +184,7 @@ def _rows(root: Path, selected: str | None = None) -> list[dict[str, object]]:
             "ownership_available": ownership_available,
             "consecutive_failures": 0,
             "watcher_liveness": "not-required",
+            "trigger_liveness": "unavailable",
             "error": item.message,
         })
     return rows
@@ -221,6 +224,11 @@ def main(argv: list[str] | None = None) -> int:
                 failures = raw_failures if isinstance(raw_failures, int) else 0
                 if failures:
                     suffix += f"; {failures} consecutive failure(s)"
+                trigger_liveness = row["trigger_liveness"]
+                if (row["state"] == "started"
+                        and trigger_liveness not in {"registered", "not-required"}):
+                    detail = str(trigger_liveness).removeprefix("missing: ")
+                    suffix += f"; trigger mismatch: {detail}"
                 label = row["identifier"] or "unreadable"
                 print(f"{row['name']} ({label}): {row['state']}{suffix}")
     return 0

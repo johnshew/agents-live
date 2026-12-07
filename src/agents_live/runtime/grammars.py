@@ -7,7 +7,7 @@ import shlex
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 _SPECIALS = {
     "@annually": "@yearly",
@@ -279,6 +279,22 @@ def parse_watch(expression: str, *, default_debounce_ms: int = 1000) -> Watch:
     canonical_tokens = [*includes, *(f"!{item}" for item in excludes)]
     canonical_tokens.extend(("debounce", _render_duration(debounce_ms)))
     return Watch(tuple(includes), tuple(excludes), debounce_ms, shlex.join(canonical_tokens))
+
+
+def validate_watch_paths(watch: Watch, root: Path) -> None:
+    """Reject literal file components that a watch pattern treats as directories."""
+    for pattern in (*watch.includes, *watch.excludes):
+        parts = pattern.split("/")
+        candidate = root
+        for index, part in enumerate(parts):
+            if any(char in part for char in "*?["):
+                break
+            candidate = candidate / part
+            if index < len(parts) - 1 and candidate.is_file():
+                prefix = "/".join(parts[:index + 1])
+                raise WatchSyntaxError(
+                    f"watch pattern {pattern!r} treats existing file "
+                    f"{prefix!r} as a directory")
 
 
 def _watch_pattern(value: str) -> str:

@@ -1,7 +1,7 @@
 ---
 title: Agents Live commands
 description: Command reference for lifecycle, diagnostics, and repository operations
-ms.date: 2026-10-09
+ms.date: 2026-12-07
 ms.topic: reference
 ---
 
@@ -251,12 +251,15 @@ that ran the agent.
   `development`, or `unknown` classification. Historical development artifacts also report their commit when encoded in
   the package version.
 - `status [name] [--all-repos]` reports definitions and their started or
-  stopped state, preceded by the same runtime identity. Its JSON envelope
-  includes this information in the additive `runtime` object.
+  stopped state, preceded by the same runtime identity. Started definitions
+  with missing schedule or watcher registrations are flagged on their status
+  line and in `trigger_liveness`. Its JSON envelope includes the runtime
+  identity in the additive `runtime` object.
 - `doctor [--all-repos] [--repair] [--dry-run]` reports runtime health. A
   normal invocation checks and repairs only the selected repository; pass
-  `--all-repos` to inspect every registered repository. `--repair` invokes the
-  same convergence path as lifecycle changes within that scope.
+  `--all-repos` to inspect every registered repository. It fails when a started
+  definition has a missing schedule registration or active watcher. `--repair`
+  invokes the same convergence path as lifecycle changes within that scope.
 - `doctor --quick` is the fast agent-facing automatic-maintenance check. It
   always emits JSON. A cached host health record younger than 70 minutes
   returns immediately, including an actionable category and remedy when the

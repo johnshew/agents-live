@@ -96,6 +96,9 @@ def collect(
             continue
         try:
             root_specs, discovered[root], root_broken = _discover(root)
+        except runtime.WatchSyntaxError as exc:
+            raise CollectionUnavailable(
+                f"invalid watch configuration in {root}: {exc}") from exc
         except (OSError, agent.DefinitionError, ValueError) as exc:
             unavailable.append(f"{root}: {exc}")
             protected.append(f"repo:{root}")
@@ -416,9 +419,10 @@ def _discover(
             subscriptions.append(runtime.Subscription.create(
                 scope=scope, target=target, kind="schedule", trigger=canonical))
         if config.watch:
-            canonical_watch = runtime.parse_watch(config.watch).canonical
+            watch = runtime.parse_watch(config.watch)
+            runtime.validate_watch_paths(watch, root)
             subscriptions.append(runtime.Subscription.create(
-                scope=scope, target=target, kind="watch", trigger=canonical_watch))
+                scope=scope, target=target, kind="watch", trigger=watch.canonical))
         result[spec.identifier] = tuple(subscriptions)
     return discovery.specs, result, discovery.broken
 
