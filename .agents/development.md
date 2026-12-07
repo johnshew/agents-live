@@ -241,6 +241,7 @@ watcher rather than polling through an LLM loop. Follow [common/board.md](common
 and [common/watchers.md](common/watchers.md) for board identity, content-free
 checks, and the watcher contract.
 
+```bash
 # For responsive Copilot coordinators, use section 3 of
 # [common/harness-copilot.md](common/harness-copilot.md) to start the two
 # gpt-6-luna child sessions and keep the coordinator responsive.
@@ -253,6 +254,7 @@ uv run --script .agents/tools/board_post_check.py \
 # Generate the primary and watchdog child-session prompts.
 uv run --script .agents/tools/board_watch.py \
   --print-child-prompts \
+  --only-to agents-live \
   --state .local/board-watch-state.json \
   --session <s-8hex> \
   --parent <session-uri>
