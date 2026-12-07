@@ -1,7 +1,7 @@
 ---
 title: Agents Live overview
 description: Safe local automation for standard Agent Skill definitions
-ms.date: 2026-10-09
+ms.date: 2026-12-06
 ms.topic: overview
 ---
 
@@ -210,6 +210,14 @@ and processor output after 30 days by default. Set `retention_days` to a
 positive integer in `.agents-live.toml` (or `[tool.agents-live]`) to change the
 repository policy. Rotated records remain available through `agents-live logs`
 until their retention boundary.
+
+To receive push-style notifications when a dispatched run fails, set
+`[notifications]` with `failure_sink = "path/to/failures.jsonl"` in
+`.agents-live.toml` (or `[tool.agents-live.notifications]` in
+`pyproject.toml`). Relative paths resolve against the repository root. Each
+failed run appends one compact JSONL line without secrets or full prompts, and
+sink write errors never interrupt dispatch completion. See
+[diagnostics](diagnostics.md#failure-notifications).
 
 On native Windows, install a provider CLI through WinGet, then run the verified
 PowerShell bootstrap:

@@ -607,3 +607,32 @@ def validated_agent_directories(root: Path, values: object) -> list[Path]:
                 f"agent_directories entry escapes the repository: {value}") from exc
         result.append(resolved)
     return result
+
+
+def failure_sink(root: Path, config: dict | None = None) -> Path | None:
+    """Resolve the optional failure notification sink path, if configured.
+
+    Configured under ``[notifications]`` as ``failure_sink = "..."`` in
+    ``.agents-live.toml`` (or ``[tool.agents-live.notifications]`` in
+    ``pyproject.toml``). Relative paths resolve against *root*; absolute
+    paths (after ``~`` expansion) are used as given.
+    """
+    base = Path(root).resolve()
+    table = (load_config(base) if config is None else config).get(
+        "notifications")
+    if table is None:
+        return None
+    if not isinstance(table, dict):
+        raise ValueError("notifications must be a table")
+    unknown = set(table) - {"failure_sink"}
+    if unknown:
+        raise ValueError(
+            f"notifications has unknown field(s): {', '.join(sorted(unknown))}")
+    raw = table.get("failure_sink")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(
+            "notifications.failure_sink must be a non-empty path string")
+    candidate = Path(raw).expanduser()
+    return candidate if candidate.is_absolute() else (base / candidate).resolve()

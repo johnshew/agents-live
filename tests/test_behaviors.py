@@ -14281,5 +14281,163 @@ class TestStartStopRecordAdminEvents(TempRepository):
              if item.get("target_agent") == identifier])
 
 
+class TestFailureNotificationSink(unittest.TestCase):
+    """Optional failure notification sink appends JSONL without breaking dispatch (#649)."""
+
+    def setUp(self) -> None:
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.root, _ = self.stack.enter_context(isolated_host())
+        self.agent_dir = self.root / "Agents" / "sample"
+        self.agent_dir.mkdir(parents=True, exist_ok=True)
+        (self.agent_dir / "SKILL.md").write_text(
+            "---\n"
+            "name: sample\n"
+            "description: Sample agent for failure sink tests.\n"
+            "metadata:\n"
+            '  agents-live.schema-version: "2"\n'
+            '  agents-live.selector: "fake/echo"\n'
+            '  agents-live.mode: "plan"\n'
+            '  agents-live.timeout-retries: "0"\n'
+            '  agents-live.empty-retries: "0"\n'
+            "---\n"
+            "SECRET_PROMPT_BODY_SHOULD_NOT_LEAK\n",
+            encoding="utf-8",
+        )
+        self.identifier = agent.load("sample", root=self.root).identifier
+
+    def _write_config(self, text: str) -> None:
+        (self.root / ".agents-live.toml").write_text(text, encoding="utf-8")
+
+    def _runner(self, result: ChildResult) -> mock.Mock:
+        runner = mock.Mock()
+        runner.run_child.return_value = result
+        return runner
+
+    def test_failed_run_writes_structured_jsonl_without_prompt_leakage(self) -> None:
+        self._write_config('[notifications]\nfailure_sink = "out/failures.jsonl"\n')
+        runner = self._runner(ChildResult(
+            ("fake",), 7, "SECRET_MODEL_OUTPUT_SHOULD_NOT_LEAK",
+            "boom line 1\nboom line 2"))
+
+        outcome = dispatch(
+            Firing(
+                self.identifier, str(self.root), "manual",
+                instructions="SECRET_INSTRUCTIONS_SHOULD_NOT_LEAK",
+            ),
+            runner=runner,
+        )
+
+        self.assertFalse(outcome.ok)
+        self.assertEqual("failed", outcome.status)
+        self.assertEqual(7, outcome.exit_code)
+        sink = self.root / "out" / "failures.jsonl"
+        self.assertTrue(sink.is_file())
+        raw_lines = sink.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(1, len(raw_lines))
+        for secret in (
+            "SECRET_PROMPT_BODY_SHOULD_NOT_LEAK",
+            "SECRET_INSTRUCTIONS_SHOULD_NOT_LEAK",
+            "SECRET_MODEL_OUTPUT_SHOULD_NOT_LEAK",
+        ):
+            self.assertNotIn(secret, raw_lines[0])
+        record = json.loads(raw_lines[0])
+        parsed_ts = datetime.fromisoformat(record["ts"])
+        self.assertEqual(timezone.utc, parsed_ts.tzinfo)
+        self.assertEqual(str(self.root), record["repo"])
+        self.assertEqual(self.identifier, record["agent"])
+        self.assertEqual(outcome.run_id, record["run_id"])
+        self.assertEqual("manual", record["trigger"])
+        self.assertEqual("failed", record["status"])
+        self.assertEqual("cli_crash", record["category"])
+        self.assertEqual(7, record["exit_code"])
+        self.assertIsInstance(record["duration_s"], (int, float))
+        self.assertGreaterEqual(record["duration_s"], 0)
+        self.assertEqual("boom line 1 boom line 2", record["summary"])
+
+        # Absolute sink path and timeout failure (exit_code is None).
+        external_dir = Path(self.stack.enter_context(
+            tempfile.TemporaryDirectory(prefix="agents-live-sink-")))
+        external_sink = external_dir / "external-failures.jsonl"
+        self._write_config(
+            f"[notifications]\nfailure_sink = {json.dumps(str(external_sink))}\n"
+        )
+        state.replace(self.root, {self.identifier})
+        timeout_outcome = dispatch(
+            Firing(self.identifier, str(self.root), "watch", changed_files=("a.md",)),
+            runner=self._runner(ChildResult(("fake",), -1, "", "", timed_out=True)),
+        )
+        self.assertFalse(timeout_outcome.ok)
+        self.assertEqual("timeout", timeout_outcome.category)
+        self.assertIsNone(timeout_outcome.exit_code)
+        timeout_lines = external_sink.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(1, len(timeout_lines))
+        timeout_record = json.loads(timeout_lines[0])
+        self.assertEqual("watch", timeout_record["trigger"])
+        self.assertEqual("timeout", timeout_record["category"])
+        self.assertIsNone(timeout_record["exit_code"])
+        self.assertEqual("child timed out", timeout_record["summary"])
+
+    def test_successful_and_skipped_runs_do_not_write_to_failure_sink(self) -> None:
+        self._write_config('[notifications]\nfailure_sink = "out/failures.jsonl"\n')
+        ok_outcome = dispatch(
+            Firing(self.identifier, str(self.root), "manual"),
+            runner=self._runner(ChildResult(("fake",), 0, '{"text":"ok"}', "")),
+        )
+        self.assertTrue(ok_outcome.ok)
+        self.assertEqual("success", ok_outcome.status)
+
+        skipped_outcome = dispatch(
+            Firing(self.identifier, str(self.root), "clock"),
+            runner=self._runner(ChildResult(("fake",), 0, '{"text":"ok"}', "")),
+        )
+        self.assertTrue(skipped_outcome.ok)
+        self.assertEqual("skipped", skipped_outcome.status)
+        self.assertFalse((self.root / "out" / "failures.jsonl").exists())
+
+    def test_failed_run_without_failure_sink_behaves_unchanged(self) -> None:
+        self._write_config("")
+        outcome = dispatch(
+            Firing(self.identifier, str(self.root), "manual"),
+            runner=self._runner(ChildResult(("fake",), 2, "", "ordinary failure")),
+        )
+        self.assertFalse(outcome.ok)
+        self.assertEqual("failed", outcome.status)
+        self.assertEqual("cli_crash", outcome.category)
+        self.assertEqual(2, outcome.exit_code)
+        self.assertFalse((self.root / "out").exists())
+
+    def test_unwritable_or_invalid_failure_sink_does_not_break_dispatch(self) -> None:
+        blocking_dir = self.root / "not-a-file"
+        blocking_dir.mkdir()
+        cases = (
+            ("directory-target", f"[notifications]\nfailure_sink = {json.dumps(str(blocking_dir))}\n"),
+            ("empty-path", '[notifications]\nfailure_sink = ""\n'),
+        )
+        for label, config_text in cases:
+            with self.subTest(case=label):
+                self._write_config(config_text)
+                outcome = dispatch(
+                    Firing(self.identifier, str(self.root), "manual"),
+                    runner=self._runner(ChildResult(("fake",), 3, "", f"fail-{label}")),
+                )
+                self.assertFalse(outcome.ok)
+                self.assertEqual("failed", outcome.status)
+                self.assertEqual(3, outcome.exit_code)
+                log_path = paths.repo_state_dir(self.root) / "logs" / f"{self.identifier}.jsonl"
+                events = [
+                    json.loads(line)
+                    for line in log_path.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                sink_errors = [
+                    event for event in events
+                    if event.get("event") == "failure-sink"
+                    and event.get("run_id") == outcome.run_id
+                ]
+                self.assertEqual(1, len(sink_errors))
+                self.assertEqual("notification_sink_error", sink_errors[0]["category"])
+
+
 if __name__ == "__main__":
     unittest.main()
