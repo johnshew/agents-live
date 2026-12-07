@@ -41,6 +41,58 @@ class BoardPostCheckTests(unittest.TestCase):
     def test_valid_post_passes(self) -> None:
         self.assertEqual(check_post(VALID_POST), [])
 
+    def test_blank_structured_headline_warns_without_blocking(self) -> None:
+        for headline in (
+            "STATUS cos-20 (TO: ALL):",
+            "ANSWER cos-21 (TO: life; RE: life-38): \t",
+            "STATE (role: coordinator; updated: 2026-12-07T13:00Z):",
+        ):
+            with self.subTest(headline=headline):
+                post = (
+                    f"[cos @ copilot | {LOCAL_HOST_TAG} | s-1a2b3c4d] {headline}\n\n"
+                    "- Details here do not replace the line-1 summary.\n"
+                )
+                self.assertEqual(check_post(post), [])
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = board_post_check.main(["--text", post])
+                self.assertEqual(rc, 0)
+                self.assertIn("OK:", out.getvalue())
+                self.assertIn("WARN:", err.getvalue())
+                self.assertIn("line 1", err.getvalue())
+                self.assertIn("summary", err.getvalue())
+
+    def test_populated_structured_headline_does_not_warn(self) -> None:
+        for summary in (
+            "Ready.",
+            " \tHealthy; next check: 13:30 UTC.",
+            "Ready (next):",
+        ):
+            with self.subTest(summary=summary):
+                post = (
+                    f"[cos @ copilot | {LOCAL_HOST_TAG}] "
+                    f"STATUS cos-20 (TO: ALL; RE: life-38): {summary}\n"
+                )
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = board_post_check.main(["--text", post])
+                self.assertEqual(rc, 0)
+                self.assertIn("OK:", out.getvalue())
+                self.assertEqual(err.getvalue(), "")
+
+    def test_blank_headline_warning_does_not_bypass_content_checks(self) -> None:
+        post = (
+            f"[cos @ copilot | {LOCAL_HOST_TAG}] STATUS cos-20 (TO: ALL):\n\n"
+            "- Contact someone@example.com.\n"
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = board_post_check.main(["--text", post])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("BLOCKED:", err.getvalue())
+        self.assertIn("email address", err.getvalue())
+
     def test_empty_post_fails(self) -> None:
         self.assertTrue(check_post("   \n"))
 
@@ -61,6 +113,21 @@ class BoardPostCheckTests(unittest.TestCase):
     def test_email_blocked_but_board_header_at_allowed(self) -> None:
         post = VALID_POST + "\n- Contact someone@example.com.\n"
         violations = check_post(post)
+        self.assertTrue(any("email" in v.lower() for v in violations))
+
+    def test_host_qualified_addressees_allowed_and_real_email_still_blocked(self) -> None:
+        other_host = "host-8bd8d5c6" if LOCAL_HOST_TAG != "host-8bd8d5c6" else "host-bce24f2e"
+        post = (
+            f"[cos @ copilot | {LOCAL_HOST_TAG} | s-1a2b3c4d] STATUS cos-20 "
+            f"(TO: knav-coord@{other_host}, cos@{LOCAL_HOST_TAG}; "
+            f"CC: life@host-bce24f2e; FYI: coach@host-1db83383): ready.\n\n"
+            f"- Handed off to knav-coord@{other_host}.\n"
+        )
+        self.assertEqual(check_post(post), [])
+        self.assertEqual(extract_label(post), ("cos", 20))
+
+        email_lookalike = post + f"\n- Not a host tag: knav-coord@{other_host}.com\n"
+        violations = check_post(email_lookalike)
         self.assertTrue(any("email" in v.lower() for v in violations))
 
     def test_secret_token_blocked(self) -> None:

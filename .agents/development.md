@@ -237,37 +237,42 @@ or app child sessions. They add no commit, merge, release or runtime authority.
 ### Board watcher and shared standards
 
 Every active coordinator runs a deterministic, read-only collaboration-board
-watcher rather than polling through an LLM loop. Follow
-[common/board.md](common/board.md) and
-[common/core-principles.md](common/core-principles.md) for board identity,
-content-free checks, and decision authority.
+watcher rather than polling through an LLM loop. Follow [common/board.md](common/board.md)
+and [common/watchers.md](common/watchers.md) for board identity, content-free
+checks, and the watcher contract.
 
 ```bash
-# Mint a fresh session tag (s-<8hex>) for this session (never inherit a predecessor's tag)
+# For responsive Copilot coordinators, use section 3 of
+# [common/harness-copilot.md](common/harness-copilot.md) to start the two
+# gpt-6-luna child sessions and keep the coordinator responsive.
+# Use create_session with relationship=currentSession. Omit worktree unless
+# workspace is also set. End turns with no running attached shells or
+# background task agents.
 uv run --script .agents/tools/board_post_check.py \
   --session-tag --new --state .local/board-watch-state.json
 
-# Start the conditional-GET board watcher (seeds silently on first run)
+# Generate the primary and watchdog child-session prompts.
 uv run --script .agents/tools/board_watch.py \
-  --repo johnshew/life --issue 419 \
-  --session <s-8hex> \
+  --print-child-prompts \
   --only-to agents-live \
   --state .local/board-watch-state.json \
-  --interval 60 --max-seconds 7200
+  --session <s-8hex> \
+  --parent <session-uri>
 
-# Lint every draft board post before publishing (fail-closed)
+# Lint every draft board post before publishing.
 uv run --script .agents/tools/board_post_check.py --file <draft.md>
 
-# Check vendored shared standards against upstream (exit 0 when current)
+# Check vendored shared standards against upstream.
 uv run --script .agents/tools/sync_common.py --manifest .agents/common/UPSTREAM.json
 ```
 
-When `board_watch.py` exits `1`, read the printed `NEW`/`EDIT` lines, handle
-addressed items, and re-arm. Exit `0` is a quiet window (re-arm); exit `2` is
-three consecutive lookup failures (report it). `tools/coordinator-check.py`
-verifies the watcher's `last_check_utc` freshness whenever
-`.local/board-watch-state.json` exists (or `--board-state` is given), and
-checks local `.agents/common/UPSTREAM.json` file hashes.
+Use `board_watch.py --print-child-prompts` to obtain the exact `create_session`
+payloads. The primary child runs `board_watch.py` with the current
+`--session s-<8hex>` tag; the watchdog checks the primary tick and never
+restarts it. The Copilot runbook defines relay behavior, recovery, and liveness
+checks. `tools/coordinator-check.py` verifies watcher-state freshness whenever
+`.local/board-watch-state.json` exists (or `--board-state` is given), and checks
+local `.agents/common/UPSTREAM.json` file hashes.
 - **Name the workspace in every brief.** State the exact worktree and tested
   head the delegate may read, edit or test, and the excluded locations (for
   example the primary checkout and the live runtime). Repeat the repository's

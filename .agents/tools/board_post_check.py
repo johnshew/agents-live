@@ -11,7 +11,7 @@ Usage:
     cat draft.md | python board_post_check.py
 
 Exit codes:
-    0  Post passed all checks.
+    0  Post passed all blocking checks (may print non-blocking WARN messages).
     2  One or more violations found (fail closed — do not post).
 """
 
@@ -41,6 +41,9 @@ HEADER_HOST_TAG_RE = re.compile(
 )
 LABEL_RE = re.compile(
     r"^\[[^\]]+\]\s+(?:[A-Z]+\s+)?([a-z][a-z0-9_-]*)-(\d+)\b"
+)
+EMPTY_HEADLINE_RE = re.compile(
+    r"^\[[^\]]+\]\s+[A-Z]+(?:\s+[a-z][a-z0-9_-]*-\d+)?\s+\([^)]*\):\s*$"
 )
 WINDOWS_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s`\"'<>|]+")
 UNIX_ABS_PATH_RE = re.compile(
@@ -526,6 +529,13 @@ def main(argv: list[str] | None = None) -> int:
         require_session=args.require_session,
         allow_host_mismatch=args.allow_host_mismatch,
     )
+    first_line = text.strip().splitlines()[0] if text.strip() else ""
+    if HEADER_RE.match(first_line) and EMPTY_HEADLINE_RE.match(first_line):
+        print(
+            "WARN: No summary after the closing colon on line 1; "
+            "add a concise headline so board scanners show the update.",
+            file=sys.stderr,
+        )
     if args.check_issue is not None:
         try:
             violations.extend(

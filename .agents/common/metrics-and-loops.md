@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Operational and development feedback loops, post-ship verification, override tracking, and watcher liveness.
-ms.date: 2026-12-05
+ms.date: 2026-12-06
 ---
 # Metrics and feedback loops
 
@@ -43,7 +43,11 @@ effect:
   is observable.
 - Every background polling script (`board_watch.py`) must persist both
   `last_check_utc` and `last_non_304_utc` in its local state file and support
-  a stale-watcher check (flagging any watcher whose `last_check_utc` is older
-  than **2x its poll cadence**).
-- Apply the same **2x schedule freshness rule** to scheduled coordinator
-  outputs (see [decisions.md](decisions.md#4-output-freshness-check)).
+  a stale-watcher check. Practical stale-watcher thresholds live in
+  [watchers.md](watchers.md) and the per-harness runbooks
+  ([harness-claude-code.md](harness-claude-code.md),
+  [harness-copilot.md](harness-copilot.md)): **15 min** (`--max-age 900`) for
+  shell-loop watchers and **45 min** (`--max-age 2700`) for 20-min
+  child-session loops, both catching a dead watcher within **60 min**.
+- Keep the **2x schedule freshness rule** for scheduled coordinator outputs
+  (see [decisions.md](decisions.md#4-output-freshness-check)).

@@ -36,7 +36,7 @@ repos, never duplicate rules in two places.
 Only the three Wave 1 core files (`core-principles.md`, `decisions.md`, and
 `board.md`) are always loaded at startup. All other files synced in
 `.agents/common/` (`instructions-structure.md`, `delegation-and-slices.md`,
-`metrics-and-loops.md`, and harness guides) are routed on demand when relevant.
+`metrics-and-loops.md`, `watchers.md`, and harness guides) are routed on demand when relevant.
 
 | File | Wave | Loading | Scope |
 | --- | --- | --- | --- |
@@ -46,8 +46,10 @@ Only the three Wave 1 core files (`core-principles.md`, `decisions.md`, and
 | [instructions-structure.md](instructions-structure.md) | Wave 1 | On demand | Three-tier instruction structure (common rules, thin `AGENTS.md`, on-demand runbooks/role guides), update rule, precedence, drift guard |
 | [delegation-and-slices.md](delegation-and-slices.md) | Wave 2 (code repos) | On demand | Context-preserving slices, Phase 0 design consensus, cross-family review/fix loop, `VERIFY`, break-decider |
 | [metrics-and-loops.md](metrics-and-loops.md) | Wave 2 | On demand | Post-ship `MEASURE`, veto tracking, build/test speed, watcher liveness |
+| [watchers.md](watchers.md) | Wave 2 | On demand | Watcher contract: deterministic, silent, self-sustaining, tick plus watchdog; `board_watch.py` exit codes |
 | [harness-copilot.md](harness-copilot.md) | Harness | On demand | Copilot CLI / VS Code mechanisms only |
 | [harness-claude-code.md](harness-claude-code.md) | Harness | On demand | Claude Code mechanisms only |
+| [sources.md](sources.md) | Optional | On demand | Markdown Sources format and local checker |
 | [UPSTREAM.json](UPSTREAM.json) | Manifest | Tool-only | Upstream repo, synced commit SHA, repo-relative paths, per-file SHA-256 hashes |
 
 Shared deterministic tools shipped alongside Wave 1: `board_watch.py` and
@@ -108,12 +110,20 @@ When `sync_common.py` reports `UPSTREAM_AHEAD local=<old> remote=<new>`:
 
 ### 3. Proposing updates back to `johnshew/agent-standards`
 
+- **Contribution & merge policy:** Any team or coordinator may open a pull
+  request against `johnshew/agent-standards` from a feature branch; `coach`
+  provides cross-family review; only `cos` merges to `main`. If no `coach`
+  session is available, another cross-family reviewer or the developer
+  reviews before `cos` merges; do not self-merge unreviewed substantive
+  changes.
+
 When a repo discovers a generalizable lesson, harness quirk, or tool fix:
 
-1. Clone or branch `johnshew/agent-standards`, make the edit, and run
-   `python -m unittest discover -s tools` plus `tools/board_post_check.py`
-   on every edited Markdown file.
+1. Clone or branch `johnshew/agent-standards`, make the edit on a feature
+   branch, and run `python -m unittest discover -s tools` and
+   `python -m unittest discover -s tests` plus
+   `tools/board_post_check.py` on every edited Markdown file.
 2. Open a PR against `johnshew/agent-standards` (`main`). Fail-closed CI
-   verifies tests and content-free hygiene; `cos` and `coach` review and
-   merge, and every other repo picks up the change on its next `sync_common.py`
-   check.
+   verifies tests and content-free hygiene, and once reviewed and merged
+   under the policy above, every other repo picks up the change on its next
+   `sync_common.py` check.

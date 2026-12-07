@@ -101,3 +101,9 @@ python .agents/tools/sync_common.py --manifest .agents/common/UPSTREAM.json
 - `UPSTREAM_AHEAD` is a **warning** in coordinator checks with a sync-by date
   from the upstream announcement — **do not fail repo CI on `UPSTREAM_AHEAD`**
   so upstream updates never break unrelated repository builds.
+- Pass `--audit` to run the `AGENTS.md` compliance audit in addition to sync
+  verification (or `--audit-only` to run it standalone): it verifies that
+  `AGENTS.md` exists, links `common/core-principles.md`, `common/decisions.md`,
+  and `common/board.md`, includes a `board_watch.py --session` startup step
+  (directly or in a 1-hop linked `.agents/` file), and warns if `AGENTS.md`
+  exceeds the 150-line budget.

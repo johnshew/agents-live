@@ -54,6 +54,7 @@ is reserved.
 
 ## 5. Reversible internal work & escalation
 
+- Run at most one [coordinator per repo per machine](board.md#coordinator-ownership-and-transitions), with one master per repo.
 - Coordinators should drive reversible internal work and cross-repo technical
   consensus autonomously.
 - See [decisions.md](decisions.md) for when to decide yourself, when to ask,

@@ -10,6 +10,8 @@ Usage:
       [--state .local/board-watch-state.json]
       [--ignore-prefix "[cos"]... [--role NAME]... [--only-to NAME]...
       [--interval 60] [--max-seconds 3600] [--once] [--seed-id N]
+  python .agents/tools/board_watch.py --check-liveness [--state PATH]
+      [--max-age 600] [--sleep SECONDS]
 
 Design:
   - Acquires a non-blocking exclusive OS file lock (<state>.lock) before any
@@ -25,9 +27,13 @@ Design:
     when neither ``--ignore-prefix`` nor ``--role`` is given, so omitting
     ``--role`` never silently hides another coordinator's posts.
   - ``--only-to NAME`` (repeatable) reports a non-self post only when its first
-    line has a ``(TO: ...)`` group naming ALL or one of the NAMEs, has `` ASK ``
-    as post type, or has no ``(TO:`` group at all. Filtered posts still advance
-    the watermark.
+    line has a ``(TO: ...)`` group naming ALL or one of the NAMEs (including
+    ``CC:`` / ``FYI:`` tokens), has `` ASK `` as post type, or has no ``(TO:``
+    group at all. Bare ``<role>`` matches both bare ``<role>`` and
+    host-qualified ``<role>@<host>``; host-qualified
+    ``<role>@<host>`` matches that exact host-qualified address and bare
+    ``<role>`` (ignoring posts addressed only to a different host). Filtered
+    posts still advance the watermark.
   - Comments edited in place are reported as ``EDIT <id> <updated_at> <first_line>``.
     A bounded map of comment id -> updated_at is kept in the state file
     (``seen_updates``); legacy state without it only reports comments whose
@@ -59,7 +65,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, TypedDict
 
 if sys.platform == "win32":
     import msvcrt
@@ -151,25 +157,77 @@ def build_ignore_prefixes(
     return tuple(out)
 
 
+_HEADER_TYPE_RE = re.compile(r"^`?\s*\[[^\]]+\]\s+([A-Z]+)\b")
 _TO_GROUP_RE = re.compile(r"\(\s*TO:\s*([^)]*)\)", re.IGNORECASE)
-_TO_SPLIT_RE = re.compile(r"[,;&/]|\band\b", re.IGNORECASE)
+_TO_SPLIT_RE = re.compile(r"[,&/]|\band\b", re.IGNORECASE)
+_ADDR_PREFIX_RE = re.compile(r"^(?:to|cc|fyi):\s*", re.IGNORECASE)
+_HOST_QUALIFIED_ADDR_RE = re.compile(
+    r"^([a-z0-9][a-z0-9_-]*)@([a-z0-9][a-z0-9_-]*)$", re.IGNORECASE
+)
+
+
+def _header_post_type(first_line: str) -> str | None:
+    """Return the uppercase post type token immediately after ``[...]``."""
+    match = _HEADER_TYPE_RE.match(first_line)
+    return match.group(1) if match else None
+
+
+def _header_routing_block(first_line: str) -> str | None:
+    """Return the contents of the header's parenthesized ``(TO: ...)`` block."""
+    match = _TO_GROUP_RE.search(first_line)
+    if match is None:
+        return None
+    # Ignore ``(TO: ...)`` that only appears inside summary text after ``: ``.
+    if ": " in first_line[: match.start()]:
+        return None
+    return match.group(1)
+
+
+def _parse_address_token(token: str) -> tuple[str, str | None]:
+    """Return ``(role, host_tag_or_None)`` for a normalized addressee token."""
+    match = _HOST_QUALIFIED_ADDR_RE.match(token)
+    if match:
+        return match.group(1), match.group(2)
+    return token, None
+
+
+def _address_matches(addr: str, wanted: str) -> bool:
+    if addr == wanted:
+        return True
+    addr_role, addr_host = _parse_address_token(addr)
+    want_role, want_host = _parse_address_token(wanted)
+    if addr_role != want_role:
+        return False
+    # Bare <role> matches <role>@<host>, and <role>@<host> matches
+    # bare <role> (while rejecting a different explicit host tag).
+    return addr_host is None or want_host is None or addr_host == want_host
 
 
 def passes_addressee_filter(first_line: str, only_to: tuple[str, ...]) -> bool:
     if not only_to:
         return True
-    match = _TO_GROUP_RE.search(first_line)
-    if match is None:
+    routing_block = _header_routing_block(first_line)
+    if routing_block is None:
         return True  # unaddressed posts still wake
-    if " ASK " in first_line:
+    if _header_post_type(first_line) == "ASK":
         return True
-    wanted = {n.strip("` ").lower() for n in only_to if n.strip("` ")} | {"all"}
-    names = {
-        part.strip("` ").lower()
-        for part in _TO_SPLIT_RE.split(match.group(1))
-        if part.strip("` ")
-    }
-    return bool(names & wanted)
+    wanted = {n.strip("` ").lower() for n in only_to if n.strip("` ")}
+    names: set[str] = set()
+    for raw_clause in routing_block.split(";"):
+        clause = raw_clause.strip("` ").lower()
+        if not clause or clause.startswith("re:"):
+            continue
+        clause = _ADDR_PREFIX_RE.sub("", clause)
+        for raw_part in _TO_SPLIT_RE.split(clause):
+            part = raw_part.strip("` ")
+            if not part or part.startswith("re:"):
+                continue
+            part = _ADDR_PREFIX_RE.sub("", part).strip("` ")
+            if part:
+                names.add(part)
+    if "all" in names:
+        return True
+    return any(_address_matches(addr, w) for addr in names for w in wanted)
 
 
 class LockHeldError(RuntimeError):
@@ -384,7 +442,7 @@ def evaluate_poll(
             if recorded is not None:
                 edited = bool(updated_at) and updated_at > recorded
             else:
-                edited = bool(old_since) and bool(updated_at) and updated_at > old_since
+                edited = bool(old_since and updated_at and updated_at > old_since)
         for ts in (created_at, updated_at):
             if ts and (not newest_since or ts > newest_since):
                 newest_since = ts
@@ -526,7 +584,8 @@ def check_liveness(
 
     Read-only and lock-free, so it is safe to run beside a live watcher.
     Exit 0 with empty stdout when the last successful poll is within
-    ``max_age`` seconds; otherwise print one ``STALE`` line and exit 1.
+    ``max_age`` seconds; otherwise print one ``STALE`` line (reason ``state
+    missing``, ``state unreadable`` or the age) and exit 1.
     """
     stream = sys.stdout if out is None else out
     current = now or datetime.now(UTC)
@@ -535,7 +594,8 @@ def check_liveness(
     try:
         last = datetime.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
     except ValueError:
-        print("STALE board_watch: no readable last_check_utc in state", file=stream, flush=True)
+        reason = "state unreadable" if state_path.exists() else "state missing"
+        print(f"STALE board_watch: {reason} (no readable last_check_utc)", file=stream, flush=True)
         return 1
     age = int((current - last).total_seconds())
     if age > max_age:
@@ -547,6 +607,87 @@ def check_liveness(
         )
         return 1
     return 0
+
+
+class ChildPrompts(TypedDict):
+    primary: dict[str, str]
+    watchdog: dict[str, str]
+    notes: list[str]
+
+
+def build_child_prompts(
+    *,
+    state_path: Path,
+    session_tag: str,
+    parent_uri: str,
+    repo: str = DEFAULT_REPO,
+    issue: int = DEFAULT_ISSUE,
+    gh_user: str = DEFAULT_GH_USER,
+    only_to: tuple[str, ...] = (),
+) -> ChildPrompts:
+    """Build ready-to-use Copilot create_session payloads for watcher children."""
+    state_arg = state_path.as_posix()
+    primary_parts = [
+        "python .agents/tools/board_watch.py",
+        f"--state {state_arg}",
+        f"--session {session_tag}",
+    ]
+    if repo != DEFAULT_REPO:
+        primary_parts.append(f"--repo {repo}")
+    if issue != DEFAULT_ISSUE:
+        primary_parts.append(f"--issue {issue}")
+    if gh_user != DEFAULT_GH_USER:
+        primary_parts.append(f"--gh-user {gh_user}")
+    for addr in only_to:
+        primary_parts.append(f"--only-to {addr}")
+    primary_parts.append("--interval 60 --max-seconds 1200")
+    primary_cmd = " ".join(primary_parts)
+
+    watchdog_cmd = (
+        f"python .agents/tools/board_watch.py --check-liveness "
+        f"--state {state_arg} --max-age 2700 --sleep 900"
+    )
+
+    primary_prompt = (
+        "You are a deterministic board watcher child session. "
+        f"In a loop, run ONLY this command (no gh, no ad-hoc checks):\n\n"
+        f"{primary_cmd}\n\n"
+        "If stdout is empty, send nothing and run the command again. "
+        "If stdout is non-empty, forward it verbatim to the parent session "
+        f"({parent_uri}) via send_message (delivery: 'steer' if the parent is "
+        "mid-turn or 'queue' if waiting), then run the command again."
+    )
+    watchdog_prompt = (
+        "You are a deterministic board watcher watchdog child session. "
+        f"In a loop, run ONLY this command (no gh, no ad-hoc checks):\n\n"
+        f"{watchdog_cmd}\n\n"
+        "If stdout is empty, send nothing and run the command again. "
+        "If stdout is non-empty, forward it verbatim to the parent session "
+        f"({parent_uri}) via send_message (delivery: 'steer' if the parent is "
+        "mid-turn or 'queue' if waiting). After forwarding a stale line, run "
+        "the command again (it sleeps 900s via --sleep 900 before re-checking) "
+        "and never restart the primary watcher."
+    )
+    # create_session has no effort parameter; child-session effort stays at default.
+    # Omit worktree because create_session rejects worktree when workspace is omitted.
+    return {
+        "primary": {
+            "relationship": "currentSession",
+            "model": "gpt-6-luna",
+            "title": "Board watcher primary",
+            "prompt": primary_prompt,
+        },
+        "watchdog": {
+            "relationship": "currentSession",
+            "model": "gpt-6-luna",
+            "title": "Board watcher watchdog",
+            "prompt": watchdog_prompt,
+        },
+        "notes": [
+            "worktree is omitted because create_session requires workspace when worktree is set; pass workspace explicitly if setting worktree.",
+            "Responsive coordinators must keep 0 running attached shells and 0 running background task agents at turn end so queued send_message deliveries drain immediately.",
+        ],
+    }
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -576,7 +717,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="append",
         dest="roles",
         default=None,
-        help="Deprecated for self-filtering (drops successor posts). Prefer --session s-<8hex> --only-to NAME.",
+        help=(
+            "Deprecated for self-filtering (drops successor posts). "
+            "Prefer --session s-<8hex> --only-to NAME."
+        ),
     )
     parser.add_argument(
         "--only-to",
@@ -597,17 +741,70 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "successful poll is older than --max-age seconds; else exit 0 silently.",
     )
     parser.add_argument("--max-age", type=int, default=600)
+    parser.add_argument(
+        "--sleep",
+        type=int,
+        default=0,
+        help="With --check-liveness: sleep this many seconds first (for a timer loop).",
+    )
+    parser.add_argument(
+        "--print-child-prompts",
+        action="store_true",
+        help=(
+            "Print ready-to-use Copilot create_session payloads for the primary "
+            "watcher and watchdog child sessions (effort stays at default because "
+            "create_session has no effort parameter; worktree is omitted because "
+            "worktree requires workspace; responsive coordinators must keep 0 "
+            "running attached shells and 0 running background task agents), then exit 0."
+        ),
+    )
+    parser.add_argument(
+        "--parent",
+        default=None,
+        help="Parent session URI for --print-child-prompts.",
+    )
     args = parser.parse_args(argv)
     if args.interval < MIN_INTERVAL_SECONDS:
         parser.error(f"--interval must be at least {MIN_INTERVAL_SECONDS} seconds")
     if not 1 <= args.max_seconds <= MAX_WINDOW_SECONDS:
         parser.error(f"--max-seconds must be between 1 and {MAX_WINDOW_SECONDS}")
+    if args.sleep < 0:
+        parser.error("--sleep must not be negative")
+    if args.print_child_prompts and not args.parent:
+        parser.error("--print-child-prompts requires --parent <session-uri>")
     return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.print_child_prompts:
+        sessions = normalize_sessions(args.sessions)
+        if not sessions:
+            stored_session = load_state(args.state).get("session_tag")
+            if isinstance(stored_session, str) and stored_session.strip():
+                sessions = normalize_sessions([stored_session])
+        if not sessions:
+            print(
+                "ERROR board_watch: --print-child-prompts requires --session s-<8hex> "
+                "(or a stored session_tag in --state).",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        payloads = build_child_prompts(
+            state_path=args.state,
+            session_tag=sessions[0],
+            parent_uri=args.parent,
+            repo=args.repo,
+            issue=args.issue,
+            gh_user=args.gh_user,
+            only_to=tuple(args.only_to or ()),
+        )
+        print(json.dumps(payloads, indent=2), flush=True)
+        return 0
     if args.check_liveness:
+        if args.sleep:
+            time.sleep(args.sleep)
         return check_liveness(args.state, args.max_age)
     sessions = normalize_sessions(args.sessions)
     if not sessions:
