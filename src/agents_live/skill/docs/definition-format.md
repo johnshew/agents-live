@@ -1,7 +1,7 @@
 ---
 title: Definition format
 description: Agent Skills layout and Agents Live execution metadata schema
-ms.date: 2026-11-24
+ms.date: 2026-12-06
 ms.topic: reference
 ---
 
@@ -55,7 +55,7 @@ metadata:
 | `agents-live.watch` | watch expression | Optional. Includes, `!` excludes, then optional `debounce <duration>`. |
 | `agents-live.mode` | enum | `plan` by default; `plan`, `write`, or `pipeline`. |
 | `agents-live.result-path` | absolute PipelineMcp path | Optional in `pipeline` mode only. The declared value becomes `structured` in `run --json`; absence is nonfatal. |
-| `agents-live.allow-tools` | JSON string array | Empty by default. Narrows unattended authority; it is not standard `allowed-tools`. |
+| `agents-live.allow-tools` | JSON string array | Empty by default. Narrows unattended authority; it is not standard `allowed-tools`. For Claude `write` mode, a non-empty list uses default permissions and allows only the listed tools, including path-scoped `Edit(...)`/`Write(...)` rules and named `mcp__...` tools. An empty list retains skip-permissions behavior. Claude `plan` mode remains limited to `Read`, `Glob`, and `Grep`. |
 | `agents-live.mcps` | JSON string array | Empty by default. Explicitly opts named servers from `.mcp.json` or `.vscode/mcp.json` into the otherwise isolated provider session. |
 | `agents-live.env` | JSON string map | Empty by default. Do not store secrets. |
 | `agents-live.transcript` | `true` or `false` | `true` by default. |
