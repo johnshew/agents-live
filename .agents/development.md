@@ -145,9 +145,16 @@ or app child sessions. They add no commit, merge, release or runtime authority.
      authorized by the developer or Chief of Staff (`cos`) (for `cos`, a board
      post on `johnshew/life#419` from the current active `cos` session
      explicitly naming the PR number and full head commit SHA, and only when
-     `cos` did not author or direct the PR), one head at a time with the
-     full-SHA guard, then read the result back; otherwise report it ready for
-     review.
+     `cos` did not author or direct the PR). Routine shared-pack sync PRs
+     limited to `.agents/common/` and `.agents/tools/`, pinned to a named
+     `johnshew/agent-standards` version, with `sync_common.py --audit-only`
+     exiting 0 and green CI, are exempt: `cos` or `coach` may approve them
+     despite `cos` authorship or direction. Approval is a post on
+     `johnshew/life#419` from the current active `cos` or `coach` session naming
+     the PR number and full 40-character head SHA; `coach` reads the diff and
+     green CI, and never merges. Other `cos`-authored/directed PRs need explicit
+     developer approval. Merge one head at a time with the full-SHA guard, then
+     read the result back; otherwise report it ready for review.
   4. Runtime health: for reported runtime errors, query detail with
      `agents-live logs --all --since 15m --errors`; investigate through a
      delegate and never change the live runtime without authority.
@@ -434,7 +441,17 @@ The standard loop for any change that lands as commits:
    not already deleted. A valid `cos` approval is a board post on
    `johnshew/life#419` from the current active `cos` session explicitly naming
    the PR number and full head commit SHA; `cos` cannot approve a PR that `cos`
-   itself authored or directed (those require explicit developer approval).
+   itself authored or directed (those require explicit developer approval),
+   except for routine vendored shared-pack sync PRs limited to
+   `.agents/common/` and `.agents/tools/`, pinned to a named
+   `johnshew/agent-standards` version, with
+   `uv run --script .agents/tools/sync_common.py --audit-only` exiting 0 and
+   passing CI. Either `cos` or `coach` may approve those syncs for merge,
+   including when `cos` authored or directed the pack. Approval is a post on
+   `johnshew/life#419` from the current active `cos` or `coach` session naming
+   the PR number and full 40-character head SHA. `coach` must read the diff and
+   green CI and never merges; other `cos`-authored/directed PRs require explicit
+   developer approval.
 
 Additional repository rules:
 
