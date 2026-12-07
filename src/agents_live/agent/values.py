@@ -359,6 +359,7 @@ class StepResult:
     message: str = ""
     usage: tuple[tuple[str, str | None], ...] = ()
     transcript: str | None = None
+    exit_code: int | None = None
 
 
 @dataclass(frozen=True)
@@ -373,3 +374,4 @@ class Outcome:
     transcript: str | None = None
     run_id: str | None = None
     result_status: str | None = None
+    exit_code: int | None = None
