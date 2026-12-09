@@ -609,7 +609,16 @@ def evaluate_poll(
             first_line, ignore_sessions
         ):
             continue
-        if not passes_addressee_filter(first_line, only_to):
+        # Route on the whole header: the 200-character display copy can cut a
+        # long (TO: ...; CC: ...; RE: ...) block before its closing bracket,
+        # which made an addressed post look unaddressed and wake everyone.
+        routing_line = sanitize_first_line(str(comment.get("body") or ""), limit=4000)
+        if not passes_addressee_filter(routing_line, only_to):
+            continue
+        # A living STATE comment is rewritten in place many times a day and
+        # is addressed to nobody; under --only-to its edits are noise. A new
+        # STATE post still wakes, and unfiltered watchers still see edits.
+        if only_to and not is_new and _header_post_type(first_line) == "STATE":
             continue
         if is_new:
             posts.append(BoardPost(comment_id=cid, created_at=created_at, first_line=first_line))

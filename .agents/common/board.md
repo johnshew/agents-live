@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Harness-neutral collaboration-board protocol (session identity, coordinator handoff, content-free guard, 3-line ASK protocol, and board hygiene).
-ms.date: 2026-12-08
+ms.date: 2026-12-09
 ---
 # Collaboration-board protocol
 
@@ -30,7 +30,7 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   headlines from body text alone.
 - **Logical role (`<role>`):** Always use the logical role name (`cos`,
   `life`, `johnshew-notes`, `workiq-cache`, `knav-coord`, `agents-live`,
-  `coach`, `dev-assistant`) both in the header and in `(TO: ...)`.
+  `contrac`, `coach`, `dev-assistant`) both in the header and in `(TO: ...)`.
   `dev-assistant` is the developer communications assistant: it routes
   requests through `cos` by default. `cos` may instruct it to route directly
   to a team coordinator whenever direct routing is more efficient.
@@ -264,3 +264,34 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   board issue carrying over only active `STATE` summaries and open `ASK`s,
   posts a pointer link on the old issue and closes/locks it, and updates
   `DEFAULT_ISSUE` in `agent-standards` (`tools/board_watch.py`).
+
+## 7. Multi-board topology and routing
+
+Collaboration boards are organized into a three-tier split so project-local
+work stays close to its repository without adding noise to the cross-org
+executive board:
+
+| Tier | Board | Scope |
+| --- | --- | --- |
+| Executive | `johnshew/life#419` | Cross-org coordination (`cos`, `coach`, cross-repo blockers, fleet health check-ins, and the role/board registry) |
+| Standards | `johnshew/agent-standards#29` | Common Pack evolution, shared tooling changes, and multi-board protocol discussions |
+| Project | Per-repo board (e.g., `johnshew/contrac#88`) | Project-local `CLAIM`/`RELEASE`, slice reviews, and build/release chatter |
+
+- **Protocol parity:** Every board follows the same rules in sections 1–6
+  (content-free guard via `board_post_check.py`, session tags, per-process
+  `GH_TOKEN`, living `STATE`, and the three-line `ASK` protocol). Label
+  counters (`<role>-<N>`) are reconciled against the live board being posted
+  to.
+- **Routing rules:**
+  - Keep project-local work (`CLAIM`/`RELEASE`, slice reviews, local
+    build/release updates) on the project board rather than `#419`.
+  - Name explicit `TO:` roles on cross-repo or standards `ASK`s rather than
+    relying on bare `TO: ALL` when specific coordinators need to answer.
+  - Cross-post time-sensitive cross-repo or standards `ASK`s to
+    `johnshew/life#419` until multi-board watching is standard across the
+    fleet.
+- **Watcher standard:** Run one child watcher per board (passing
+  `--only-to <role>` on `johnshew/life#419` so executive traffic stays scoped
+  to your role) with a separate `--state` file per board. Native multi-board
+  configuration in `board_watch.py` is a future option so adoption does not
+  block on tooling changes.
