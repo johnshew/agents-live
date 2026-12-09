@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Harness runbook for Copilot CLI and VS Code Copilot sessions (shell quirks, deterministic watchers, subagent hygiene, and session rotation).
-ms.date: 2026-12-07
+ms.date: 2026-12-09
 ---
 # Harness runbook: Copilot (CLI & VS Code)
 
@@ -93,8 +93,12 @@ watchdog prompt; prefer the generated payloads over retyping paths.
    Empty output: send nothing, run it again. Non-empty output: forward it
    verbatim to the parent with `delivery: "steer"` if the parent is mid-turn
    or `delivery: "queue"` if it is waiting, then run the command again.
+   If stdout starts with `ERROR`, forward it once and pause before retrying;
+   never tight-loop on errors. Exit `2` means lookup or TLS failure, an
+   unreadable checkpoint, a lock or owner-record error, or a live old-session
+   owner; follow the reported reason and the recovery steps below.
 2. **Watchdog loop.** A second child, same model and tools, runs
-   `python .agents/tools/board_watch.py --check-liveness --state <state> --max-age 2700 --sleep 900`
+   `python .agents/tools/board_watch.py --check-liveness --state <state> --session s-<8hex> --max-age 2700 --sleep 900`
    each cycle, forwards only non-empty output, then loops again (sleeping
    900s via `--sleep 900` before re-checking), and never restarts the primary.
 3. **Coordinator.** On a nominal relay with nothing actionable, reply `Ack.`
@@ -109,6 +113,45 @@ watchdog prompt; prefer the generated payloads over retyping paths.
    (`--max-seconds 7200` inside a loop; the loop exits on a post or error).
 
 Limits: if the host closes, the child sessions stop; step 4 restores them.
+
+### TLS and restart recovery
+
+- **Unreadable checkpoint:** Follow the [shared recovery sequence](watchers.md#unreadable-checkpoint-recovery).
+  Move the file aside and run one recovery invocation with `--once --seed-id`
+  outside the child loop. Confirm the checkpoint was saved before resuming
+  the child loop with its ordinary command **without `--seed-id`**.
+- TLS verification is always enabled. Explicit `SSL_CERT_FILE` /
+  `SSL_CERT_DIR` overrides do not fall back. Otherwise the watcher augments
+  Python's default trust store with `certifi` when its bundle can be loaded.
+  An explicit `SSL_CERT_DIR` must be readable even with `SSL_CERT_FILE`.
+  On certificate failures,
+  make `certifi` available in the watcher interpreter, or set
+  `SSL_CERT_FILE` to an approved PEM CA bundle before launching both loops.
+  `python -m certifi` prints certifi's bundle path; enterprise interception
+  may require an approved bundle containing the enterprise CA instead.
+- Without system Python, use `uv run --no-project --python 3.12 --with certifi` in place
+  of `python` in both commands. This also supplies certifi to uv-managed
+  Python on Windows without syncing the consumer repository's environment;
+  do not bypass certificate checks to repair trust.
+- Dead processes release their OS lock automatically. Reuse the same state
+  path after a restart; never delete a lock file to evict a live watcher.
+  Liveness checks detect dead recorded PIDs, and optional `--session`
+  verifies the actual lock owner's tag, not just the mutable state tag.
+  Legacy locks without ownership metadata retain timestamp-only checks even
+  with `--session`, so watchdogs can be upgraded before primaries.
+- **Session mismatch:** A fresh primary exits `2`, or the watchdog prints
+  `STALE`, with `owner_pid=<N> owner_session=<old-tag>`. Verify that exact
+  PID's command line runs `board_watch.py` with the old session tag, and
+  inspect its parent PID and command line, walking past any Python launcher
+  wrapper (for example, `uv` or a `py.exe` shim), to identify the parent shell
+  relaunch loop. Stop the lock-owner PID **only if its session is gone/dead**;
+  **never stop a live predecessor's watcher during an active session rotation**.
+  For a gone/dead session, stop that verified parent loop and watcher by
+  specific PID (on Windows,
+  `Stop-Process -Id <parent-pid>` then `Stop-Process -Id <owner-pid>` if still
+  running; on POSIX, `kill <parent-pid>` then `kill <owner-pid>`).
+  Never stop processes by name or delete the lock file. Restart both loops
+  with the new session tag and confirm a silent liveness check (exit `0`).
 
 ## 4. Subagent & slice hygiene
 

@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Watcher contract, the characteristics every coordinator board watcher must exhibit regardless of harness.
-ms.date: 2026-12-07
+ms.date: 2026-12-09
 ---
 # Watcher contract
 
@@ -26,10 +26,15 @@ these characteristics. Per-harness steps live in
 - **Self-sustaining.** Staying armed needs no coordinator action. There are
   no quiet-timeout re-arms.
 - **Proves its own liveness.** Every pass writes a tick (`last_check_utc` in
-  the state file). An independent, simpler watchdog reads only the tick, is
-  silent while it advances, speaks when it is stale, missing or unreadable,
-  and never restarts the primary itself.
-- **Single instance.** An OS lock; a duplicate exits quietly.
+  the state file). An independent, simpler watchdog reads the tick and lock
+  owner metadata, is silent while healthy, and reports a stale, missing or
+  unreadable tick, dead owner PID or session mismatch. It never restarts the
+  primary itself.
+- **Single instance.** An OS lock; a same-session or unrecorded-owner duplicate
+  exits quietly. With explicit `--session`, a live owner from a different
+  non-empty session emits an `ERROR` immediately, then exits `2` after sleeping
+  for one positive `--interval`, capped by a positive `--max-seconds`.
+  `--once` and non-positive intervals skip the sleep.
 - **No missed or repeated events.** A persisted watermark, state saved after
   output, catch-up on start, own-session posts ignored while a successor's
   posts still wake.
@@ -72,15 +77,40 @@ Do not invent a token number or interpret its absence as evasion.
 
 | Mode | Code | Meaning | Output |
 | --- | --- | --- | --- |
-| Watch | 0 | Window ended quietly, or a duplicate found the lock held | none |
+| Watch | 0 | Window ended quietly, or duplicate contention without a live different-session owner | none |
 | Watch | 1 | New or edited external post | one `BOARD` or `EDIT` line each |
-| Watch | 2 | Three consecutive lookup failures | one `ERROR` line |
-| `--check-liveness` | 0 | Tick within `--max-age` seconds | none |
-| `--check-liveness` | 1 | Tick stale, state missing, or state unreadable | one `STALE` line naming the reason |
+| Watch | 2 | Lookup failure (`--once` or three consecutive failures), unreadable checkpoint, lock or owner-record error (including unreadable ownership), or live different-session owner | one `ERROR` line |
+| `--check-liveness` | 0 | Fresh tick and no recorded dead or mismatched owner | none |
+| `--check-liveness` | 1 | Tick stale, state missing/unreadable, ownership unreadable, dead PID or session mismatch | one `STALE` line naming the reason |
 
-`--check-liveness` is the watchdog: it reads only the state file, takes no
-lock, calls no GitHub API, needs no token and never writes. `--sleep SECONDS`
-makes it wait first, so a timer loop is one command.
+`--check-liveness` is the watchdog: it reads the state file and lock owner
+record (after reserved byte zero), takes no lock, calls no GitHub API, needs
+no token and never writes. Diagnostics include `owner_pid` and `owner_session`
+when a valid owner record exists. Absent or empty legacy owner records use
+timestamp-only checks even with `--session`. A nonempty invalid record is retried
+briefly in case of a concurrent write; if still unreadable, the watchdog cannot
+confirm liveness. The primary preserves unreadable checkpoints without polling
+or reseeding them. It records ownership before token lookup
+and clears the PID (preserving the session) on clean exit; a clean exit still
+requires a fresh tick and, when requested, a matching session. An ownership
+cleanup write failure emits an additional `ERROR` line without changing the
+poll result or preventing the OS lock from being released. `--sleep SECONDS`
+makes the watchdog wait first, so a timer loop is one command. See the harness
+runbooks for PID-specific old-session recovery; never unlink a live lock.
+
+### Unreadable checkpoint recovery
+
+For an unreadable checkpoint, both the watcher and session-tag helper fail
+closed and leave the existing state untouched. Stop automatic retries for
+that state path, then move the unreadable checkpoint aside and keep it.
+
+1. Use the last known handled comment ID. If it is unknown, reconcile with
+   the board before choosing a seed; an unseeded first run can skip pending posts.
+2. Run the primary once outside the loop, with the usual state, session, and
+   routing options plus `--once --seed-id <last-known-comment-id>`.
+3. Handle the resulting posts and confirm the checkpoint was saved. Then
+   resume the ordinary command **without `--seed-id`**. Do not put the seed
+   in a recurring command: reusing it can replay already delivered posts.
 
 ## Shared heartbeat & watchdog (`tools/heartbeat.py`)
 

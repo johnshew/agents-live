@@ -7,6 +7,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -388,6 +389,79 @@ class BoardPostCheckTests(unittest.TestCase):
                 tag3 = get_or_create_session_tag(state_path, force_new=True)
             self.assertEqual(tag3, "s-deadbeef")
             self.assertNotEqual(tag3, tag2)
+
+    def test_session_tag_rejects_corrupt_state_then_watcher_fails_closed(self) -> None:
+        tools = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "private-state.json"
+            for contents in (b'{"private-marker":', b"\xff\xfe\x00", b"", b"[]", b"null"):
+                for new_args in ([], ["--new"]):
+                    with self.subTest(contents=contents, new_args=new_args):
+                        state_path.write_bytes(contents)
+                        result = subprocess.run(
+                            [
+                                sys.executable, str(tools / "board_post_check.py"),
+                                "--session-tag", "--state", str(state_path), *new_args,
+                            ],
+                            capture_output=True, text=True, timeout=15, check=False,
+                        )
+                        self.assertEqual(result.returncode, 2)
+                        self.assertEqual(result.stdout, "")
+                        self.assertRegex(
+                            result.stderr,
+                            r"^BLOCKED: Session state unavailable \([A-Za-z]+Error\)\.\n$",
+                        )
+                        self.assertEqual(state_path.read_bytes(), contents)
+                        watcher = subprocess.run(
+                            [
+                                sys.executable, str(tools / "board_watch.py"),
+                                "--once", "--state", str(state_path),
+                            ],
+                            capture_output=True, text=True, timeout=15, check=False,
+                        )
+                        self.assertEqual(watcher.returncode, 2)
+                        self.assertEqual(watcher.stdout, "ERROR board_watch: state unreadable\n")
+                        self.assertEqual(watcher.stderr, "")
+                        self.assertEqual(state_path.read_bytes(), contents)
+
+    def test_session_tag_unreadable_state_error_is_sanitized_and_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "private-state.json"
+            contents = b'{"last_comment_id": 42}'
+            state_path.write_bytes(contents)
+            for new_args in ([], ["--new"]):
+                with self.subTest(new_args=new_args):
+                    out, err = io.StringIO(), io.StringIO()
+                    with (
+                        mock.patch.object(
+                            Path, "read_text",
+                            side_effect=PermissionError(13, "private-marker", str(state_path)),
+                        ),
+                        contextlib.redirect_stdout(out),
+                        contextlib.redirect_stderr(err),
+                    ):
+                        rc = board_post_check.main(
+                            ["--session-tag", "--state", str(state_path), *new_args]
+                        )
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertEqual(
+                        err.getvalue(),
+                        "BLOCKED: Session state unavailable (PermissionError).\n",
+                    )
+                    self.assertEqual(state_path.read_bytes(), contents)
+
+    def test_session_tag_initializes_only_missing_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for force_new in (False, True):
+                with self.subTest(force_new=force_new):
+                    state_path = Path(tmp) / f"state-{force_new}.json"
+                    tag = get_or_create_session_tag(state_path, force_new=force_new)
+                    self.assertRegex(tag, r"^s-[0-9a-f]{8}$")
+                    self.assertEqual(
+                        json.loads(state_path.read_text(encoding="utf-8")),
+                        {"session_tag": tag},
+                    )
 
     def test_next_label_check_issue_fails_closed_on_fetcher_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -341,19 +341,20 @@ def get_or_create_session_tag(
     """Return `session_tag` from `state_file` if present, else generate and persist one.
 
     When `force_new` is True, always mint a fresh tag different from any stored
-    value and persist it to `state_file`.
+    value and persist it to `state_file`. Unreadable existing state is never
+    replaced.
     """
     if state_file is None:
         return generate_session_tag()
     with _seq_lock(state_file):
-        data: dict[str, object] = {}
-        if state_file.exists():
-            try:
-                loaded = json.loads(state_file.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    data = loaded
-            except (OSError, json.JSONDecodeError):
-                data = {}
+        try:
+            data = json.loads(state_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            if state_file.is_symlink():
+                raise ValueError("state unreadable") from None
+            data = {}
+        if not isinstance(data, dict):
+            raise ValueError("state unreadable")
         existing = data.get("session_tag")
         prior = (
             existing.strip().lower()
@@ -491,7 +492,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.session_tag:
-        print(get_or_create_session_tag(args.state, force_new=args.new))
+        try:
+            tag = get_or_create_session_tag(args.state, force_new=args.new)
+        except (OSError, ValueError, RecursionError) as exc:
+            print(
+                f"BLOCKED: Session state unavailable ({type(exc).__name__}).",
+                file=sys.stderr,
+            )
+            return 2
+        print(tag)
         return 0
 
     if args.next_label is not None:
