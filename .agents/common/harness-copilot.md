@@ -116,11 +116,10 @@ Limits: if the host closes, the child sessions stop; step 4 restores them.
 
 ### TLS and restart recovery
 
-- **Unreadable checkpoint:** The watcher and session-tag helper fail closed
-  without replacing existing state. Move the corrupt state file aside, then
-  restart the primary with `--seed-id <last-known-comment-id>` to catch up from
-  the last known processed comment. Never just delete the checkpoint and
-  restart without an explicit seed: silent reseeding could skip pending posts.
+- **Unreadable checkpoint:** Follow the [shared recovery sequence](watchers.md#unreadable-checkpoint-recovery).
+  Move the file aside and run one recovery invocation with `--once --seed-id`
+  outside the child loop. Confirm the checkpoint was saved before resuming
+  the child loop with its ordinary command **without `--seed-id`**.
 - TLS verification is always enabled. Explicit `SSL_CERT_FILE` /
   `SSL_CERT_DIR` overrides do not fall back. Otherwise the watcher augments
   Python's default trust store with `certifi` when its bundle can be loaded.

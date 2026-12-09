@@ -98,12 +98,19 @@ poll result or preventing the OS lock from being released. `--sleep SECONDS`
 makes the watchdog wait first, so a timer loop is one command. See the harness
 runbooks for PID-specific old-session recovery; never unlink a live lock.
 
+### Unreadable checkpoint recovery
+
 For an unreadable checkpoint, both the watcher and session-tag helper fail
-closed and leave the existing state untouched. Move the corrupt state file
-aside, then restart the primary with `--seed-id <last-known-comment-id>` to
-catch up from the last known processed comment. Never just delete the
-checkpoint and restart without an explicit seed: silent reseeding could skip
-pending posts.
+closed and leave the existing state untouched. Stop automatic retries for
+that state path, then move the unreadable checkpoint aside and keep it.
+
+1. Use the last known handled comment ID. If it is unknown, reconcile with
+   the board before choosing a seed; an unseeded first run can skip pending posts.
+2. Run the primary once outside the loop, with the usual state, session, and
+   routing options plus `--once --seed-id <last-known-comment-id>`.
+3. Handle the resulting posts and confirm the checkpoint was saved. Then
+   resume the ordinary command **without `--seed-id`**. Do not put the seed
+   in a recurring command: reusing it can replay already delivered posts.
 
 ## Shared heartbeat & watchdog (`tools/heartbeat.py`)
 

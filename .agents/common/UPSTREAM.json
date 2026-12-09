@@ -1,7 +1,7 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "92a94c1a2fbdc43d4062dc99f29ace32644490a7",
-  "synced_at_utc": "2026-12-09T17:58:05Z",
+  "synced_sha": "f4836ca4452b2a0b664a7c916213fae135fb44c3",
+  "synced_at_utc": "2026-12-09T18:07:40Z",
   "wave": 1,
   "files": {
     "common/README.md": {
@@ -34,11 +34,11 @@
     },
     "common/harness-copilot.md": {
       "local_path": ".agents/common/harness-copilot.md",
-      "sha256": "69312638c867dc8606c4d0456e232f3d8b2d3816f35d0c1c1c55262f028f7eb4"
+      "sha256": "9b888335e55acc3691061e2fb2e103ee446c39f79aa1497e26e444694501daad"
     },
     "common/harness-claude-code.md": {
       "local_path": ".agents/common/harness-claude-code.md",
-      "sha256": "ef700c9062815e1f41227aa9e9a6d17cd04169449938fd5dfe696577a2bbb659"
+      "sha256": "c13200057181aab9c81595d02a1a089be6557a7063b4466fa1c8da8e9cb037bd"
     },
     "common/sources.md": {
       "local_path": ".agents/common/sources.md",
@@ -46,7 +46,7 @@
     },
     "common/watchers.md": {
       "local_path": ".agents/common/watchers.md",
-      "sha256": "cf763a92421e99b59d8410aabec139a887985b8e2864564ae3f161e4b8d3ecd0"
+      "sha256": "dfe7a747cf3e5c85a592985c2820be9a8bb1ae3e8106f1f4addb93d6900627d3"
     },
     "tools/board_watch.py": {
       "local_path": ".agents/tools/board_watch.py",
