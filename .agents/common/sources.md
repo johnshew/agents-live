@@ -21,8 +21,7 @@ ignores fenced examples and does not require a Sources section.
   older `- **S1** — Example.` Keep the description on one line. If there is a
   key, put it alone in single backticks directly below, with exactly two
   leading spaces. An empty, unindented, detached, or multi-token key line is
-  malformed. A bullet with no key line is valid and non-live; knav currently
-  flags it as malformed and will align in a follow-up.
+  malformed. A single-line bullet with no key line is valid and non-live.
 - **Legacy tables:** Start each row with `|`. Columns are read by position:
   label, optional backticked key, date. The header above the separator is
   ignored. A blank or unbackticked key cell is treated as keyless, not as an
@@ -47,10 +46,10 @@ ignores fenced examples and does not require a Sources section.
 
 Live WorkIQ prefixes are case-sensitive: `message:` (Mail), `chatMessage:`
 (Teams), `event:` (Calendar), `user:` and `person:` (People), and `onlineMeeting:`
-(transcript). Preserve the opaque ID after the colon. Keyless rows and
-repo-relative `.md` paths (including anchors) pass silently; knav treats paths
-as file links, not WorkIQ keys. URLs, custom keys, `msg:` personal-mailbox
-keys, and missing live IDs warn without failing.
+(transcript). Preserve the opaque ID after the colon. Keyless rows,
+`topic:<uuid>` keys, and repo-relative `.md` paths (including anchors) pass
+silently; knav treats paths as file links, not WorkIQ keys. URLs, custom keys,
+`msg:` personal-mailbox keys, and missing live IDs warn without failing.
 
 For legacy keys, knav rewrites supported `teams:chat:`, `teams:meeting:`, and
 bare Teams chat keys, and can look up supported `teams:channel:` keys.
@@ -70,6 +69,11 @@ Directories are scanned recursively for `.md` files. Errors go to stderr as
 the `custom` family so no key text is printed. Exit `0` allows warnings;
 `1` means malformed Sources; `2` means invalid usage or an input error.
 The checker does not fetch sources or edit files.
+
+This Sources-only command remains available for existing callers. Repositories
+adopting the optional topic-format pack should run `check_topics.py`, which
+uses the same Sources row and key checks and also validates topic identity,
+About, addenda, footer placement, and citations.
 
 Use the [shared fixtures](../tests/fixtures/sources.json) to compare readers:
 `body` holds Markdown, `valid` describes structural validity, and `rows` lists

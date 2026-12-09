@@ -19,7 +19,7 @@ import json
 import re
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable
 
 WAVE1_CORE_FILES: tuple[str, ...] = (
@@ -27,10 +27,124 @@ WAVE1_CORE_FILES: tuple[str, ...] = (
     "decisions.md",
     "board.md",
 )
-TOOL_COMPANION_FILES: dict[str, tuple[str, ...]] = {
+FILE_COMPANION_FILES: dict[str, tuple[str, ...]] = {
+    "common/core-principles.md": ("common/messaging.md",),
     "tools/rotate_claude.py": ("tools/rotation_bootstrap_claude.txt",),
 }
 AGENTS_MD_LINE_BUDGET = 150
+KNOWLEDGE_VALIDATOR_TOOLS = ("tools/check_topics.py", "tools/test_check_topics.py")
+KNOWLEDGE_TOOLS = (*KNOWLEDGE_VALIDATOR_TOOLS, "tools/sources_check.py")
+FIXTURE_MANIFEST = "knowledge/fixtures/manifest.json"
+KNOWLEDGE_REQUIRED = ("knowledge/topics.md", FIXTURE_MANIFEST, *KNOWLEDGE_TOOLS)
+
+
+def _knowledge_file(key: str) -> bool:
+    return key.startswith("knowledge/") or key in KNOWLEDGE_VALIDATOR_TOOLS
+
+
+def _knowledge_destination(key: str) -> str:
+    source = PurePosixPath(key)
+    if (
+        source.as_posix() != key or ".." in source.parts
+        or any(not re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in source.parts)
+        or not (_knowledge_file(key) or key in KNOWLEDGE_TOOLS)
+    ):
+        raise ValueError("invalid knowledge pack path")
+    return f".agents/{key}"
+
+
+def _knowledge_target(root: Path, key: str) -> Path:
+    path = root
+    for part in PurePosixPath(_knowledge_destination(key)).parts:
+        path = path / part
+        if path.is_symlink() or path.is_junction():
+            raise ValueError(f"linked knowledge pack path: {path}")
+    return path
+
+
+def _fixture_files(data: bytes) -> set[str]:
+    manifest = json.loads(data)
+    cases = [case["file"] for case in manifest["cases"]]
+    if not cases or not all(isinstance(name, str) and re.fullmatch(r"[\w.-]+\.md", name, re.ASCII) for name in cases):
+        raise ValueError("expected Markdown filenames in the knowledge fixture manifest")
+    if len(set(cases)) != len(cases):
+        raise ValueError("duplicate Markdown filenames in the knowledge fixture manifest")
+    return {f"knowledge/fixtures/{name}" for name in cases}
+
+
+def check_knowledge(root: Path, manifest: dict) -> list[str]:
+    files = manifest.get("files", {})
+    required = set(KNOWLEDGE_REQUIRED)
+    fixture_manifest = _knowledge_target(root, FIXTURE_MANIFEST)
+    if fixture_manifest.is_file():
+        required.update(_fixture_files(fixture_manifest.read_bytes()))
+    keys = required | {key for key in files if _knowledge_file(key)}
+    drifted = []
+    for key in sorted(keys):
+        path = _knowledge_target(root, key)
+        meta = files.get(key, {})
+        local = _knowledge_destination(key)
+        if meta.get("local_path") != local or not meta.get("sha256") or not path.is_file():
+            drifted.append(f"MISSING or MISPLACED {local} ({key})")
+        elif normalized_sha256(path.read_bytes()) != meta["sha256"]:
+            drifted.append(f"MODIFIED {local} ({key})")
+    return drifted
+
+
+def sync_knowledge(root: Path, manifest_path: Path, manifest: dict, upstream: Path) -> str:
+    """Install reviewed knowledge files from the upstream checkout's committed HEAD."""
+    def git(*args: str) -> bytes:
+        proc = subprocess.run(["git", "-C", str(upstream), *args], capture_output=True, check=False)
+        if proc.returncode:
+            raise ValueError(f"cannot read upstream Git snapshot: {proc.stderr.decode(errors='replace').strip()}")
+        return proc.stdout
+
+    sha = git("rev-parse", "--verify", "HEAD").decode("ascii").strip()
+    if root.resolve() == upstream.resolve() or git("rev-parse", "--show-prefix").strip():
+        raise ValueError("provide a separate upstream checkout root")
+    listing = git("ls-tree", "-rz", sha, "--", "knowledge", *KNOWLEDGE_TOOLS)
+    payloads: dict[str, bytes] = {}
+    for entry in listing.decode("utf-8").rstrip("\0").split("\0") if listing else ():
+        info, key = entry.split("\t", 1)
+        mode = info.split()[0]
+        if mode not in ("100644", "100755"):
+            raise ValueError(f"upstream knowledge path is not a regular file: {key}")
+        _knowledge_destination(key)
+        payloads[key] = git("show", f"{sha}:{key}")
+    if not set(KNOWLEDGE_REQUIRED) <= payloads.keys() or not _fixture_files(
+        payloads[FIXTURE_MANIFEST]
+    ) <= payloads.keys():
+        raise ValueError("upstream snapshot is missing knowledge pack files")
+
+    files = manifest.get("files", {})
+    if any(_knowledge_file(key) and key not in payloads for key in files):
+        raise ValueError("upstream removed knowledge files; reconcile the old manifest entries first")
+    targets = {}
+    for key, data in payloads.items():
+        local = _knowledge_destination(key)
+        target = _knowledge_target(root, key)
+        if target.exists():
+            if not target.is_file():
+                raise ValueError(f"knowledge destination is not a file: {local}")
+            actual = normalized_sha256(target.read_bytes())
+            tracked = files.get(key, {})
+            if actual != normalized_sha256(data) and (
+                tracked.get("local_path") != local or actual != tracked.get("sha256")
+            ):
+                raise ValueError(f"refusing to overwrite local changes: {local}")
+        elif any(parent.exists() and not parent.is_dir() for parent in target.parents):
+            raise ValueError(f"knowledge destination parent is not a directory: {local}")
+        targets[key] = target
+
+    for key, target in targets.items():
+        data = payloads[key]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.is_file() or normalized_sha256(target.read_bytes()) != normalized_sha256(data):
+            target.write_bytes(data)
+        files[key] = {"local_path": _knowledge_destination(key), "sha256": normalized_sha256(data)}
+    manifest.update(files=files, include_knowledge=True, knowledge_synced_sha=sha)
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return sha
 
 
 def fetch_upstream_head(repo: str, branch: str = "main") -> str:
@@ -57,7 +171,7 @@ def normalized_sha256(data: bytes) -> str:
 def check_local_hashes(repo_root: Path, manifest: dict) -> list[str]:
     """Verify each vendored file's SHA-256 matches the manifest."""
     drifted: list[str] = []
-    files = manifest.get("files", {})
+    files = {key: meta for key, meta in manifest.get("files", {}).items() if not _knowledge_file(key)}
     for rel_key, meta in files.items():
         local_rel = meta.get("local_path")
         expected = meta.get("sha256")
@@ -70,13 +184,13 @@ def check_local_hashes(repo_root: Path, manifest: dict) -> list[str]:
         actual = normalized_sha256(target.read_bytes())
         if actual != expected:
             drifted.append(f"MODIFIED {local_rel} ({rel_key})")
-    for tool_key, companions in TOOL_COMPANION_FILES.items():
-        if tool_key not in files:
+    for file_key, companions in FILE_COMPANION_FILES.items():
+        if file_key not in files:
             continue
-        tool_local = files[tool_key].get("local_path")
-        tool_parent = Path(tool_local).parent if tool_local else Path(".agents/tools")
+        file_local = files[file_key].get("local_path")
+        file_parent = Path(file_local).parent if file_local else Path(".agents") / Path(file_key).parent
         for companion_key in companions:
-            expected_local = (tool_parent / Path(companion_key).name).as_posix()
+            expected_local = (file_parent / Path(companion_key).name).as_posix()
             companion_meta = files.get(companion_key)
             if (
                 not companion_meta
@@ -84,14 +198,14 @@ def check_local_hashes(repo_root: Path, manifest: dict) -> list[str]:
                 or not companion_meta.get("sha256")
             ):
                 drifted.append(
-                    f"MISSING {expected_local} ({companion_key}; required alongside {tool_key})"
+                    f"MISSING {expected_local} ({companion_key}; required alongside {file_key})"
                 )
                 continue
             actual_local = Path(companion_meta["local_path"])
-            if actual_local.parent != tool_parent or actual_local.name != Path(companion_key).name:
+            if actual_local.parent != file_parent or actual_local.name != Path(companion_key).name:
                 drifted.append(
                     f"MISPLACED {companion_meta['local_path']} "
-                    f"(expected {expected_local} alongside {tool_key})"
+                    f"(expected {expected_local} alongside {file_key})"
                 )
     return drifted
 
@@ -103,17 +217,23 @@ def check_sync(
     branch: str = "main",
     check_remote: bool = True,
     fetch_sha: Callable[[str, str], str] | None = None,
+    include_knowledge: bool = False,
 ) -> tuple[int, list[str]]:
     """Return (exit_code, messages)."""
     if not manifest_path.exists():
         return 2, [f"Manifest not found: {manifest_path}"]
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     root = repo_root or manifest_path.parent.parent.parent
     messages: list[str] = []
 
-    drifted = check_local_hashes(root, manifest)
-    messages.extend(drifted)
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        include_knowledge = include_knowledge or manifest.get("include_knowledge") is True
+        messages.extend(check_local_hashes(root, manifest))
+        if include_knowledge:
+            messages.extend(check_knowledge(root, manifest))
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+        return 2, [f"Cannot check manifest or vendored files: {exc}"]
 
     if check_remote:
         upstream_repo = manifest.get("upstream_repo")
@@ -131,6 +251,12 @@ def check_sync(
             messages.append(
                 f"UPSTREAM_AHEAD {upstream_repo}@{branch}: "
                 f"local={short_local} remote={short_remote}"
+            )
+        if include_knowledge and manifest.get("knowledge_synced_sha") != remote_sha:
+            short_local = (manifest.get("knowledge_synced_sha") or "none")[:8]
+            messages.append(
+                f"KNOWLEDGE_UPSTREAM_AHEAD {upstream_repo}@{branch}: "
+                f"local={short_local} remote={remote_sha[:8]}"
             )
 
     return (1 if messages else 0), messages
@@ -305,12 +431,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--audit-only",
         action="store_true",
-        help=(
-            "Run only the AGENTS.md compliance audit without checking "
-            "UPSTREAM.json or querying GitHub."
-        ),
+        help="Audit AGENTS.md and any opted-in knowledge pack without querying GitHub.",
+    )
+    parser.add_argument(
+        "--include-knowledge", action="store_true",
+        help="Check the knowledge pack, or persist opt-in when installing from --upstream-dir.",
+    )
+    parser.add_argument(
+        "--upstream-dir", type=Path,
+        help="Install or refresh an opted-in knowledge pack from this reviewed Git checkout's HEAD.",
     )
     args = parser.parse_args(argv)
+    if args.audit_only and args.upstream_dir is not None:
+        parser.error("--audit-only cannot install files")
 
     if args.manifest is None:
         manifest_path = (
@@ -327,12 +460,34 @@ def main(argv: list[str] | None = None) -> int:
     run_sync = not args.audit_only
     run_audit = args.audit or args.audit_only
 
+    if args.upstream_dir is not None or args.audit_only:
+        manifest = {}
+        try:
+            if args.upstream_dir is not None or manifest_path.exists():
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            opted_in = args.include_knowledge or manifest.get("include_knowledge") is True
+            if args.upstream_dir is not None:
+                if not opted_in:
+                    parser.error("use --include-knowledge to install the optional knowledge pack")
+                sha = sync_knowledge(resolved_root, manifest_path, manifest, args.upstream_dir)
+                print(f"Installed knowledge pack from {sha}")
+            elif opted_in:
+                for line in check_knowledge(resolved_root, manifest):
+                    print(line, file=sys.stderr)
+                    exit_code = 1
+        except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+            print(f"Cannot process knowledge pack: {exc}", file=sys.stderr)
+            exit_code = 2
+            if args.upstream_dir is not None:
+                return exit_code
+
     if run_sync:
         sync_code, sync_messages = check_sync(
             manifest_path,
             repo_root=args.repo_root,
             branch=args.branch,
             check_remote=not args.local_only,
+            include_knowledge=args.include_knowledge,
         )
         stream = sys.stderr if sync_code == 2 else sys.stdout
         for line in sync_messages:

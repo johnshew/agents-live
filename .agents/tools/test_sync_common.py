@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,12 +17,14 @@ from sync_common import audit_agents_md, check_sync, main, normalized_sha256
 
 class SyncCommonTests(unittest.TestCase):
     def _setup_repo(self, synced_sha: str | None = "abcdef1234567890") -> tuple[Path, Path]:
-        tmp = Path(tempfile.mkdtemp())
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         common = tmp / ".agents" / "common"
         common.mkdir(parents=True)
         sample = common / "core-principles.md"
         sample.write_bytes(b"# Core\n")
         digest = normalized_sha256(sample.read_bytes())
+        messaging = common / "messaging.md"
+        messaging.write_bytes(b"# Messaging\n")
         manifest = common / "UPSTREAM.json"
         manifest.write_text(
             json.dumps(
@@ -33,6 +36,10 @@ class SyncCommonTests(unittest.TestCase):
                         "common/core-principles.md": {
                             "local_path": ".agents/common/core-principles.md",
                             "sha256": digest,
+                        },
+                        "common/messaging.md": {
+                            "local_path": ".agents/common/messaging.md",
+                            "sha256": normalized_sha256(messaging.read_bytes()),
                         }
                     },
                 }
@@ -104,6 +111,31 @@ class SyncCommonTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(msgs, [])
 
+    def test_core_requires_messaging_alongside_it(self) -> None:
+        for problem in ("untracked", "missing", "misplaced"):
+            with self.subTest(problem=problem):
+                root, manifest = self._setup_repo()
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+                messaging = root / ".agents/common/messaging.md"
+                if problem == "untracked":
+                    del data["files"]["common/messaging.md"]
+                elif problem == "missing":
+                    messaging.unlink()
+                else:
+                    misplaced = root / "messaging.md"
+                    messaging.rename(misplaced)
+                    data["files"]["common/messaging.md"]["local_path"] = "messaging.md"
+                manifest.write_text(json.dumps(data), encoding="utf-8")
+
+                code, msgs = check_sync(manifest, repo_root=root, check_remote=False)
+                self.assertEqual(code, 1)
+                self.assertTrue(
+                    any("messaging.md" in msg and (
+                        "MISSING" in msg or "MISPLACED" in msg
+                    ) for msg in msgs),
+                    msgs,
+                )
+
     def test_rotate_claude_requires_bootstrap_companion_file(self) -> None:
         root, manifest = self._setup_repo("1111222233334444")
         tools_dir = root / ".agents" / "tools"
@@ -150,6 +182,85 @@ class SyncCommonTests(unittest.TestCase):
         self.assertEqual(code3, 1)
         self.assertTrue(any("MISPLACED" in m for m in msgs3))
 
+    def test_knowledge_is_never_installed_by_default_or_by_audit(self) -> None:
+        root, _ = self._setup_repo()
+        (root / "AGENTS.md").write_text(AuditAgentsMdTests.COMPLIANT_AGENTS_MD, encoding="utf-8")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        args = ["--root", str(root)]
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.assertEqual(main([*args, "--local-only"]), 0)
+            self.assertEqual(main([*args, "--audit-only"]), 0)
+            self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
+            self.assertEqual(main([*args, "--audit-only", "--include-knowledge"]), 1)
+            with self.assertRaises(SystemExit) as exc:
+                main([*args, "--audit-only", "--upstream-dir", str(root), "--include-knowledge"])
+            self.assertEqual(exc.exception.code, 2)
+        self.assertIn("check_topics.py", stderr.getvalue())
+        self.assertFalse((root / ".agents" / "knowledge").exists())
+        self.assertFalse((root / ".agents" / "tools" / "check_topics.py").exists())
+
+    def test_installs_committed_pack_and_remembers_opt_in_for_future_checks(self) -> None:
+        root, manifest = self._setup_repo("common-sha")
+        (root / "AGENTS.md").write_text(AuditAgentsMdTests.COMPLIANT_AGENTS_MD, encoding="utf-8")
+        upstream = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ["git", "-C", str(upstream), *args], check=True, capture_output=True,
+                text=True, timeout=10,
+            ).stdout.strip()
+
+        git("init")
+        pack = {
+            "knowledge/topics.md": "# Topics\n",
+            "knowledge/fixtures/case.md": "# Fixture\n",
+            "knowledge/fixtures/manifest.json": '{"cases": [{"file": "case.md"}]}\n',
+            "tools/check_topics.py": "# Tool\n",
+            "tools/test_check_topics.py": "# Tests\n",
+            "tools/sources_check.py": "# Shared Sources checks\n",
+        }
+        for name, text in pack.items():
+            file = upstream / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text, encoding="utf-8")
+        git("add", ".")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Pack")
+        head = git("rev-parse", "HEAD")
+        (upstream / "knowledge/topics.md").write_text("# Uncommitted\n", encoding="utf-8")
+
+        args = ["--root", str(root), "--local-only", "--upstream-dir", str(upstream)]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as exc:
+                main(args)
+            self.assertEqual(exc.exception.code, 2)
+            self.assertFalse((root / ".agents/knowledge").exists())
+            self.assertEqual(main([*args, "--include-knowledge"]), 0, stderr.getvalue())
+            self.assertEqual(main(args), 0, stderr.getvalue())
+
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertTrue(data["include_knowledge"])
+        self.assertEqual(data["knowledge_synced_sha"], head)
+        self.assertEqual(data["synced_sha"], "common-sha")
+        self.assertEqual({key for key in data["files"] if key in pack}, pack.keys())
+        for key, text in pack.items():
+            self.assertEqual((root / ".agents" / key).read_text(encoding="utf-8"), text)
+        code, messages = check_sync(manifest, repo_root=root, fetch_sha=lambda _r, _b: head)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(messages), 1)
+        self.assertTrue(messages[0].startswith("UPSTREAM_AHEAD"))
+
+        fixture = root / ".agents/knowledge/fixtures/case.md"
+        fixture.write_text("# Local edits\n", encoding="utf-8")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(main(["--root", str(root), "--audit-only"]), 1)
+            self.assertIn("MODIFIED .agents/knowledge/fixtures/case.md", stderr.getvalue())
+            self.assertEqual(main(args), 2)
+        self.assertIn("refusing to overwrite local changes", stderr.getvalue())
+        self.assertEqual(fixture.read_text(encoding="utf-8"), "# Local edits\n")
+        self.assertEqual(json.loads(manifest.read_text(encoding="utf-8")), data)
+
 
 class AuditAgentsMdTests(unittest.TestCase):
     COMPLIANT_AGENTS_MD = (
@@ -169,6 +280,8 @@ class AuditAgentsMdTests(unittest.TestCase):
         sample = common / "core-principles.md"
         sample.write_bytes(b"# Core\n")
         digest = normalized_sha256(sample.read_bytes())
+        messaging = common / "messaging.md"
+        messaging.write_bytes(b"# Messaging\n")
         manifest = common / "UPSTREAM.json"
         manifest.write_text(
             json.dumps(
@@ -180,6 +293,10 @@ class AuditAgentsMdTests(unittest.TestCase):
                         "common/core-principles.md": {
                             "local_path": ".agents/common/core-principles.md",
                             "sha256": digest,
+                        },
+                        "common/messaging.md": {
+                            "local_path": ".agents/common/messaging.md",
+                            "sha256": normalized_sha256(messaging.read_bytes()),
                         }
                     },
                 }

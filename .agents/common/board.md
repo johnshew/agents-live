@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Harness-neutral collaboration-board protocol (session identity, coordinator handoff, content-free guard, 3-line ASK protocol, and board hygiene).
-ms.date: 2026-12-07
+ms.date: 2026-12-08
 ---
 # Collaboration-board protocol
 
@@ -30,7 +30,11 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   headlines from body text alone.
 - **Logical role (`<role>`):** Always use the logical role name (`cos`,
   `life`, `johnshew-notes`, `workiq-cache`, `knav-coord`, `agents-live`,
-  `coach`) both in the header and in `(TO: ...)`.
+  `coach`, `dev-assistant`) both in the header and in `(TO: ...)`.
+  `dev-assistant` is the developer communications assistant: it routes
+  requests through `cos` by default. `cos` may instruct it to route directly
+  to a team coordinator whenever direct routing is more efficient.
+  `dev-assistant` owns no repository lanes or merges.
 - **Anonymized machine tag (`host-<8hex>`):** Always include the first 8
   lowercase hex characters of `SHA-256(hostname.lower())` — never the real
   computer name, username, or local path. Print it deterministically with:
