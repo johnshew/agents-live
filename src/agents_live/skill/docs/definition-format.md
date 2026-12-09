@@ -1,7 +1,7 @@
 ---
 title: Definition format
 description: Agent Skills layout and Agents Live execution metadata schema
-ms.date: 2026-12-06
+ms.date: 2026-12-07
 ms.topic: reference
 ---
 
@@ -75,6 +75,10 @@ metadata:
 Metadata keys and values must be strings, and every metadata value must be
 quoted. JSON is compact and uses stable key ordering. Metadata owned by other
 clients is preserved.
+
+Watch paths are repository-relative. A regular file can be watched directly,
+but every literal path component before a glob must be a directory. For
+example, `notes.md/**` is invalid when `notes.md` is a file.
 
 A schedule runs on the machine's local wall clock on every platform. The
 crontab line is the schedule itself, Task Scheduler triggers use start

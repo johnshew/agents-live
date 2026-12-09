@@ -526,9 +526,11 @@ class TestOwnershipEnforcement(TempRepository):
         host = MemoryHost()
         runtime.configure(host)
         self.addCleanup(runtime.configure, previous)
-        key = Subscription.create(
+        subscription = Subscription.create(
             scope=f"repo:{self.root.resolve()}", target=f"agent:{spec.identifier}",
-            kind="schedule", trigger="0 */12 * * *").key
+            kind="schedule", trigger="0 */12 * * *")
+        key = subscription.key
+        host.trigger_store.install(host.render(subscription))
         current = task_scheduler.build_task_xml(
             command="agents-live.exe", arguments="run", working_dir=str(self.root),
             schedules=["0 */12 * * *"], description="fixture", uri="fixture",
@@ -562,6 +564,95 @@ class TestOwnershipEnforcement(TempRepository):
                     self.assertIn(
                         f"ERROR: schedule trigger {spec.identifier}: 0 */12 * * *: "
                         "host UTC offset changed since registration", text)
+
+    def test_doctor_detects_missing_started_trigger_but_allows_manual_only(self):
+        self.skill("scheduled", [
+            'agents-live.selector: "fake"',
+            'agents-live.schedule: "0 9 * * *"',
+        ])
+        self.skill("manual", ['agents-live.selector: "fake"'])
+        scheduled = agent.load("scheduled", root=self.root)
+        manual = agent.load("manual", root=self.root)
+        previous = runtime.current()
+        host = MemoryHost()
+        runtime.configure(host)
+        self.addCleanup(runtime.configure, previous)
+
+        def run_doctor():
+            output = io.StringIO()
+            with (
+                mock.patch.object(repos, "load", return_value={
+                    "repos": {"test": str(self.root)}}),
+                mock.patch.object(doctor, "_git_index_check", return_value=None),
+                mock.patch.object(doctor, "_health_payload", return_value=None),
+                mock.patch.object(
+                    doctor.update_check, "interactive", return_value=False),
+                mock.patch.object(hostruntime, "id", return_value="posix"),
+                contextlib.redirect_stdout(output),
+            ):
+                code = doctor.main([])
+            return code, output.getvalue()
+
+        state.replace(self.root, {scheduled.identifier})
+        code, text = run_doctor()
+        self.assertEqual(1, code, text)
+        self.assertIn(
+            f"ERROR: started trigger {scheduled.identifier}: missing schedule registration",
+            text)
+
+        subscription = Subscription.create(
+            scope=f"repo:{self.root.resolve()}",
+            target=f"agent:{scheduled.identifier}",
+            kind="schedule",
+            trigger="0 9 * * *",
+        )
+        host.trigger_store.install(host.render(subscription))
+        code, text = run_doctor()
+        self.assertEqual(0, code, text)
+
+        state.replace(self.root, {manual.identifier})
+        code, text = run_doctor()
+        self.assertEqual(0, code, text)
+        self.assertNotIn("started trigger", text)
+
+    def test_doctor_detects_missing_active_watcher(self):
+        self.skill("watched", [
+            'agents-live.selector: "fake"',
+            'agents-live.watch: "docs/**"',
+        ])
+        spec = agent.load("watched", root=self.root)
+        state.replace(self.root, {spec.identifier})
+        previous = runtime.current()
+        host = MemoryHost()
+        runtime.configure(host)
+        self.addCleanup(runtime.configure, previous)
+
+        def run_doctor():
+            output = io.StringIO()
+            with (
+                mock.patch.object(repos, "load", return_value={
+                    "repos": {"test": str(self.root)}}),
+                mock.patch.object(doctor, "_git_index_check", return_value=None),
+                mock.patch.object(doctor, "_health_payload", return_value=None),
+                mock.patch.object(
+                    doctor.update_check, "interactive", return_value=False),
+                mock.patch.object(hostruntime, "id", return_value="posix"),
+                contextlib.redirect_stdout(output),
+            ):
+                code = doctor.main([])
+            return code, output.getvalue()
+
+        code, text = run_doctor()
+        self.assertEqual(1, code, text)
+        self.assertIn(
+            f"ERROR: started trigger {spec.identifier}: "
+            "missing watch registration; missing active watcher",
+            text)
+
+        collected = lifecycle.collect(selected_roots=(self.root,))
+        runtime.converge(collected.subscriptions, _host=host)
+        code, text = run_doctor()
+        self.assertEqual(0, code, text)
 
 
 class TestCrontabTriggerStore(TempRepository):

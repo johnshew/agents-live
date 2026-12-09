@@ -13,6 +13,7 @@ from .grammars import (
     WatchSyntaxError,
     parse_schedule,
     parse_watch,
+    validate_watch_paths,
 )
 from .protocols import ChangeSource, ChildRunner, HostAdapter, Supervisor, TriggerStore
 from .values import (
@@ -51,4 +52,5 @@ __all__ = [
     "health",
     "parse_schedule",
     "parse_watch",
+    "validate_watch_paths",
 ]

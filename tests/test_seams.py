@@ -255,12 +255,84 @@ class TestDefinitionLoader(TempRepository):
 
         with mock.patch.object(runtime, "current", return_value=host):
             missing = status._rows(self.root)
+            output = io.StringIO()
+            with (
+                mock.patch.object(
+                    status.state, "resolve_root", return_value=self.root),
+                contextlib.redirect_stdout(output),
+            ):
+                status.main([])
             collected = lifecycle.collect(selected_roots=(self.root,))
             runtime.converge(collected.subscriptions, _host=host)
             alive = status._rows(self.root)
 
         self.assertEqual("missing", missing[0]["watcher_liveness"])
+        self.assertIn("missing:", missing[0]["trigger_liveness"])
+        self.assertIn("started; trigger mismatch: missing watch registration", output.getvalue())
         self.assertEqual("alive", alive[0]["watcher_liveness"])
+        self.assertEqual("registered", alive[0]["trigger_liveness"])
+
+    def test_watch_paths_reject_files_used_as_directories(self) -> None:
+        docs = self.root / "docs"
+        docs.mkdir()
+        (docs / "notes.md").write_text("notes", encoding="utf-8")
+        for name, pattern in (
+            ("direct-file", "docs/notes.md"),
+            ("directory-glob", "docs/**"),
+        ):
+            with self.subTest(pattern=pattern):
+                self.skill(name, [
+                    'agents-live.selector: "fake"',
+                    f'agents-live.watch: "{pattern}"',
+                ])
+                self.assertEqual(pattern, agent.load(name, root=self.root).execution.watch)
+        for name, pattern in (
+            ("file-as-root", "docs/notes.md/**"),
+            ("file-as-parent", "docs/notes.md/child/**"),
+        ):
+            with self.subTest(pattern=pattern):
+                self.skill(name, [
+                    'agents-live.selector: "fake"',
+                    f'agents-live.watch: "{pattern}"',
+                ])
+                agent.load(name, root=self.root)
+                with self.assertRaisesRegex(
+                        lifecycle.CollectionUnavailable, "treats existing file"):
+                    lifecycle.collect(selected_roots=(self.root,), persist=False)
+
+    def test_manual_started_agent_has_no_trigger_mismatch(self) -> None:
+        self.skill("manual", ['agents-live.selector: "fake"'])
+        spec = agent.load("manual", root=self.root)
+        state.replace(self.root, {spec.identifier})
+
+        with mock.patch.object(runtime, "current", return_value=MemoryHost()):
+            row = status._rows(self.root)[0]
+
+        self.assertEqual("started", row["state"])
+        self.assertEqual("not-required", row["trigger_liveness"])
+
+    def test_status_flags_missing_started_schedule_registration(self) -> None:
+        self.skill("scheduled", [
+            'agents-live.selector: "fake"',
+            'agents-live.schedule: "0 9 * * *"',
+        ])
+        spec = agent.load("scheduled", root=self.root)
+        state.replace(self.root, {spec.identifier})
+        host = MemoryHost()
+
+        with mock.patch.object(runtime, "current", return_value=host):
+            missing = status._rows(self.root)[0]
+            subscription = Subscription.create(
+                scope=f"repo:{self.root.resolve()}",
+                target=f"agent:{spec.identifier}",
+                kind="schedule",
+                trigger="0 9 * * *",
+            )
+            host.trigger_store.install(host.render(subscription))
+            registered = status._rows(self.root)[0]
+
+        self.assertIn("missing schedule registration", missing["trigger_liveness"])
+        self.assertEqual("registered", registered["trigger_liveness"])
 
     def test_status_reports_whether_this_runtime_owns_an_agent(self) -> None:
         self.skill("remote", ['agents-live.selector: "fake"'])

@@ -19,7 +19,7 @@ from ...dispatch import Firing, dispatch
 from ...obs import admin as adminlog
 from ...obs import retention
 from ...runtime import convergence, handoff, watcher
-from ...runtime.grammars import parse_watch
+from ...runtime.grammars import parse_watch, validate_watch_paths
 from ...runtime.hosts import filesystem as watchsource
 from ...runtime.watchloop import run as run_watchloop
 from ...state import registry as repos
@@ -354,6 +354,7 @@ def _watch(
             raise agent.DefinitionError(f"'{args.name}' has no watch expression")
         expression = args.watch_expression or spec.execution.watch
         watch = parse_watch(expression)
+        validate_watch_paths(watch, root)
         roots = _roots(root, watch.includes)
         source = runtime.current().change_source(
             [str(item) for item in roots])
