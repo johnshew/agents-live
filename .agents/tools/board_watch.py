@@ -11,12 +11,12 @@ Usage:
       [--ignore-prefix "[cos"]... [--role NAME]... [--only-to NAME]...
       [--interval 60] [--max-seconds 3600] [--once] [--seed-id N]
   python .agents/tools/board_watch.py --check-liveness [--state PATH]
-      [--max-age 600] [--sleep SECONDS]
+      [--max-age 600] [--sleep SECONDS] [--session s-<8hex>]
 
 Design:
   - Acquires a non-blocking exclusive OS file lock (<state>.lock) before any
-    sleep so duplicate watcher processes exit immediately (code 0, empty
-    stdout) instead of stacking timers.
+    sleep so same-session duplicate watchers exit silently (code 0).
+    A live different-session owner is reported immediately (code 2).
   - Polls GitHub REST API directly with ``If-None-Match: <ETag>`` and
     ``since=<ISO_UTC>`` so unchanged polls return ``304 Not Modified`` (zero
     GitHub rate-limit cost, zero payload bytes, zero LLM tokens).
@@ -41,8 +41,8 @@ Design:
   - Liveness: every successful poll writes ``last_check_utc``; every poll that
     returned content (not 304) also writes ``last_non_304_utc``. Run
     ``--check-liveness [--max-age 600]`` from the coordinator check: it reads
-    the state file only and prints one ``STALE`` line (exit 1) when the
-    watcher has died, hung or was never re-armed.
+    the state and lock ownership metadata and prints one ``STALE`` line
+    (exit 1) when the watcher has died, hung or was never re-armed.
   - Exits immediately with code 1 and compact content-free lines
     (``BOARD <id> <created_at> <first_line>``) when new external comments
     arrive; exits 0 with empty stdout on quiet completion; exits 2 after 3
@@ -52,9 +52,11 @@ Design:
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
+import ssl
 import subprocess
 import sys
 import time
@@ -65,7 +67,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator, TypedDict
+from typing import Any, BinaryIO, Callable, Iterator, TypedDict
 
 if sys.platform == "win32":
     import msvcrt
@@ -83,6 +85,10 @@ MAX_WINDOW_SECONDS = 7200
 REQUEST_TIMEOUT_SECONDS = 20
 MAX_CONSECUTIVE_ERRORS = 3
 MAX_SEEN_UPDATES = 300
+TLS_REMEDIATION = (
+    "set SSL_CERT_FILE to a trusted CA bundle (python -m certifi), or make "
+    "certifi importable in the watcher interpreter. TLS verification remains enabled."
+)
 
 _ABS_PATH_RE = re.compile(
     r"""(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s'"`<>]*|(?<!:)\\\\[^\s'"`<>]+"""
@@ -235,29 +241,32 @@ class LockHeldError(RuntimeError):
 
 
 @contextmanager
-def exclusive_file_lock(lock_path: Path) -> Iterator[None]:
+def exclusive_file_lock(lock_path: Path) -> Iterator[BinaryIO]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle = lock_path.open("a+b")
+    lock_path.touch(exist_ok=True)
+    handle = lock_path.open("r+b", buffering=0)
     locked = False
     try:
         if sys.platform == "win32":
-            handle.seek(0)
-            if handle.tell() == 0 and lock_path.stat().st_size == 0:
-                handle.write(b"\0")
-                handle.flush()
             handle.seek(0)
             try:
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                 locked = True
             except OSError as exc:
-                raise LockHeldError("board_watch lock already held") from exc
+                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise LockHeldError("board_watch lock already held") from exc
+                raise
         else:
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 locked = True
             except OSError as exc:
-                raise LockHeldError("board_watch lock already held") from exc
-        yield
+                if exc.errno in (errno.EACCES, errno.EAGAIN):
+                    raise LockHeldError("board_watch lock already held") from exc
+                raise
+        # The OS lock is authoritative: never unlink a lock file to reclaim it.
+        # Byte zero is reserved for Windows locking; readers use the JSON after it.
+        yield handle
     finally:
         if locked:
             try:
@@ -269,6 +278,99 @@ def exclusive_file_lock(lock_path: Path) -> Iterator[None]:
             except OSError:
                 pass
         handle.close()
+
+
+def write_lock_owner(
+    handle: BinaryIO, session_tag: str | None, *, clean_exit: bool = False,
+) -> None:
+    owner = {"pid": None if clean_exit else os.getpid(), "session_tag": session_tag}
+    payload = json.dumps(owner).encode("utf-8")
+    previous_size = handle.seek(0, os.SEEK_END)
+    handle.seek(1)
+    # A shorter replacement must not leave old JSON visible before truncation.
+    handle.write(payload.ljust(max(len(payload), previous_size - 1), b" "))
+    handle.truncate()
+    handle.flush()
+
+
+def read_lock_owner(lock_path: Path) -> dict[str, Any]:
+    try:
+        with lock_path.open("rb") as handle:
+            handle.seek(1)
+            owner = json.loads(handle.read().decode("utf-8"))
+        return owner if isinstance(owner, dict) else {}
+    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}  # Legacy locks have no ownership record.
+
+
+def owner_diagnostics(owner: dict[str, Any]) -> str:
+    pid = owner.get("pid")
+    safe_pid = str(pid) if type(pid) is int else "null" if pid is None else "invalid"
+    session = owner.get("session_tag")
+    safe_session = re.sub(r"[^A-Za-z0-9_-]", "_", session)[:64] if isinstance(session, str) else "none"
+    return f"owner_pid={safe_pid} owner_session={safe_session or 'none'}"
+
+
+def process_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        if pid > 0xFFFFFFFF:
+            return False
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE, not terminate.
+        if not handle:
+            error = ctypes.get_last_error()
+            if error == 87:  # ERROR_INVALID_PARAMETER: PID no longer exists.
+                return False
+            if error == 5:  # Access denied cannot prove a process is dead.
+                return True
+            raise ctypes.WinError(error)
+        try:
+            result = kernel.WaitForSingleObject(handle, 0)
+            if result == 0xFFFFFFFF:
+                raise ctypes.WinError(ctypes.get_last_error())
+            return result == 0x00000102  # WAIT_TIMEOUT: process has not exited.
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, ValueError, OverflowError):
+        return False
+    return True
+
+
+def create_ssl_context() -> ssl.SSLContext:
+    """Keep verification enabled, honoring explicit OpenSSL trust settings first."""
+    cafile = os.environ.get("SSL_CERT_FILE", "").strip() or None
+    capath = os.environ.get("SSL_CERT_DIR", "").strip() or None
+    if cafile or capath:
+        return ssl.create_default_context(
+            cafile=cafile,
+            capath=capath,
+        )
+    context = ssl.create_default_context()
+    try:
+        import certifi
+    except ModuleNotFoundError as exc:
+        if exc.name != "certifi":
+            raise
+        return context
+    context.load_verify_locations(cafile=certifi.where())
+    return context
 
 
 def resolve_gh_token(gh_user: str) -> str:
@@ -313,6 +415,10 @@ def fetch_comments_http(
     all_comments: list[dict[str, Any]] = []
     first_etag: str | None = etag
     page_index = 0
+    try:
+        context = create_ssl_context()
+    except FileNotFoundError:
+        raise RuntimeError(f"GitHub TLS CA bundle missing; {TLS_REMEDIATION}") from None
 
     while url:
         headers = {
@@ -325,7 +431,7 @@ def fetch_comments_http(
             headers["If-None-Match"] = etag
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout, context=context) as resp:
                 if page_index == 0:
                     first_etag = resp.headers.get("ETag")
                 payload = json.loads(resp.read().decode("utf-8"))
@@ -338,7 +444,14 @@ def fetch_comments_http(
             if exc.code == 304 and page_index == 0:
                 return FetchResult(status=304, etag=etag, comments=[])
             raise RuntimeError(f"GitHub HTTP {exc.code}") from None
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (ssl.SSLCertVerificationError, urllib.error.URLError) as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            if isinstance(reason, ssl.SSLCertVerificationError):
+                raise RuntimeError(
+                    f"GitHub TLS certificate verification failed; {TLS_REMEDIATION}"
+                ) from None
+            raise RuntimeError(f"GitHub request failed: {type(exc).__name__}") from None
+        except (TimeoutError, json.JSONDecodeError) as exc:
             raise RuntimeError(f"GitHub request failed: {type(exc).__name__}") from None
 
     return FetchResult(status=200, etag=first_etag, comments=all_comments)
@@ -504,23 +617,52 @@ def run_watcher(
     out: Any = None,
     only_to: tuple[str, ...] = (),
     ignore_sessions: tuple[str, ...] = (),
+    session_provided: bool = True,
 ) -> int:
     stream = sys.stdout if out is None else out
     lock_path = state_path.with_suffix(".lock")
     try:
         lock_cm = exclusive_file_lock(lock_path)
-        lock_cm.__enter__()
+        lock_handle = lock_cm.__enter__()
     except LockHeldError:
+        try:
+            owner = read_lock_owner(lock_path)
+            pid = owner.get("pid")
+            session = owner.get("session_tag")
+            if (
+                session_provided and ignore_sessions
+                and isinstance(session, str) and session.strip()
+                and session not in ignore_sessions
+                and type(pid) is int and process_is_alive(pid)
+            ):
+                print(
+                    f"ERROR board_watch: watcher session mismatch {owner_diagnostics(owner)}",
+                    file=stream, flush=True,
+                )
+                if not once and interval > 0:
+                    sleep_fn(interval)
+                return 2
+        except OSError as exc:
+            print(
+                f"ERROR board_watch ownership: {type(exc).__name__} errno={exc.errno}",
+                file=stream, flush=True,
+            )
+            return 2
         return 0
+    except OSError as exc:
+        print(f"ERROR board_watch lock: {type(exc).__name__} errno={exc.errno}", file=stream, flush=True)
+        return 2
 
+    effective_sessions = ignore_sessions
     try:
-        token = token_provider()
+        write_lock_owner(lock_handle, effective_sessions[0] if effective_sessions else None)
         state = load_state(state_path)
-        effective_sessions = ignore_sessions
         if not effective_sessions:
             stored_session = state.get("session_tag")
             if isinstance(stored_session, str) and stored_session.strip():
                 effective_sessions = normalize_sessions([stored_session])
+                write_lock_owner(lock_handle, effective_sessions[0])
+        token = token_provider()
         deadline = clock_fn() + max_seconds
         consecutive_errors = 0
 
@@ -574,34 +716,60 @@ def run_watcher(
                 return 0
             sleep_fn(min(interval, remaining))
     finally:
-        lock_cm.__exit__(None, None, None)
+        try:
+            write_lock_owner(
+                lock_handle, effective_sessions[0] if effective_sessions else None,
+                clean_exit=True,
+            )
+        finally:
+            lock_cm.__exit__(None, None, None)
 
 
 def check_liveness(
-    state_path: Path, max_age: int, *, now: datetime | None = None, out: Any = None
+    state_path: Path, max_age: int, *, now: datetime | None = None, out: Any = None,
+    sessions: tuple[str, ...] = (),
 ) -> int:
-    """Report a missing, unreadable or stale watcher state file.
+    """Report dead/mismatched owners or missing, unreadable or stale state.
 
-    Read-only and lock-free, so it is safe to run beside a live watcher.
-    Exit 0 with empty stdout when the last successful poll is within
-    ``max_age`` seconds; otherwise print one ``STALE`` line (reason ``state
-    missing``, ``state unreadable`` or the age) and exit 1.
+    Read-only and lock-free. Legacy locks without ownership metadata retain
+    timestamp-only checks, even when an explicit session is supplied.
+    A null PID marks a clean exit and retains freshness and session checks.
     """
     stream = sys.stdout if out is None else out
     current = now or datetime.now(UTC)
     state = load_state(state_path)
+    owner: dict[str, Any] = {}
+    try:
+        owner = read_lock_owner(state_path.with_suffix(".lock"))
+        pid = owner.get("pid")
+        reason = None
+        if pid is not None and (type(pid) is not int or not process_is_alive(pid)):
+            reason = "watcher PID dead or invalid"
+        elif owner and sessions and owner.get("session_tag") not in sessions:
+            reason = "watcher session mismatch or missing"
+    except OSError as exc:
+        reason = f"ownership unreadable ({type(exc).__name__})"
+    if reason:
+        details = f" {owner_diagnostics(owner)}" if owner else ""
+        print(f"STALE board_watch: {reason}{details}", file=stream, flush=True)
+        return 1
     stamp = state.get("last_check_utc")
     try:
         last = datetime.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
     except ValueError:
         reason = "state unreadable" if state_path.exists() else "state missing"
-        print(f"STALE board_watch: {reason} (no readable last_check_utc)", file=stream, flush=True)
+        details = f" {owner_diagnostics(owner)}" if owner else ""
+        print(
+            f"STALE board_watch: {reason} (no readable last_check_utc){details}",
+            file=stream, flush=True,
+        )
         return 1
     age = int((current - last).total_seconds())
     if age > max_age:
         print(
             f"STALE board_watch: last_check_utc={stamp} age={age}s limit={max_age}s "
-            f"last_non_304_utc={state.get('last_non_304_utc') or 'never'}",
+            f"last_non_304_utc={state.get('last_non_304_utc') or 'never'}"
+            f"{' ' + owner_diagnostics(owner) if owner else ''}",
             file=stream,
             flush=True,
         )
@@ -645,7 +813,7 @@ def build_child_prompts(
 
     watchdog_cmd = (
         f"python .agents/tools/board_watch.py --check-liveness "
-        f"--state {state_arg} --max-age 2700 --sleep 900"
+        f"--state {state_arg} --session {session_tag} --max-age 2700 --sleep 900"
     )
 
     primary_prompt = (
@@ -655,7 +823,9 @@ def build_child_prompts(
         "If stdout is empty, send nothing and run the command again. "
         "If stdout is non-empty, forward it verbatim to the parent session "
         f"({parent_uri}) via send_message (delivery: 'steer' if the parent is "
-        "mid-turn or 'queue' if waiting), then run the command again."
+        "mid-turn or 'queue' if waiting), then run the command again. "
+        "If stdout starts with ERROR, forward it once and pause before retrying; "
+        "never tight-loop on errors."
     )
     watchdog_prompt = (
         "You are a deterministic board watcher watchdog child session. "
@@ -710,7 +880,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="append",
         dest="sessions",
         default=None,
-        help="Ignore posts whose header carries '| s-<8hex>]' (repeatable; preferred over --role).",
+        help="Ignore posts whose header carries '| s-<8hex>]' (repeatable; preferred over --role). "
+        "With --check-liveness, require the lock owner's session to match.",
     )
     parser.add_argument(
         "--role",
@@ -738,7 +909,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--check-liveness",
         action="store_true",
         help="Do not poll. Exit 1 with one STALE line if the state file's last "
-        "successful poll is older than --max-age seconds; else exit 0 silently.",
+        "successful poll is older than --max-age seconds, its recorded PID is dead, "
+        "or its session differs from --session; else exit 0 silently.",
     )
     parser.add_argument("--max-age", type=int, default=600)
     parser.add_argument(
@@ -805,7 +977,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_liveness:
         if args.sleep:
             time.sleep(args.sleep)
-        return check_liveness(args.state, args.max_age)
+        return check_liveness(args.state, args.max_age, sessions=normalize_sessions(args.sessions))
     sessions = normalize_sessions(args.sessions)
     if not sessions:
         stored_session = load_state(args.state).get("session_tag")
@@ -832,6 +1004,7 @@ def main(argv: list[str] | None = None) -> int:
         token_provider=lambda: resolve_gh_token(args.gh_user),
         only_to=tuple(args.only_to or ()),
         ignore_sessions=sessions,
+        session_provided=bool(args.sessions),
     )
 
 

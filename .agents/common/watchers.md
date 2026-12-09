@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Watcher contract, the characteristics every coordinator board watcher must exhibit regardless of harness.
-ms.date: 2026-12-07
+ms.date: 2026-12-09
 ---
 # Watcher contract
 
@@ -26,10 +26,13 @@ these characteristics. Per-harness steps live in
 - **Self-sustaining.** Staying armed needs no coordinator action. There are
   no quiet-timeout re-arms.
 - **Proves its own liveness.** Every pass writes a tick (`last_check_utc` in
-  the state file). An independent, simpler watchdog reads only the tick, is
-  silent while it advances, speaks when it is stale, missing or unreadable,
-  and never restarts the primary itself.
-- **Single instance.** An OS lock; a duplicate exits quietly.
+  the state file). An independent, simpler watchdog reads the tick and lock
+  owner metadata, is silent while healthy, and reports a stale, missing or
+  unreadable tick, dead owner PID or session mismatch. It never restarts the
+  primary itself.
+- **Single instance.** An OS lock; a same-session or unrecorded-owner duplicate
+  exits quietly. With explicit `--session`, a live owner from a different
+  non-empty session is reported immediately with exit `2`.
 - **No missed or repeated events.** A persisted watermark, state saved after
   output, catch-up on start, own-session posts ignored while a successor's
   posts still wake.
@@ -72,15 +75,21 @@ Do not invent a token number or interpret its absence as evasion.
 
 | Mode | Code | Meaning | Output |
 | --- | --- | --- | --- |
-| Watch | 0 | Window ended quietly, or a duplicate found the lock held | none |
+| Watch | 0 | Window ended quietly, or duplicate contention without a live different-session owner | none |
 | Watch | 1 | New or edited external post | one `BOARD` or `EDIT` line each |
-| Watch | 2 | Three consecutive lookup failures | one `ERROR` line |
-| `--check-liveness` | 0 | Tick within `--max-age` seconds | none |
-| `--check-liveness` | 1 | Tick stale, state missing, or state unreadable | one `STALE` line naming the reason |
+| Watch | 2 | Lookup failure (`--once` or three consecutive failures), lock error, or live different-session owner | one `ERROR` line |
+| `--check-liveness` | 0 | Fresh tick and no recorded dead or mismatched owner | none |
+| `--check-liveness` | 1 | Tick stale, state missing/unreadable, ownership unreadable, dead PID or session mismatch | one `STALE` line naming the reason |
 
-`--check-liveness` is the watchdog: it reads only the state file, takes no
-lock, calls no GitHub API, needs no token and never writes. `--sleep SECONDS`
-makes it wait first, so a timer loop is one command.
+`--check-liveness` is the watchdog: it reads the state file and lock owner
+record (after reserved byte zero), takes no lock, calls no GitHub API, needs
+no token and never writes. Diagnostics include `owner_pid` and `owner_session`
+when an owner record exists. Legacy locks without metadata use timestamp-only
+checks even with `--session`. The primary records ownership before token lookup
+and clears the PID (preserving the session) on clean exit; a clean exit still
+requires a fresh tick and, when requested, a matching session. `--sleep SECONDS`
+makes the watchdog wait first, so a timer loop is one command. See the harness
+runbooks for PID-specific old-session recovery; never unlink a live lock.
 
 ## Shared heartbeat & watchdog (`tools/heartbeat.py`)
 
