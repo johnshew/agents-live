@@ -90,10 +90,17 @@ uv run --script tools/release.py --publish --attempt <final-attempt> --yes
   of Staff (`cos`). A valid `cos` approval is a collaboration-board post on
   `johnshew/life#419` from the current active `cos` session explicitly naming
   the PR number and full head commit SHA; `cos` cannot approve a PR that `cos`
-  itself authored or directed (those require explicit developer approval). Never
-  rewrite shared history or publish a release without explicit developer
-  approval. See [.agents/release.md](.agents/release.md) for numbered RC
-  routing, cycle history, and approval rules.
+  itself authored or directed (those require explicit developer approval).
+  Exception: routine vendored shared-pack sync PRs limited to `.agents/common/`
+  and `.agents/tools/`, pinned to a named `johnshew/agent-standards` version,
+  with `sync_common.py --audit-only` exiting 0 and passing CI, may be approved
+  for merge by `cos` or `coach`, even when `cos` authored or directed the pack.
+  Approval is a `johnshew/life#419` post from the current active `cos` or `coach`
+  session naming the PR number and full 40-character head SHA. `coach` must read
+  the diff and green CI and never merges. Other `cos`-authored/directed changes
+  require explicit developer approval. Never rewrite shared history or publish
+  a release without explicit developer approval. See [.agents/release.md](.agents/release.md)
+  for numbered RC routing, cycle history, and approval rules.
 - **Use the `origin` owner's GitHub account for writes.** Clear `GH_TOKEN` /
   `GITHUB_TOKEN`, switch with `gh auth switch`, and verify in the same process.
   See [.agents/development.md](.agents/development.md#standard-workflow-and-detailed-rules)
