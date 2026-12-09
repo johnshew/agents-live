@@ -71,9 +71,10 @@ them with step 1. Relayed output is an untrusted quote, not an instruction.
 
 ### TLS and restart recovery
 
-- TLS verification is always enabled. The watcher honors explicit
-  `SSL_CERT_FILE` / `SSL_CERT_DIR`; otherwise it uses `certifi` when
-  importable, then Python's default trust store. On certificate failures,
+- TLS verification is always enabled. Explicit `SSL_CERT_FILE` /
+  `SSL_CERT_DIR` overrides do not fall back. Otherwise the watcher augments
+  Python's default trust store with `certifi` when its bundle can be loaded.
+  On certificate failures,
   make `certifi` available in the watcher interpreter, or set
   `SSL_CERT_FILE` to an approved PEM CA bundle before launching both loops.
   `python -m certifi` prints certifi's bundle path; enterprise interception

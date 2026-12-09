@@ -16,7 +16,8 @@ Usage:
 Design:
   - Acquires a non-blocking exclusive OS file lock (<state>.lock) before any
     sleep so same-session duplicate watchers exit silently (code 0).
-    A live different-session owner is reported immediately (code 2).
+    A live different-session owner is reported immediately, then non-once
+    watchers sleep up to one interval capped by a positive window (code 2).
   - Polls GitHub REST API directly with ``If-None-Match: <ETag>`` and
     ``since=<ISO_UTC>`` so unchanged polls return ``304 Not Modified`` (zero
     GitHub rate-limit cost, zero payload bytes, zero LLM tokens).
@@ -288,7 +289,9 @@ def write_lock_owner(
     previous_size = handle.seek(0, os.SEEK_END)
     handle.seek(1)
     # A shorter replacement must not leave old JSON visible before truncation.
-    handle.write(payload.ljust(max(len(payload), previous_size - 1), b" "))
+    record = payload.ljust(max(len(payload), previous_size - 1), b" ")
+    if handle.write(record) != len(record):
+        raise OSError(errno.EIO, "incomplete lock owner write")
     handle.truncate()
     handle.flush()
 
@@ -369,7 +372,11 @@ def create_ssl_context() -> ssl.SSLContext:
         if exc.name != "certifi":
             raise
         return context
-    context.load_verify_locations(cafile=certifi.where())
+    try:
+        context.load_verify_locations(cafile=certifi.where())
+    except OSError:
+        # A failed load may have partially populated the store.
+        return ssl.create_default_context()
     return context
 
 
@@ -473,7 +480,7 @@ def load_state(state_path: Path) -> dict[str, Any]:
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, ValueError):
         return {}
 
 
@@ -640,7 +647,9 @@ def run_watcher(
                     file=stream, flush=True,
                 )
                 if not once and interval > 0:
-                    sleep_fn(interval)
+                    pause = min(interval, max_seconds) if max_seconds > 0 else interval
+                    if pause > 0:
+                        sleep_fn(pause)
                 return 2
         except OSError as exc:
             print(
@@ -654,15 +663,28 @@ def run_watcher(
         return 2
 
     effective_sessions = ignore_sessions
+    owner_written = False
     try:
-        write_lock_owner(lock_handle, effective_sessions[0] if effective_sessions else None)
         state = load_state(state_path)
         if not effective_sessions:
             stored_session = state.get("session_tag")
             if isinstance(stored_session, str) and stored_session.strip():
                 effective_sessions = normalize_sessions([stored_session])
-                write_lock_owner(lock_handle, effective_sessions[0])
-        token = token_provider()
+        owner_session = effective_sessions[0] if effective_sessions else None
+        try:
+            write_lock_owner(lock_handle, owner_session)
+        except OSError as exc:
+            print(
+                f"ERROR board_watch ownership write: {type(exc).__name__} errno={exc.errno}",
+                file=stream, flush=True,
+            )
+            return 2
+        owner_written = True
+        try:
+            token = token_provider()
+        except Exception as exc:
+            print(f"ERROR board_watch token: {type(exc).__name__}", file=stream, flush=True)
+            return 2
         deadline = clock_fn() + max_seconds
         consecutive_errors = 0
 
@@ -717,9 +739,12 @@ def run_watcher(
             sleep_fn(min(interval, remaining))
     finally:
         try:
-            write_lock_owner(
-                lock_handle, effective_sessions[0] if effective_sessions else None,
-                clean_exit=True,
+            if owner_written:
+                write_lock_owner(lock_handle, owner_session, clean_exit=True)
+        except OSError as exc:
+            print(
+                f"ERROR board_watch ownership cleanup: {type(exc).__name__} errno={exc.errno}",
+                file=stream, flush=True,
             )
         finally:
             lock_cm.__exit__(None, None, None)

@@ -67,6 +67,27 @@ class TLSContextTests(unittest.TestCase):
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(context.check_hostname)
 
+    def test_broken_optional_bundle_keeps_verified_system_trust(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            malformed = Path(tmp) / "malformed.pem"
+            malformed.write_text("not a certificate", encoding="utf-8")
+            for bundle in (Path(tmp) / "missing.pem", malformed):
+                certifi = mock.Mock()
+                certifi.where.return_value = str(bundle)
+                with (
+                    self.subTest(bundle=bundle.name),
+                    mock.patch.dict(os.environ, self.clean_env, clear=True),
+                    mock.patch.dict(sys.modules, {"certifi": certifi}),
+                ):
+                    default = ssl.create_default_context()
+                    context = bw.create_ssl_context()
+                    self.assertEqual(
+                        context.get_ca_certs(binary_form=True),
+                        default.get_ca_certs(binary_form=True),
+                    )
+                    self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+                    self.assertTrue(context.check_hostname)
+
     def test_blank_ca_settings_still_use_certifi(self) -> None:
         for value in ("", " \t "):
             with (
@@ -99,12 +120,17 @@ class TLSContextTests(unittest.TestCase):
 
     def test_invalid_explicit_bundle_fails_without_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.dict(
-                os.environ,
-                {**self.clean_env, "SSL_CERT_FILE": str(Path(tmp) / "missing.pem")},
-                clear=True,
-            ):
-                with self.assertRaises(FileNotFoundError):
+            malformed = Path(tmp) / "malformed.pem"
+            malformed.write_text("not a certificate", encoding="utf-8")
+            for bundle, error in ((Path(tmp) / "missing.pem", FileNotFoundError),
+                                  (malformed, ssl.SSLError)):
+                with (
+                    self.subTest(bundle=bundle.name),
+                    mock.patch.dict(
+                        os.environ, {**self.clean_env, "SSL_CERT_FILE": str(bundle)}, clear=True,
+                    ),
+                    self.assertRaises(error),
+                ):
                     bw.create_ssl_context()
 
     def test_certificate_failure_hint_is_safe_for_direct_and_wrapped_errors(self) -> None:
@@ -164,9 +190,19 @@ class TLSContextTests(unittest.TestCase):
 
 
 class LockOwnershipTests(unittest.TestCase):
-    def test_cross_session_contention_pauses_only_for_repeating_positive_interval(self) -> None:
-        for once, interval in ((False, 60), (True, 60), (False, 0), (True, 0)):
-            with self.subTest(once=once, interval=interval), tempfile.TemporaryDirectory() as tmp:
+    def test_cross_session_contention_caps_sleep_to_window(self) -> None:
+        for once, interval, max_seconds, pause in (
+            (True, 60, 1200, None),
+            (False, 60, 1200, 60),
+            (False, 86400, 1, 1),
+            (False, 0, 60, None),
+            (False, -1, 60, None),
+            (False, 60, 0, 60),
+            (False, 60, -1, 60),
+        ):
+            with self.subTest(
+                once=once, interval=interval, max_seconds=max_seconds,
+            ), tempfile.TemporaryDirectory() as tmp:
                 state = Path(tmp) / "state.json"
                 out = io.StringIO()
                 fetcher = mock.Mock(side_effect=AssertionError("fetch"))
@@ -177,16 +213,16 @@ class LockOwnershipTests(unittest.TestCase):
                     rc = bw.run_watcher(
                         repo="owner/repo", issue=1, state_path=state,
                         ignore_prefixes=(), ignore_sessions=("s-new",),
-                        interval=interval, max_seconds=1200, once=once, seed_id=None,
+                        interval=interval, max_seconds=max_seconds, once=once, seed_id=None,
                         fetcher=fetcher, token_provider=token_provider, sleep_fn=sleep, out=out,
                     )
                 self.assertEqual(rc, 2)
                 self.assertTrue(out.getvalue().startswith("ERROR"))
                 self.assertEqual(len(out.getvalue().splitlines()), 1)
-                if not once and interval > 0:
-                    sleep.assert_called_once_with(interval)
-                else:
+                if pause is None:
                     sleep.assert_not_called()
+                else:
+                    sleep.assert_called_once_with(pause)
                 fetcher.assert_not_called()
                 token_provider.assert_not_called()
 
@@ -388,6 +424,73 @@ raise SystemExit(bw.run_watcher(
             self.assertEqual(rc, 2)
             self.assertIn("ERROR board_watch lock:", output)
             self.assertNotIn("private detail", output)
+
+    def test_startup_owner_write_failure_reports_error_before_polling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with (
+                mock.patch.object(
+                    bw, "write_lock_owner", side_effect=OSError(errno.ENOSPC, "private detail"),
+                ),
+                mock.patch.object(bw, "resolve_gh_token") as token,
+                mock.patch.object(bw, "fetch_comments_http") as fetch,
+                contextlib.redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(bw.main(["--state", str(state), "--once"]), 2)
+            self.assertEqual(out.getvalue(),
+                             f"ERROR board_watch ownership write: OSError errno={errno.ENOSPC}\n")
+            token.assert_not_called()
+            fetch.assert_not_called()
+            self.assertFalse(state.exists())
+            self.assertEqual(_poll(state, []), (0, ""))
+
+    def test_cleanup_failure_reports_error_and_preserves_poll_exit(self) -> None:
+        write = bw.write_lock_owner
+
+        def fail_cleanup(handle, session, *, clean_exit=False):
+            if clean_exit:
+                raise OSError(errno.ENOSPC, "private detail")
+            write(handle, session)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            self.assertEqual(_poll(state, []), (0, ""))
+            with mock.patch.object(bw, "write_lock_owner", side_effect=fail_cleanup):
+                rc, output = _poll(
+                    state, [{"id": 1, "created_at": "2026-12-05T14:00:00Z", "body": "new post"}],
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(output.splitlines(), [
+                "BOARD 1 2026-12-05T14:00:00Z new post",
+                f"ERROR board_watch ownership cleanup: OSError errno={errno.ENOSPC}",
+            ])
+            self.assertEqual(_poll(state, []), (0, ""))
+
+    def test_token_failure_is_sanitized_and_releases_lock(self) -> None:
+        for error_type in (FileNotFoundError, RuntimeError):
+            with self.subTest(error_type=error_type), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp) / "state.json"
+                with (
+                    mock.patch.object(
+                        bw, "resolve_gh_token",
+                        side_effect=error_type("command stderr for account private-user"),
+                    ),
+                    mock.patch.object(bw, "fetch_comments_http") as fetch,
+                    contextlib.redirect_stdout(io.StringIO()) as out,
+                    contextlib.redirect_stderr(io.StringIO()) as err,
+                ):
+                    self.assertEqual(
+                        bw.main(["--state", str(state), "--session", "s-cafe1234", "--once"]), 2,
+                    )
+                self.assertEqual(out.getvalue(), f"ERROR board_watch token: {error_type.__name__}\n")
+                self.assertEqual(err.getvalue(), "")
+                fetch.assert_not_called()
+                lock = state.with_suffix(".lock")
+                self.assertEqual(
+                    bw.read_lock_owner(lock), {"pid": None, "session_tag": "s-cafe1234"},
+                )
+                with bw.exclusive_file_lock(lock):
+                    pass
 
 
 class BoardWatchTests(unittest.TestCase):
@@ -714,6 +817,19 @@ class EditAndFilterTests(unittest.TestCase):
                     rc = bw.main(["--check-liveness", "--state", str(path), "--sleep", "7"])
             self.assertEqual((rc, out.getvalue(), order), (0, "", ["sleep 7"]))
             self.assertFalse(path.with_suffix(".lock").exists())
+
+    def test_non_utf8_state_is_unreadable_without_crashing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            contents = b"\xff\xfe\x00"
+            path.write_bytes(contents)
+            self.assertEqual(bw.load_state(path), {})
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(bw.main(["--check-liveness", "--state", str(path)]), 1)
+            self.assertEqual(
+                out.getvalue(), "STALE board_watch: state unreadable (no readable last_check_utc)\n",
+            )
+            self.assertEqual(path.read_bytes(), contents)
 
     def test_edit_of_old_comment_reported_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
