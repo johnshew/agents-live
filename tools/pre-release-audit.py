@@ -91,6 +91,7 @@ PERSONAL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 # Known-safe patterns to suppress false positives
 SAFE_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"example\.com"),
+    re.compile(r"example\.invalid"),
     re.compile(r"user@"),
     re.compile(r"someone@"),
     re.compile(r"noreply@"),
