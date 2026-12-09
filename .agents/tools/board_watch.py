@@ -298,12 +298,30 @@ def write_lock_owner(
 
 def read_lock_owner(lock_path: Path) -> dict[str, Any]:
     try:
-        with lock_path.open("rb") as handle:
+        handle = lock_path.open("rb", buffering=0)
+    except FileNotFoundError:
+        return {}
+    with handle:
+        for attempt in range(2):
             handle.seek(1)
-            owner = json.loads(handle.read().decode("utf-8"))
-        return owner if isinstance(owner, dict) else {}
-    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
-        return {}  # Legacy locks have no ownership record.
+            payload = handle.read()
+            if not payload and attempt == 0:
+                return {}  # Legacy locks have no owner payload.
+            try:
+                owner = json.loads(payload.decode("utf-8"))
+            except (ValueError, RecursionError):
+                owner = None
+            if (
+                isinstance(owner, dict)
+                and "pid" in owner and (owner["pid"] is None or type(owner["pid"]) is int)
+                and "session_tag" in owner
+                and (owner["session_tag"] is None or isinstance(owner["session_tag"], str))
+            ):
+                return owner
+            if attempt == 0:
+                # A lock-free reader may catch the writer between bytes.
+                time.sleep(0.01)
+    raise OSError(errno.EINVAL, "invalid lock owner record")
 
 
 def owner_diagnostics(owner: dict[str, Any]) -> str:
@@ -361,6 +379,14 @@ def create_ssl_context() -> ssl.SSLContext:
     cafile = os.environ.get("SSL_CERT_FILE", "").strip() or None
     capath = os.environ.get("SSL_CERT_DIR", "").strip() or None
     if cafile or capath:
+        if capath:
+            # OpenSSL loads directory certificates lazily, even with a valid cafile.
+            try:
+                for directory in capath.split(os.pathsep):
+                    with os.scandir(directory) as entries:
+                        next(entries, None)
+            except OSError:
+                raise RuntimeError("GitHub TLS SSL_CERT_DIR is not a readable directory") from None
         return ssl.create_default_context(
             cafile=cafile,
             capath=capath,
@@ -474,14 +500,22 @@ def _next_link(link_header: str | None) -> str | None:
     return None
 
 
-def load_state(state_path: Path) -> dict[str, Any]:
-    if not state_path.exists():
-        return {}
+class StateReadError(ValueError):
+    """An existing watcher checkpoint cannot be read safely."""
+
+
+def load_state(state_path: Path) -> dict[str, Any] | None:
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, UnicodeDecodeError, ValueError):
-        return {}
+    except FileNotFoundError:
+        if not state_path.is_symlink():
+            return None
+        raise StateReadError("state unreadable") from None
+    except (OSError, ValueError, RecursionError):
+        raise StateReadError("state unreadable") from None
+    if not isinstance(data, dict):
+        raise StateReadError("state unreadable")
+    return data
 
 
 def save_state(state_path: Path, state: dict[str, Any]) -> None:
@@ -665,7 +699,11 @@ def run_watcher(
     effective_sessions = ignore_sessions
     owner_written = False
     try:
-        state = load_state(state_path)
+        try:
+            state = load_state(state_path) or {}
+        except StateReadError as exc:
+            print(f"ERROR board_watch: {exc}", file=stream, flush=True)
+            return 2
         if not effective_sessions:
             stored_session = state.get("session_tag")
             if isinstance(stored_session, str) and stored_session.strip():
@@ -724,8 +762,9 @@ def run_watcher(
             except Exception as exc:
                 consecutive_errors += 1
                 if once or consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                    error = type(exc).__name__ if isinstance(exc, OSError) else str(exc)
                     print(
-                        f"ERROR board_watch {repo}#{issue}: {exc}",
+                        f"ERROR board_watch {repo}#{issue}: {error}",
                         file=stream,
                         flush=True,
                     )
@@ -762,7 +801,11 @@ def check_liveness(
     """
     stream = sys.stdout if out is None else out
     current = now or datetime.now(UTC)
-    state = load_state(state_path)
+    try:
+        state = load_state(state_path)
+    except StateReadError:
+        print("STALE board_watch: state unreadable", file=stream, flush=True)
+        return 1
     owner: dict[str, Any] = {}
     try:
         owner = read_lock_owner(state_path.with_suffix(".lock"))
@@ -778,11 +821,11 @@ def check_liveness(
         details = f" {owner_diagnostics(owner)}" if owner else ""
         print(f"STALE board_watch: {reason}{details}", file=stream, flush=True)
         return 1
-    stamp = state.get("last_check_utc")
+    stamp = state.get("last_check_utc") if state is not None else None
     try:
         last = datetime.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
     except ValueError:
-        reason = "state unreadable" if state_path.exists() else "state missing"
+        reason = "state unreadable" if state is not None else "state missing"
         details = f" {owner_diagnostics(owner)}" if owner else ""
         print(
             f"STALE board_watch: {reason} (no readable last_check_utc){details}",
@@ -791,9 +834,10 @@ def check_liveness(
         return 1
     age = int((current - last).total_seconds())
     if age > max_age:
+        last_change = state.get("last_non_304_utc") if state is not None else None
         print(
             f"STALE board_watch: last_check_utc={stamp} age={age}s limit={max_age}s "
-            f"last_non_304_utc={state.get('last_non_304_utc') or 'never'}"
+            f"last_non_304_utc={last_change or 'never'}"
             f"{' ' + owner_diagnostics(owner) if owner else ''}",
             file=stream,
             flush=True,
@@ -974,12 +1018,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    sessions = normalize_sessions(args.sessions)
+    if not sessions and (args.print_child_prompts or (args.roles and not args.check_liveness)):
+        try:
+            state = load_state(args.state) or {}
+        except StateReadError as exc:
+            stream = sys.stderr if args.print_child_prompts else sys.stdout
+            print(f"ERROR board_watch: {exc}", file=stream, flush=True)
+            return 2
+        stored_session = state.get("session_tag")
+        if isinstance(stored_session, str) and stored_session.strip():
+            sessions = normalize_sessions([stored_session])
     if args.print_child_prompts:
-        sessions = normalize_sessions(args.sessions)
-        if not sessions:
-            stored_session = load_state(args.state).get("session_tag")
-            if isinstance(stored_session, str) and stored_session.strip():
-                sessions = normalize_sessions([stored_session])
         if not sessions:
             print(
                 "ERROR board_watch: --print-child-prompts requires --session s-<8hex> "
@@ -1002,12 +1052,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_liveness:
         if args.sleep:
             time.sleep(args.sleep)
-        return check_liveness(args.state, args.max_age, sessions=normalize_sessions(args.sessions))
-    sessions = normalize_sessions(args.sessions)
-    if not sessions:
-        stored_session = load_state(args.state).get("session_tag")
-        if isinstance(stored_session, str) and stored_session.strip():
-            sessions = normalize_sessions([stored_session])
+        return check_liveness(args.state, args.max_age, sessions=sessions)
     if args.roles:
         print(
             "WARNING board_watch: --role is deprecated for self-filtering (drops posts from "

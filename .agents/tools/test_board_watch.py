@@ -26,23 +26,42 @@ class TLSContextTests(unittest.TestCase):
         }
 
     def test_explicit_ca_settings_take_precedence_over_certifi(self) -> None:
-        for settings in (
-            {"SSL_CERT_FILE": "trusted.pem"},
-            {"SSL_CERT_DIR": "trusted-certs"},
-            {"SSL_CERT_FILE": "trusted.pem", "SSL_CERT_DIR": "trusted-certs"},
-        ):
-            certifi = mock.Mock()
-            with (
-                self.subTest(settings=settings),
-                mock.patch.dict(os.environ, {**self.clean_env, **settings}, clear=True),
-                mock.patch.dict(sys.modules, {"certifi": certifi}),
-                mock.patch.object(bw.ssl, "create_default_context") as create,
+        with tempfile.TemporaryDirectory() as capath:
+            for settings in (
+                {"SSL_CERT_FILE": "trusted.pem"},
+                {"SSL_CERT_DIR": capath},
+                {"SSL_CERT_FILE": "trusted.pem", "SSL_CERT_DIR": capath},
             ):
-                self.assertIs(bw.create_ssl_context(), create.return_value)
-                create.assert_called_once_with(
-                    cafile=settings.get("SSL_CERT_FILE"), capath=settings.get("SSL_CERT_DIR"),
-                )
-                certifi.where.assert_not_called()
+                certifi = mock.Mock()
+                with (
+                    self.subTest(settings=settings),
+                    mock.patch.dict(os.environ, {**self.clean_env, **settings}, clear=True),
+                    mock.patch.dict(sys.modules, {"certifi": certifi}),
+                    mock.patch.object(bw.ssl, "create_default_context") as create,
+                ):
+                    self.assertIs(bw.create_ssl_context(), create.return_value)
+                    create.assert_called_once_with(
+                        cafile=settings.get("SSL_CERT_FILE"), capath=settings.get("SSL_CERT_DIR"),
+                    )
+                    certifi.where.assert_not_called()
+
+    def test_invalid_explicit_directory_rejected_even_with_valid_ca_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cafile = Path(tmp) / "ca.pem"
+            with mock.patch.dict(os.environ, self.clean_env, clear=True):
+                certificates = ssl.create_default_context().get_ca_certs(binary_form=True)
+                cafile.write_text(ssl.DER_cert_to_PEM_cert(certificates[0]), encoding="ascii")
+                ssl.create_default_context(cafile=str(cafile))
+            for capath in (Path(tmp) / "missing", cafile):
+                with (
+                    self.subTest(capath=capath.name),
+                    mock.patch.dict(os.environ, {
+                        **self.clean_env, "SSL_CERT_FILE": str(cafile), "SSL_CERT_DIR": str(capath),
+                    }, clear=True),
+                    self.assertRaisesRegex(RuntimeError, "SSL_CERT_DIR") as raised,
+                ):
+                    bw.create_ssl_context()
+                self.assertNotIn(tmp, str(raised.exception))
 
     def test_certifi_augments_default_store_without_explicit_settings(self) -> None:
         certifi = mock.Mock()
@@ -383,6 +402,46 @@ raise SystemExit(bw.run_watcher(
                 state.with_suffix(".lock").write_bytes(contents)
                 self.assertEqual(_poll(state, []), (0, ""))
                 self.assertIsNone(bw.read_lock_owner(state.with_suffix(".lock"))["pid"])
+
+    def test_watchdog_distinguishes_legacy_from_malformed_owner_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            bw.save_state(state, {"last_check_utc": bw.utc_now()})
+            lock = state.with_suffix(".lock")
+            for payload in (None, b"", b"\0", b'\0{"pid":', b"\0{}", b"\0\xff",
+                            b'\0{"pid": null}'):
+                with self.subTest(payload=payload):
+                    if payload is not None:
+                        lock.write_bytes(payload)
+                    missing_owner = payload in (None, b"", b"\0")
+                    out = io.StringIO()
+                    rc = bw.check_liveness(state, 600, sessions=("s-cafe1234",), out=out)
+                    self.assertEqual(rc, 0 if missing_owner else 1)
+                    self.assertEqual(out.getvalue(), "" if missing_owner else
+                                     "STALE board_watch: ownership unreadable (OSError)\n")
+
+    def test_watchdog_retries_partial_owner_and_checks_completed_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            bw.save_state(state, {"last_check_utc": bw.utc_now()})
+            lock = state.with_suffix(".lock")
+            for tag, expected in (("s-new", 0), ("s-old", 1)):
+                with self.subTest(tag=tag):
+                    lock.write_bytes(b'\0{"pid":')
+                    with bw.exclusive_file_lock(lock) as handle:
+                        def finish_write(_seconds):
+                            bw.write_lock_owner(handle, tag)
+
+                        out = io.StringIO()
+                        with mock.patch.object(bw.time, "sleep", side_effect=finish_write):
+                            self.assertEqual(
+                                bw.check_liveness(state, 600, sessions=("s-new",), out=out),
+                                expected,
+                            )
+                        if expected:
+                            self.assertIn("watcher session mismatch", out.getvalue())
+                        else:
+                            self.assertEqual(out.getvalue(), "")
 
     def test_live_os_lock_is_not_stolen_even_with_dead_owner_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -742,6 +801,31 @@ def _c(cid: int, body: str, created: str = "2026-12-05T13:00:00Z", updated: str 
 
 
 class EditAndFilterTests(unittest.TestCase):
+    def test_save_state_oserror_is_sanitized_for_quiet_and_post_polls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "private-state.json"
+            contents = b'{"last_comment_id": 10, "since": "2026-12-05T12:00:00Z"}'
+            for comments in ([], [_c(11, "[knav @ copilot] STATUS: new")]):
+                with self.subTest(comments=comments):
+                    path.write_bytes(contents)
+                    err = io.StringIO()
+                    with (
+                        mock.patch.object(
+                            bw, "save_state",
+                            side_effect=OSError(errno.EIO, "private-marker", str(path)),
+                        ),
+                        contextlib.redirect_stderr(err),
+                    ):
+                        rc, out = _poll(path, comments)
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(
+                        out.splitlines()[-1], "ERROR board_watch johnshew/life#419: OSError",
+                    )
+                    self.assertNotIn(str(path), out)
+                    self.assertNotIn("private-marker", out)
+                    self.assertEqual(err.getvalue(), "")
+                    self.assertEqual(path.read_bytes(), contents)
+
     def test_seeded_empty_state_always_gets_since_and_drops_etag(self) -> None:
         for comments in (
             [],
@@ -818,18 +902,25 @@ class EditAndFilterTests(unittest.TestCase):
             self.assertEqual((rc, out.getvalue(), order), (0, "", ["sleep 7"]))
             self.assertFalse(path.with_suffix(".lock").exists())
 
-    def test_non_utf8_state_is_unreadable_without_crashing(self) -> None:
+    def test_existing_unreadable_state_is_preserved_and_not_seeded(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.json"
-            contents = b"\xff\xfe\x00"
-            path.write_bytes(contents)
-            self.assertEqual(bw.load_state(path), {})
-            with contextlib.redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(bw.main(["--check-liveness", "--state", str(path)]), 1)
-            self.assertEqual(
-                out.getvalue(), "STALE board_watch: state unreadable (no readable last_check_utc)\n",
-            )
-            self.assertEqual(path.read_bytes(), contents)
+            for contents in (b"\xff\xfe\x00", b"", b"not JSON", b"[]"):
+                with self.subTest(contents=contents):
+                    path.write_bytes(contents)
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(bw.main(["--check-liveness", "--state", str(path)]), 1)
+                    self.assertEqual(out.getvalue(), "STALE board_watch: state unreadable\n")
+                    with (
+                        mock.patch.object(bw, "resolve_gh_token") as token,
+                        mock.patch.object(bw, "fetch_comments_http") as fetch,
+                        contextlib.redirect_stdout(io.StringIO()) as out,
+                    ):
+                        self.assertEqual(bw.main(["--state", str(path), "--once"]), 2)
+                    self.assertEqual(out.getvalue(), "ERROR board_watch: state unreadable\n")
+                    token.assert_not_called()
+                    fetch.assert_not_called()
+                    self.assertEqual(path.read_bytes(), contents)
 
     def test_edit_of_old_comment_reported_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

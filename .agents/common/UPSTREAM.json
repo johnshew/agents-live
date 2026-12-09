@@ -1,7 +1,7 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "983c6783c42c76b0913ef59a5619e5e0ed9086bb",
-  "synced_at_utc": "2026-12-09T17:15:52Z",
+  "synced_sha": "92a94c1a2fbdc43d4062dc99f29ace32644490a7",
+  "synced_at_utc": "2026-12-09T17:58:05Z",
   "wave": 1,
   "files": {
     "common/README.md": {
@@ -34,11 +34,11 @@
     },
     "common/harness-copilot.md": {
       "local_path": ".agents/common/harness-copilot.md",
-      "sha256": "7fafe6c59114e62f180fc0baee0cd3db87c5f87b345e82cdbc978dc5a4c3bc81"
+      "sha256": "69312638c867dc8606c4d0456e232f3d8b2d3816f35d0c1c1c55262f028f7eb4"
     },
     "common/harness-claude-code.md": {
       "local_path": ".agents/common/harness-claude-code.md",
-      "sha256": "35009892ce5452e085a2eaa77456a2e54940b2dbd52a74d12ceca7bfd3c4830d"
+      "sha256": "ef700c9062815e1f41227aa9e9a6d17cd04169449938fd5dfe696577a2bbb659"
     },
     "common/sources.md": {
       "local_path": ".agents/common/sources.md",
@@ -46,15 +46,15 @@
     },
     "common/watchers.md": {
       "local_path": ".agents/common/watchers.md",
-      "sha256": "53b621e120c6d371e3d717a15c63115d798f00633e97e8110a336865f3ec999f"
+      "sha256": "cf763a92421e99b59d8410aabec139a887985b8e2864564ae3f161e4b8d3ecd0"
     },
     "tools/board_watch.py": {
       "local_path": ".agents/tools/board_watch.py",
-      "sha256": "799114e2623c0727ba29d2c7d76ff83cb6b24607ae406911f104131bd875bc94"
+      "sha256": "a5d6302aafa9d754625d12658b6f29b000449f20e3160e024fd59f03048c3222"
     },
     "tools/board_post_check.py": {
       "local_path": ".agents/tools/board_post_check.py",
-      "sha256": "0e27d4cc250033a59da9df10fb7517a807ae0035c252b1f5b743b3df10affde3"
+      "sha256": "5d32a9e390b482dce4e0288d9f1503c42be8183a864926d60cab47cc3b7aee67"
     },
     "tools/sync_common.py": {
       "local_path": ".agents/tools/sync_common.py",
@@ -66,11 +66,11 @@
     },
     "tools/test_board_watch.py": {
       "local_path": ".agents/tools/test_board_watch.py",
-      "sha256": "0c363d4048558c8e0f3400f682ef98797f4d5f5ba922b2a4b3e5eabda8c92d4b"
+      "sha256": "3d40fecf511fa7a4a874ffdb20d4781e3bd0bbb15a39bc0e613c825fc5854938"
     },
     "tools/test_board_post_check.py": {
       "local_path": ".agents/tools/test_board_post_check.py",
-      "sha256": "d5db30628be8999db475034515dd731eef14c2f339a56f665242a64ee24c6a8d"
+      "sha256": "ece50d3bbe80b9f813681325837bdd2b9faaccd969d7a83282a2c8cf649e4fc2"
     },
     "tools/test_sync_common.py": {
       "local_path": ".agents/tools/test_sync_common.py",

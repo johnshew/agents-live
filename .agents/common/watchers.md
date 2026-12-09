@@ -79,21 +79,31 @@ Do not invent a token number or interpret its absence as evasion.
 | --- | --- | --- | --- |
 | Watch | 0 | Window ended quietly, or duplicate contention without a live different-session owner | none |
 | Watch | 1 | New or edited external post | one `BOARD` or `EDIT` line each |
-| Watch | 2 | Lookup failure (`--once` or three consecutive failures), lock or owner-record startup error, or live different-session owner | one `ERROR` line |
+| Watch | 2 | Lookup failure (`--once` or three consecutive failures), unreadable checkpoint, lock or owner-record error (including unreadable ownership), or live different-session owner | one `ERROR` line |
 | `--check-liveness` | 0 | Fresh tick and no recorded dead or mismatched owner | none |
 | `--check-liveness` | 1 | Tick stale, state missing/unreadable, ownership unreadable, dead PID or session mismatch | one `STALE` line naming the reason |
 
 `--check-liveness` is the watchdog: it reads the state file and lock owner
 record (after reserved byte zero), takes no lock, calls no GitHub API, needs
 no token and never writes. Diagnostics include `owner_pid` and `owner_session`
-when an owner record exists. Legacy locks without metadata use timestamp-only
-checks even with `--session`. The primary records ownership before token lookup
+when a valid owner record exists. Absent or empty legacy owner records use
+timestamp-only checks even with `--session`. A nonempty invalid record is retried
+briefly in case of a concurrent write; if still unreadable, the watchdog cannot
+confirm liveness. The primary preserves unreadable checkpoints without polling
+or reseeding them. It records ownership before token lookup
 and clears the PID (preserving the session) on clean exit; a clean exit still
 requires a fresh tick and, when requested, a matching session. An ownership
 cleanup write failure emits an additional `ERROR` line without changing the
 poll result or preventing the OS lock from being released. `--sleep SECONDS`
 makes the watchdog wait first, so a timer loop is one command. See the harness
 runbooks for PID-specific old-session recovery; never unlink a live lock.
+
+For an unreadable checkpoint, both the watcher and session-tag helper fail
+closed and leave the existing state untouched. Move the corrupt state file
+aside, then restart the primary with `--seed-id <last-known-comment-id>` to
+catch up from the last known processed comment. Never just delete the
+checkpoint and restart without an explicit seed: silent reseeding could skip
+pending posts.
 
 ## Shared heartbeat & watchdog (`tools/heartbeat.py`)
 
