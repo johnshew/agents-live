@@ -1,7 +1,7 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "28014c2313270d752f970746c87b8e5f0450b187",
-  "synced_at_utc": "2026-12-09T00:35:42Z",
+  "synced_sha": "c61d956776df3ffd3771f927ad049c6916f120f5",
+  "synced_at_utc": "2026-12-09T00:58:08Z",
   "wave": 1,
   "files": {
     "common/README.md": {
