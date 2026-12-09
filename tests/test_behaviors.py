@@ -9568,6 +9568,15 @@ class TestCrossModuleAgreements(unittest.TestCase):
             steps[checkout]["with"]["ref"])
         self.assertEqual("resolve", jobs["publish"]["needs"])
 
+    def test_pre_release_audit_allows_rfc_2606_fixture_email(self) -> None:
+        audit = runpy.run_path(
+            str(REPOSITORY / "tools" / "pre-release-audit.py"))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / "fixture.txt"
+            fixture.write_text("fixture@example.invalid\n", encoding="utf-8")
+            self.assertEqual([], audit["scan_file"](fixture, root))
+
     def test_ci_avoids_duplicate_main_runs_and_keeps_merge_queue_checks(
             self) -> None:
         workflow = self._workflow_text("test.yml")
