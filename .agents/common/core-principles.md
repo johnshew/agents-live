@@ -56,7 +56,8 @@ directly with the developer in its own session before acting.
 **Preparing an unsent draft is NOT reserved:** staging an unsent email draft,
 drafting a PR description, or writing a local proposal is allowed unless a
 local repo explicitly forbids it — sending, publishing, or deleting is what
-is reserved. When drafting or sending Mail or Teams messages on the
+is reserved. When drafting or sending Mail, Teams messages, or calendar
+invitations, or creating, changing, or cancelling calendar events on the
 developer's behalf, follow [messaging.md](messaging.md).
 
 ## 5. Reversible internal work & escalation

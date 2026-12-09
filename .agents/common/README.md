@@ -54,7 +54,7 @@ missing from the manifest or disk, or is placed in a different directory.
 | [harness-copilot.md](harness-copilot.md) | Harness | On demand | Copilot CLI / VS Code mechanisms only |
 | [harness-claude-code.md](harness-claude-code.md) | Harness | On demand | Claude Code mechanisms only |
 | [sources.md](sources.md) | Optional | On demand | Markdown Sources format and local checker |
-| [messaging.md](messaging.md) | Wave 1 companion (default) | On demand | Outbound Mail and Teams approval, fidelity, OOF checks, framing, formatting, and draft rules |
+| [messaging.md](messaging.md) | Wave 1 companion (default) | On demand | Outbound Mail, Teams messages, and calendar invitations, including event creation, changes, and cancellations; approval, fidelity, OOF checks, framing, formatting, and draft rules |
 | [UPSTREAM.json](UPSTREAM.json) | Manifest | Tool-only | Upstream repo, synced commit SHA, repo-relative paths, per-file SHA-256 hashes |
 
 Shared deterministic tools shipped alongside Wave 1: `board_watch.py` and

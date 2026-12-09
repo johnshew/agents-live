@@ -1,20 +1,26 @@
 ---
 type: instructions
-description: Mandatory outbound Mail and Teams rules applied before drafting or sending messages on the developer's behalf.
+description: Always vendored; loaded on demand when drafting or sending Mail, Teams messages, or calendar invitations on the developer's behalf.
 ms.date: 2026-12-08
 ---
 # Outbound Mail and Teams messaging
 
-Apply these rules before drafting or sending any Mail or Teams message on the
-developer's behalf.
+Apply these rules before drafting or sending any Mail, Teams message, or calendar
+invitation on the developer's behalf.
 
 ## 1. Explicit approval required
 
 - Sending Mail or Teams messages to other people is
   [Human-Reserved](core-principles.md#4-standardized-human-reserved-list).
 - Preparing a draft (in Mail Drafts or Teams notes-to-self) is **never**
-  approval to send. Always get explicit confirmation from the developer before
-  sending to another person.
+  approval to send. Always get explicit, specific confirmation from the developer
+  for that message before sending to another person. A reply counts as approval
+  only when it directly answers a prompt naming that specific message, its
+  recipients, and the act of sending it. A short coded option reply (such as
+  `1A`) or an explicit `yes` can qualify. A comment on the draft itself (such as
+  "looks good") or a hedged reply does **not** count as approval to send.
+- Local repository rules may list specific automatic self-addressed reports
+  explicitly approved by the developer.
 
 ## 2. Strict channel and content fidelity
 
@@ -39,8 +45,9 @@ developer's behalf.
 - When directed to send as the developer's agent (using the developer's
   designated agent identity), state clearly at the top of the message that it
   is sent by the developer's agent.
-- That direction authorizes that single message only. It does not loosen
-  Section 1 or grant standing permission to send future messages.
+- Sending as the developer's agent still requires explicit per-message
+  confirmation under Section 1 and never grants standing permission for future
+  messages.
 
 ## 5. Teams HTML formatting
 
@@ -48,10 +55,15 @@ developer's behalf.
 - Always insert an explicit blank-line spacer (`<p>&nbsp;</p>` or `<br><br>`)
   between paragraphs so messages render with clean spacing.
 
-## 6. Drafts
+## 6. Drafts & calendar holds
 
 - **Mail drafts:** Save in the mailbox Drafts folder and leave unsent until
   approved.
 - **Teams drafts:** Post to the developer's own notes-to-self chat
   (`48:notes`), formatted as HTML, opening with a bold line naming the
   intended recipient(s).
+- **Calendar invitations:** Creating a calendar event with attendees immediately
+  sends invitations. Stage an attendee-free hold or wait for explicit approval
+  before adding attendees. Changing or cancelling an existing calendar event
+  that already has attendees also sends notices and requires the same explicit
+  approval first.

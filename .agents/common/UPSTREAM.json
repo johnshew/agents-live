@@ -1,16 +1,16 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "3bbfc1871c99a41c81eda4bffd7174a11d2670f9",
-  "synced_at_utc": "2026-12-09T00:10:31Z",
+  "synced_sha": "28014c2313270d752f970746c87b8e5f0450b187",
+  "synced_at_utc": "2026-12-09T00:35:42Z",
   "wave": 1,
   "files": {
     "common/README.md": {
       "local_path": ".agents/common/README.md",
-      "sha256": "72613b1270fd37980d4bb6a61104f6949a8d1f426a3ae13c19e30beceec79166"
+      "sha256": "cfe2731a0eb225440f8d5648ffe38b46590176a48e1cc8788c948b321b7af32e"
     },
     "common/core-principles.md": {
       "local_path": ".agents/common/core-principles.md",
-      "sha256": "60047d31c5716f509711a8dac7f16bb255c6b9566d2be91e7a7608d87197107f"
+      "sha256": "44f9e218d326672a54cc2ddab90eb3d4af9ca2b56aad6d7365a4c0f59f5eded3"
     },
     "common/decisions.md": {
       "local_path": ".agents/common/decisions.md",
@@ -74,7 +74,7 @@
     },
     "tools/test_sync_common.py": {
       "local_path": ".agents/tools/test_sync_common.py",
-      "sha256": "ed2bad6734c04a89f117d7954e7f3906306691b413608f1231d0ea3a0e51a434"
+      "sha256": "3b7fd31eeebbbf833c0aff82d1878922b9ee0757452dd5ffb9e320c02adabaf5"
     },
     "tools/test_heartbeat.py": {
       "local_path": ".agents/tools/test_heartbeat.py",
@@ -82,7 +82,7 @@
     },
     "common/messaging.md": {
       "local_path": ".agents/common/messaging.md",
-      "sha256": "2af81dbbfe47f9cfe165bf8a19c41df95370956986ed5efdaa955c96ef3305ce"
+      "sha256": "7ec52ab8d9e51bd70ddcb9181e7581001d8be20066c6eac7d9b779d30ee58c85"
     }
   }
 }

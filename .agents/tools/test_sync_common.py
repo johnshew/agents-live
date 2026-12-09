@@ -224,7 +224,7 @@ class SyncCommonTests(unittest.TestCase):
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(text, encoding="utf-8")
         git("add", ".")
-        git("-c", "user.name=Fixture", "-c", "user.email=user@example.com", "commit", "-m", "Pack")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Pack")
         head = git("rev-parse", "HEAD")
         (upstream / "knowledge/topics.md").write_text("# Uncommitted\n", encoding="utf-8")
 
