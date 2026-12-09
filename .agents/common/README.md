@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Read to understand how the shared Common Pack is structured, vendored, and updated across standalone repositories.
-ms.date: 2026-12-05
+ms.date: 2026-12-08
 ---
 # Shared Common Pack (`.agents/common/`)
 
@@ -36,7 +36,11 @@ repos, never duplicate rules in two places.
 Only the three Wave 1 core files (`core-principles.md`, `decisions.md`, and
 `board.md`) are always loaded at startup. All other files synced in
 `.agents/common/` (`instructions-structure.md`, `delegation-and-slices.md`,
-`metrics-and-loops.md`, `watchers.md`, and harness guides) are routed on demand when relevant.
+`metrics-and-loops.md`, `watchers.md`, `messaging.md`, and harness guides) are
+routed on demand when relevant. Vendor `messaging.md` by default alongside
+`core-principles.md` so its conditional link always resolves; it adds no
+startup token cost. `sync_common.py` fails closed if this companion is
+missing from the manifest or disk, or is placed in a different directory.
 
 | File | Wave | Loading | Scope |
 | --- | --- | --- | --- |
@@ -50,6 +54,7 @@ Only the three Wave 1 core files (`core-principles.md`, `decisions.md`, and
 | [harness-copilot.md](harness-copilot.md) | Harness | On demand | Copilot CLI / VS Code mechanisms only |
 | [harness-claude-code.md](harness-claude-code.md) | Harness | On demand | Claude Code mechanisms only |
 | [sources.md](sources.md) | Optional | On demand | Markdown Sources format and local checker |
+| [messaging.md](messaging.md) | Wave 1 companion (default) | On demand | Outbound Mail and Teams approval, fidelity, OOF checks, framing, formatting, and draft rules |
 | [UPSTREAM.json](UPSTREAM.json) | Manifest | Tool-only | Upstream repo, synced commit SHA, repo-relative paths, per-file SHA-256 hashes |
 
 Shared deterministic tools shipped alongside Wave 1: `board_watch.py` and
@@ -97,8 +102,10 @@ When `sync_common.py` reports `UPSTREAM_AHEAD local=<old> remote=<new>`:
    gh api repos/johnshew/agent-standards/compare/<old>...<new> \
      --jq '{commits: [.commits[] | "\(.sha[0:8]) \(.commit.message | split("\n")[0])"], files: [.files[].filename]}'
    ```
-2. **Review each changed file you vendor** (only pull files listed in your
-   `UPSTREAM.json` — Wave 1 core repos do not need Wave 2 files until ready):
+2. **Review each changed file you vendor** (pull files listed in your
+   `UPSTREAM.json` and any required companions — include `messaging.md`
+   alongside `core-principles.md`; Wave 1 core repos do not need Wave 2
+   files until ready):
    ```bash
    gh api repos/johnshew/agent-standards/contents/<path>?ref=<new> --jq .content | base64 -d
    ```

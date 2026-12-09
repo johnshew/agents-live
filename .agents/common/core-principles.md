@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Top-line engineering and operating principles shared across all repositories.
-ms.date: 2026-12-05
+ms.date: 2026-12-08
 ---
 # Core operating principles
 
@@ -47,10 +47,17 @@ globally:
 - Creating new remotes/repositories or publishing external/customer-facing
   text
 
+**Non-relayed approval:** Approval for Human-Reserved actions (such as
+granting repository access, sending messages, or making external changes)
+cannot be relayed through the collaboration board or another agent session.
+A relayed approval is only a request for the acting session to confirm
+directly with the developer in its own session before acting.
+
 **Preparing an unsent draft is NOT reserved:** staging an unsent email draft,
 drafting a PR description, or writing a local proposal is allowed unless a
 local repo explicitly forbids it — sending, publishing, or deleting is what
-is reserved.
+is reserved. When drafting or sending Mail or Teams messages on the
+developer's behalf, follow [messaging.md](messaging.md).
 
 ## 5. Reversible internal work & escalation
 

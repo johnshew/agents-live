@@ -41,6 +41,16 @@ class BoardPostCheckTests(unittest.TestCase):
     def test_valid_post_passes(self) -> None:
         self.assertEqual(check_post(VALID_POST), [])
 
+    def test_dev_assistant_headers_and_labels(self) -> None:
+        for session in ("", " | s-1a2b3c4d"):
+            with self.subTest(session=session):
+                post = (
+                    f"[dev-assistant @ copilot | {LOCAL_HOST_TAG}{session}] "
+                    "ASK dev-assistant-1 (TO: cos): Route developer request.\n"
+                )
+                self.assertEqual(check_post(post, require_session=bool(session)), [])
+                self.assertEqual(extract_label(post), ("dev-assistant", 1))
+
     def test_blank_structured_headline_warns_without_blocking(self) -> None:
         for headline in (
             "STATUS cos-20 (TO: ALL):",
