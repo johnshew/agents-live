@@ -1,7 +1,7 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "f4836ca4452b2a0b664a7c916213fae135fb44c3",
-  "synced_at_utc": "2026-12-09T18:07:40Z",
+  "synced_sha": "e8c700e990cf378f7d56bc13674605586db6b22d",
+  "synced_at_utc": "2026-12-09T22:55:27Z",
   "wave": 1,
   "files": {
     "common/README.md": {
@@ -18,7 +18,7 @@
     },
     "common/board.md": {
       "local_path": ".agents/common/board.md",
-      "sha256": "fa341b693bf2cfc38fed4db295d9d9ce14f030ef30eb88236e6e79970bd94e4b"
+      "sha256": "4f43733696cde3f7cd16f5ad6724d4b9397374a562ff61f635683880faa30678"
     },
     "common/delegation-and-slices.md": {
       "local_path": ".agents/common/delegation-and-slices.md",
@@ -50,7 +50,7 @@
     },
     "tools/board_watch.py": {
       "local_path": ".agents/tools/board_watch.py",
-      "sha256": "a5d6302aafa9d754625d12658b6f29b000449f20e3160e024fd59f03048c3222"
+      "sha256": "fe0c1b997bf88270c2f0d3ee614d4916cb7b57a589a05743da7031423389031a"
     },
     "tools/board_post_check.py": {
       "local_path": ".agents/tools/board_post_check.py",
@@ -66,7 +66,7 @@
     },
     "tools/test_board_watch.py": {
       "local_path": ".agents/tools/test_board_watch.py",
-      "sha256": "3d40fecf511fa7a4a874ffdb20d4781e3bd0bbb15a39bc0e613c825fc5854938"
+      "sha256": "9fe7298812feb1cbc8a25f97a5d32501873a8b1b771ceb637fba3be784d9b095"
     },
     "tools/test_board_post_check.py": {
       "local_path": ".agents/tools/test_board_post_check.py",

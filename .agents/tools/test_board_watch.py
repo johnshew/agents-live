@@ -985,6 +985,58 @@ class EditAndFilterTests(unittest.TestCase):
             saved = json.loads(sp.read_text(encoding="utf-8"))
             self.assertEqual(saved["since"], "2026-12-05T13:30:00Z")
 
+    def test_only_to_skips_state_edits_but_not_new_state_or_other_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            seeded = {
+                "last_comment_id": 12,
+                "since": "2026-12-05T13:10:00Z",
+                "etag": None,
+                "seen_updates": {"10": "2026-12-05T13:00:00Z", "11": "2026-12-05T13:00:00Z"},
+            }
+            state_edit = _c(10, "[a @ b | h | s-1] STATE (role: a; updated now): busy", updated="2026-12-05T13:30:00Z")
+            bw.save_state(sp, dict(seeded))
+            rc, out = _poll(sp, [state_edit], only_to=("wc",))
+            self.assertEqual((rc, out), (0, ""))
+            saved = json.loads(sp.read_text(encoding="utf-8"))
+            self.assertEqual(saved["seen_updates"]["10"], "2026-12-05T13:30:00Z")
+            # Without --only-to the same edit is still reported.
+            bw.save_state(sp, dict(seeded))
+            rc, out = _poll(sp, [state_edit])
+            self.assertEqual(rc, 1)
+            self.assertTrue(out.startswith("EDIT 10 "))
+            # A new STATE post and an edited non-STATE post still wake.
+            bw.save_state(sp, dict(seeded))
+            rc, out = _poll(
+                sp,
+                [
+                    _c(11, "[a @ b] STATUS a-2 (TO: wc): changed", updated="2026-12-05T13:31:00Z"),
+                    _c(13, "[a @ b | h | s-1] STATE (role: a): joined"),
+                ],
+                only_to=("wc",),
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("EDIT 11 ", out)
+            self.assertIn("BOARD 13 ", out)
+
+    def test_only_to_routes_on_headers_longer_than_the_display_limit(self) -> None:
+        refs = ", ".join(f"knav-graph-{n}" for n in range(40, 60))
+        header = (
+            "[knav-coord @ copilot | host-1db83383 | s-eb3c4738] STATUS knav-coord-102 "
+            f"(TO: knav-graph@host-1db83383; CC: life, cos; RE: {refs}): built"
+        )
+        self.assertGreater(header.index("):"), 200)
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            seeded = {"last_comment_id": 12, "since": "2026-12-05T13:10:00Z", "etag": None}
+            bw.save_state(sp, dict(seeded))
+            rc, out = _poll(sp, [_c(13, header)], only_to=("wc",))
+            self.assertEqual((rc, out), (0, ""))
+            bw.save_state(sp, dict(seeded))
+            rc, out = _poll(sp, [_c(13, header)], only_to=("knav-graph",))
+            self.assertEqual(rc, 1)
+            self.assertEqual(len(out.strip().split(" ", 3)[3]), 200)
+
     def test_seen_updates_is_bounded(self) -> None:
         seen = {str(i): f"2026-12-05T13:{i % 60:02d}:00Z" for i in range(1, 400)}
         self.assertEqual(len(bw._prune_seen(seen)), bw.MAX_SEEN_UPDATES)
