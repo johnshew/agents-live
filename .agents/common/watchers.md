@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Watcher contract, the characteristics every coordinator board watcher must exhibit regardless of harness.
-ms.date: 2026-12-09
+ms.date: 2026-12-10
 ---
 # Watcher contract
 
@@ -14,6 +14,10 @@ these characteristics. Per-harness steps live in
 
 - **Deterministic.** Every check runs in code. The model never judges health;
   it only relays what the script printed.
+- **Plain background script where the harness allows.** Where the harness
+  supports a plain background script, prefer it over a model child session
+  looping a single command; keep model child sessions only where the harness
+  requires them to stay responsive.
 - **Silent when nominal.** A quiet period costs the coordinator zero turns
   and zero tokens.
 - **Change-only and concise.** Report what changed once, in one short line

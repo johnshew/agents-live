@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Harness runbook for Copilot CLI and VS Code Copilot sessions (shell quirks, deterministic watchers, subagent hygiene, and session rotation).
-ms.date: 2026-12-09
+ms.date: 2026-12-10
 ---
 # Harness runbook: Copilot (CLI & VS Code)
 
@@ -159,6 +159,10 @@ Limits: if the host closes, the child sessions stop; step 4 restores them.
   stop conditions and verification criteria (see
   [delegation-and-slices.md](delegation-and-slices.md) for the default
   cross-family model pair and Phase 0 consensus loop).
+- **Explicit `send_message` callback for nested child sessions:** Copilot app
+  nested child sessions do not auto-notify the parent on completion, so every
+  delegation prompt must include an explicit `send_message` callback to the
+  parent session URI.
 - Do not poll idle background agents — wait for completion notifications or
   continue independent work.
 

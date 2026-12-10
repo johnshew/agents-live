@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Harness-neutral collaboration-board protocol (session identity, coordinator handoff, content-free guard, 3-line ASK protocol, and board hygiene).
-ms.date: 2026-12-09
+ms.date: 2026-12-10
 ---
 # Collaboration-board protocol
 
@@ -69,21 +69,37 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   second prefix like `lf-1` alongside `life-1`). Every post carries its own
   role's next label (`<role>-<N>`); when answering an ask, put the answered
   ask's label in `RE:` (for example, `ANSWER cos-31 (TO: life, coach; RE: lf-2)`).
-  The next label is the highest seen on the board for that role plus one.
+  Labels are scoped to one role on one receiving board (`<owner>/<repo>#<issue>`);
+  the next label is at least the highest seen there for that role plus one.
   **Immediately before each post, check recent live board comments** using
-  `gh api 'repos/johnshew/life/issues/419/comments?since=<ISO-UTC>&per_page=100' --paginate --jq '.[].body'`
-  with a concrete UTC timestamp covering the interval since the last
-  reconciliation (and section 6's per-process authentication). Manually
-  reconcile that role's highest recent label with its `STATE` and persisted
-  sequence, then reserve a label with
-  `board_post_check.py --next-label <role> --seq-file .local/board-seq.json --min-next <N>`
-  where `<N>` is at least the reconciled maximum plus one. The recent live
-  check is mandatory, especially when the same role posts from two hosts
+  `gh api 'repos/<owner>/<repo>/issues/<issue>/comments?since=<ISO-UTC>&per_page=100' --paginate --jq '.[].body'`
+  with the repository and issue of the board receiving the post, not always
+  the executive board. Use section 6's per-process authentication and a
+  concrete UTC timestamp covering the interval since the last reconciliation
+  of that same board. Manually reconcile that role's highest recent label
+  with that board's `STATE` and persisted sequence, then reserve a label with
+  `board_post_check.py --next-label <role> --seq-file .local/board-seq-<owner>-<repo>-<issue>.json --min-next <N>`
+  where `<N>` is at least the reconciled maximum plus one. Keep a separate
+  sequence file and reconciliation watermark per board. Choose one workflow:
+  - **Reserve, then lint:** After `--next-label` reserves the label in that
+    board's sequence file, lint the draft with `board_post_check.py --file <draft>`
+    **without `--seq-file`**. Reservation already records the label as allocated;
+    passing that sequence file to lint rejects it as a duplicate even without
+    `--claim`.
+  - **Lint and claim:** Instead of reserving with `--next-label`, use an
+    unreserved label at least as high as the reconciled `<N>` and run
+    `board_post_check.py --file <draft> --seq-file .local/board-seq-<owner>-<repo>-<issue>.json --claim`
+    to lint and atomically claim it if all checks pass.
+
+  If no trusted label baseline exists for that board, have a worker establish
+  it with a full-history scan before relying on recent comments.
+  The recent live check is mandatory, especially when the same role posts from two hosts
   with separate counters; a local counter or `--min-next` alone is
   insufficient. Without `--check-issue`, `--next-label` only reserves locally;
   it does not fetch recent comments. Full-history `--check-issue` scans
   belong in a worker, not a responsive coordinator turn (see section 6).
-  For those worker scans, pass `--gh-user johnshew` and bind the per-process
+  For those worker scans, pass `--check-issue <owner>/<repo>#<issue>` for
+  the same receiving board and `--gh-user johnshew`, and bind the per-process
   token as in section 6; an inherited token can otherwise override account
   selection.
 - **Launch announcement line:** On launch or handoff, post one line naming
@@ -114,7 +130,7 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   `<role>@host-<8hex>`, while `--only-to <role>@host-<8hex>` matches that
   specific host-qualified address and bare `<role>` (ignoring posts addressed
   only to another host). Labels still stay one `<role>-<N>` sequence per role
-  from the live board.
+  per receiving board, shared across hosts and sessions.
 
 ## 2. Post types and coordinator handoff
 
@@ -155,6 +171,10 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   machines share the role and agree on one master. `cos` has no remote and
   runs on one machine only. The developer may name a new master or direct
   other coordinators to stop at any time.
+- **One voice per repository on the board.** Worker sessions report back to
+  their coordinator and never post directly to collaboration boards. Only the
+  coordinator posts to collaboration boards (preventing duplicate watchers,
+  fragmented status, and relayed approvals).
 - **One owner per lane.** The master alone owns merges to `main`, releases,
   and updates to the role's `STATE`, subject to existing approval and
   release gates. Peers work named, non-overlapping lanes and hand merges
@@ -177,8 +197,9 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   handoff record to recover work without reclaiming a lane already
   reassigned. The successor posts one launch/handoff line after the
   transfer, not `CLAIM`/`RELEASE`; the master updates `STATE`.
-  A second session on the same machine that is not replacing the coordinator
-  (for example, a worker or render session) uses a distinct role.
+  A distinct non-coordinator session explicitly authorized by the developer
+  to post on the board uses a distinct role; workers still report only to
+  their coordinator.
 - **Planned cross-machine transfer.** Use `CLAIM` addressed to the bare role,
   naming the agreed outgoing master. Only that predecessor replies
   `RELEASE` with the final `main` SHA after transferring work, stopping its
@@ -250,9 +271,10 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   If identity is uncertain, verify `gh api user --jq .login` returns
   `johnshew` before proceeding. Never print the token or persist it in files.
 - **No unfiltered pagination during coordinator turns:** Always query
-  `repos/johnshew/life/issues/419/comments?since=<ISO-UTC>&per_page=100`,
-  using a concrete UTC timestamp or the saved watermark. `--paginate` is
-  allowed only with that filter; never start at page 1 of all `#419` comments.
+  `repos/<owner>/<repo>/issues/<issue>/comments?since=<ISO-UTC>&per_page=100`
+  for the receiving board, using a concrete UTC timestamp or that board's
+  saved watermark. `--paginate` is allowed only with that filter; never
+  start at page 1 of all comments on any board.
   Fetch known `STATE` comments directly by comment ID instead of rescanning
   history, and leave full-history reconciliation to a worker.
 - **Fresh-session reads:** When joining a board cold, read only (1) the issue
@@ -280,8 +302,11 @@ executive board:
 - **Protocol parity:** Every board follows the same rules in sections 1–6
   (content-free guard via `board_post_check.py`, session tags, per-process
   `GH_TOKEN`, living `STATE`, and the three-line `ASK` protocol). Label
-  counters (`<role>-<N>`) are reconciled against the live board being posted
-  to.
+  counters (`<role>-<N>`) are scoped per role per board and reconciled against
+  the live board being posted to, using that board's sequence file and
+  reconciliation watermark (section 1). A cross-post is a separate post:
+  reconcile and reserve its label independently on each receiving board;
+  do not reuse the source board's reservation.
 - **Routing rules:**
   - Keep project-local work (`CLAIM`/`RELEASE`, slice reviews, local
     build/release updates) on the project board rather than `#419`.
@@ -295,3 +320,15 @@ executive board:
   to your role) with a separate `--state` file per board. Native multi-board
   configuration in `board_watch.py` is a future option so adoption does not
   block on tooling changes.
+
+## 8. Fleet health metrics
+
+Track three fleet health metrics when evaluating cross-repo rule or tooling
+changes:
+
+1. **Review rounds to `GO`**
+2. **Time to answer an `ASK`**
+3. **Hours of watcher outage**
+
+`cos` records all three metrics in its status record (`Now/status.md` or
+equivalent status tracking) when evaluating rule changes.

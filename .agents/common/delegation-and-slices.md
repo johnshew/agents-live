@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Delegation model covering coordinator-vs-worker split, execution-slice matrix, context-preserving operational slices, Phase 0 design consensus, cross-family review/fix loops, VERIFY, and break-decider rules.
-ms.date: 2026-12-06
+ms.date: 2026-12-10
 ---
 # Delegation, operational slices, and cross-family review
 
@@ -9,10 +9,19 @@ ms.date: 2026-12-06
 
 - **Coordinators stay thin and responsive:** keep coordinator sessions focused
   on triage, routing, tracking, and decision synthesis.
+- **Delegate mechanical execution; require concise, exact evidence:** delegate
+  mechanical execution (syncs, builds, tests, scans, and isolated PRs) to
+  workers while the coordinator retains planning, judgment, and final
+  sign-off. Workers return **concise, exact evidence** — PR URL, exact commit
+  SHA, pass/fail counts, and exact failing lines or a log file path — never
+  giant raw stdout dumps and never vague paraphrase.
 - **Delegate non-trivial implementation to background workers:** the
   coordinator may do a 1-file edit inline when it takes a few minutes and needs
   no test run; anything longer, multi-file, or needing a test or PR run goes to
   a background worker instead of polluting coordinator context.
+- **One voice on collaboration boards:** workers report results back to their
+  coordinator and do not post directly to collaboration boards; only the
+  coordinator posts (see [board.md](board.md#coordinator-ownership-and-transitions)).
 - **Coordinator verification ownership:** verify every worker's key claim
   against the actual source (diff, test output, commit on `origin`) before
   reporting it as done, and name any workers still running at handoff.
@@ -75,6 +84,13 @@ are caught:
    remaining fixes, and commits (or prepares the PR) once clean.
 3. Coder and reviewer loop until **both agree** the slice is correct, minimal,
    and verified.
+
+- **Three-round review cap:** After 3 review rounds without `GO`, author and
+  reviewer pause to reconcile acceptance criteria explicitly before starting
+  round 4.
+- **Run what you review:** Any reviewer of a documentation or tooling change
+  that prescribes a command sequence must run that exact command sequence
+  before posting `GO`.
 
 ## 4. Break-decider rule for red tests or CI checks
 
