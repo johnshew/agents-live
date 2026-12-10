@@ -101,11 +101,11 @@ uv run --script tools/release.py --publish --attempt <final-attempt> --yes
   require explicit developer approval. Never rewrite shared history or publish
   a release without explicit developer approval. See [.agents/release.md](.agents/release.md)
   for numbered RC routing, cycle history, and approval rules.
-- **Use the `origin` owner's GitHub account for writes.** Clear `GH_TOKEN` /
-  `GITHUB_TOKEN`, switch with `gh auth switch`, and verify in the same process.
+- **Use the `origin` owner's GitHub account for writes.** Clear `GITHUB_TOKEN`;
+  bind `GH_TOKEN` per process via `gh auth token --user <origin-owner>`.
+  Verify `gh api user --jq .login` there; never switch global `gh` sign-in on a shared host.
   See [.agents/development.md](.agents/development.md#standard-workflow-and-detailed-rules)
-  for the full workflow, UTC issue-date rule, dashboard lifecycle, and commit
-  hygiene.
+  for workflow, UTC issue dates, dashboard lifecycle, and commit hygiene.
 - **Tests stay portable; `Agents/` is runtime, not source.** Keep README and
   [overview.md](src/agents_live/skill/docs/overview.md) in sync. Never
   hand-parse runtime logs; use `agents-live logs` and `agents-live logs timeline`.
