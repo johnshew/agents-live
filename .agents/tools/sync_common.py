@@ -27,6 +27,10 @@ WAVE1_CORE_FILES: tuple[str, ...] = (
     "decisions.md",
     "board.md",
 )
+HARNESS_RUNBOOK_FILES: tuple[str, ...] = (
+    "harness-copilot.md",
+    "harness-claude-code.md",
+)
 FILE_COMPANION_FILES: dict[str, tuple[str, ...]] = {
     "common/core-principles.md": ("common/messaging.md",),
     "tools/rotate_claude.py": ("tools/rotation_bootstrap_claude.txt",),
@@ -266,6 +270,53 @@ _SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 _INLINE_LINK_RE = re.compile(r"\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+[\"'][^\"']*[\"'])?\s*\)")
 _REF_LINK_RE = re.compile(r"^\s*\[[^\]]+\]:\s*<?(\S+?)>?(?:\s+|$)", re.MULTILINE)
 _BACKGROUND_RE = re.compile(r"\bin\s+the\s+background\b", re.IGNORECASE)
+_COORDINATOR_RE = re.compile(r"\b(coordinators?|chief\s+of\s+staff)\b", re.IGNORECASE)
+_START_HERE_HEADING_RE = re.compile(r"^#{1,6}\s+start\s+here\b.*$", re.IGNORECASE | re.MULTILINE)
+_HEADING_RE = re.compile(r"^#{1,6}\s+", re.MULTILINE)
+_STEP_ONE_RE = re.compile(r"^\s*1\.\s+(.+?)(?=\n\s*2\.\s|\n#{1,6}\s|\Z)", re.DOTALL | re.MULTILINE)
+_WATCHER_START_RE = re.compile(
+    r"\b(?:arm|start|launch|mint|run)\b.{0,120}?\b(?:board_watch\.py|watchers?|watchdog)\b",
+    re.IGNORECASE,
+)
+_WATCHER_DEFERRED_RE = re.compile(
+    r"\b(?:not|never|don't|avoid|skip|defer|postpone|later|last|afterwards?|eventually)\b",
+    re.IGNORECASE,
+)
+_WATCHER_FIRST_PROSE_RE = re.compile(
+    r"\b("
+    r"watcher-first"
+    r"|first[,:]?\s+(?:arm|start|launch|mint|run)\b.{0,80}?(?:board_watch\.py|watchers?|watchdog)"
+    r"|first\s+(?:cold-start\s+)?(?:step|action)[^\n.]{0,80}(?:board_watch\.py|watcher|watchers|watchdog)"
+    r"|(?:board_watch\.py|watcher|watchers|watchdog)[^\n.]{0,80}first\s+(?:cold-start\s+)?(?:step|action)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _is_coordinator_agents_md(text: str) -> bool:
+    """Return True if `AGENTS.md` describes a coordinator role."""
+    return bool(_COORDINATOR_RE.search(text))
+
+
+def _has_watcher_first_guidance(text: str) -> bool:
+    """Return True if `AGENTS.md` puts watcher startup first on cold start."""
+    match = _START_HERE_HEADING_RE.search(text)
+    if match:
+        rest = text[match.end():]
+        next_heading = _HEADING_RE.search(rest)
+        section = rest[: next_heading.start()] if next_heading else rest
+    else:
+        section = text
+
+    step_one = _STEP_ONE_RE.search(section)
+    startup = step_one.group(1) if step_one else section
+    clauses = re.split(r"[;!?]|\.(?:\s+|$)", " ".join(startup.split()))
+    return any(
+        _WATCHER_START_RE.search(clause)
+        and not _WATCHER_DEFERRED_RE.search(clause)
+        and (step_one is not None or _WATCHER_FIRST_PROSE_RE.search(clause))
+        for clause in clauses
+    )
 
 
 def _extract_local_markdown_links(text: str) -> list[str]:
@@ -386,6 +437,25 @@ def audit_agents_md(repo_root: Path) -> tuple[int, list[str], list[str]]:
             "launch watchers as separate child sessions via create_session so the "
             "coordinator stays responsive)"
         )
+
+    if _is_coordinator_agents_md(text):
+        missing_harnesses = [
+            f"common/{name}"
+            for name in HARNESS_RUNBOOK_FILES
+            if not _has_common_core_link(targets, name)
+        ]
+        if missing_harnesses:
+            warnings.append(
+                "AUDIT_WARN coordinator AGENTS.md missing Markdown link(s) to harness "
+                f"runbook(s): {', '.join(missing_harnesses)} (expected links to both "
+                ".agents/common/harness-copilot.md and .agents/common/harness-claude-code.md)"
+            )
+        if not _has_watcher_first_guidance(text):
+            warnings.append(
+                "AUDIT_WARN coordinator AGENTS.md missing watcher-first cold-start "
+                "guidance (list arming dual watchers (primary + backup watchdog) as "
+                "the first Start Here action)"
+            )
 
     return (1 if errors else 0), errors, warnings
 

@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Read to understand how the shared Common Pack is structured, vendored, and updated across standalone repositories.
-ms.date: 2026-12-08
+ms.date: 2026-12-10
 ---
 # Shared Common Pack (`.agents/common/`)
 
@@ -57,8 +57,8 @@ missing from the manifest or disk, or is placed in a different directory.
 | [messaging.md](messaging.md) | Wave 1 companion (default) | On demand | Outbound Mail, Teams messages, and calendar invitations, including event creation, changes, and cancellations; approval, fidelity, OOF checks, framing, formatting, and draft rules |
 | [UPSTREAM.json](UPSTREAM.json) | Manifest | Tool-only | Upstream repo, synced commit SHA, repo-relative paths, per-file SHA-256 hashes |
 
-Shared deterministic tools shipped alongside Wave 1: `board_watch.py` and
-`board_post_check.py`.
+Shared deterministic tools shipped alongside Wave 1: `board_watch.py`,
+`board_post_check.py`, `sync_common.py`, and `heartbeat.py`.
 
 ## Standalone vendoring, tracking & PR-back runbook
 
@@ -77,8 +77,8 @@ Shared deterministic tools shipped alongside Wave 1: `board_watch.py` and
 
 ### 1. Automatic tracking (zero LLM tokens)
 
-Hook `sync_common.py` into the repository's existing periodic check (such as
-`coordinator_check.py` or a daily/session-start check):
+Hook `sync_common.py` into the repository's periodic check (such as
+`tools/heartbeat.py --manifest` or a daily/session-start check):
 
 ```bash
 python .agents/tools/sync_common.py --manifest .agents/common/UPSTREAM.json

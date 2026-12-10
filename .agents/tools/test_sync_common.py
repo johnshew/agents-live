@@ -546,6 +546,142 @@ class AuditAgentsMdTests(unittest.TestCase):
                 self.assertEqual(errors, [])
                 self.assertEqual(warnings, [])
 
+    def test_coordinator_agents_md_with_both_harnesses_and_watcher_first_passes(self) -> None:
+        content = (
+            "# Agent guide\n\n"
+            "You are the repository coordinator.\n\n"
+            "## Start here\n\n"
+            "1. Arm dual board watchers (primary + backup watchdog) with "
+            "`.agents/tools/board_watch.py --session <tag>` per "
+            "[Copilot](.agents/common/harness-copilot.md) or "
+            "[Claude Code](.agents/common/harness-claude-code.md).\n"
+            "2. Read [core principles](.agents/common/core-principles.md),\n"
+            "   [decisions](.agents/common/decisions.md), and\n"
+            "   [board protocol](.agents/common/board.md).\n"
+        )
+        root = self._setup_repo(agents_content=content)
+        code, errors, warnings = audit_agents_md(root)
+        self.assertEqual(code, 0)
+        self.assertEqual(errors, [])
+        self.assertEqual(warnings, [])
+
+    def test_coordinator_agents_md_missing_harness_link_warns(self) -> None:
+        content = (
+            "# Agent guide\n\n"
+            "You are the repository coordinator.\n\n"
+            "## Start here\n\n"
+            "1. Arm dual board watchers with `.agents/tools/board_watch.py --session <tag>` "
+            "per [Copilot](.agents/common/harness-copilot.md).\n"
+            "2. Read [core principles](.agents/common/core-principles.md),\n"
+            "   [decisions](.agents/common/decisions.md), and\n"
+            "   [board protocol](.agents/common/board.md).\n"
+        )
+        root = self._setup_repo(agents_content=content)
+        code, errors, warnings = audit_agents_md(root)
+        self.assertEqual(code, 0)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("common/harness-claude-code.md", warnings[0])
+
+    def test_coordinator_agents_md_without_watcher_first_warns(self) -> None:
+        content = (
+            "# Agent guide\n\n"
+            "You are the chief of staff.\n\n"
+            "## Start here\n\n"
+            "1. Read [core principles](.agents/common/core-principles.md),\n"
+            "   [decisions](.agents/common/decisions.md), and\n"
+            "   [board protocol](.agents/common/board.md).\n"
+            "2. Arm dual watchers with `.agents/tools/board_watch.py --session <tag>` "
+            "per [Copilot](.agents/common/harness-copilot.md) or "
+            "[Claude Code](.agents/common/harness-claude-code.md).\n"
+        )
+        root = self._setup_repo(agents_content=content)
+        code, errors, warnings = audit_agents_md(root)
+        self.assertEqual(code, 0)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("watcher-first", warnings[0])
+
+    def test_coordinator_agents_md_prose_watcher_first_without_numbered_list_passes(self) -> None:
+        content = (
+            "# Agent guide\n\n"
+            "You are the repository coordinator.\n\n"
+            "## Start here\n\n"
+            "- Arm dual board watchers (`.agents/tools/board_watch.py --session <tag>`) "
+            "as your first cold-start action per [Copilot](.agents/common/harness-copilot.md) "
+            "or [Claude Code](.agents/common/harness-claude-code.md).\n"
+            "- Read [core principles](.agents/common/core-principles.md), "
+            "[decisions](.agents/common/decisions.md), and "
+            "[board protocol](.agents/common/board.md).\n"
+        )
+        root = self._setup_repo(agents_content=content)
+        code, errors, warnings = audit_agents_md(root)
+        self.assertEqual(code, 0)
+        self.assertEqual(errors, [])
+        self.assertEqual(warnings, [])
+
+    def test_coordinator_agents_md_first_arm_prose_passes(self) -> None:
+        for startup in (
+            "Coordinator: first arm",
+            "Coordinators: first arm",
+            "Coordinator: first, arm",
+            "Coordinator: first start",
+            "Coordinator: first launch",
+            "Coordinator: first mint",
+            "Coordinator: first run",
+        ):
+            with self.subTest(startup=startup):
+                content = (
+                    "# Agent guide\n\n"
+                    "## Start here\n\n"
+                    f"**{startup} both board-watcher children**, "
+                    "before other cold-start\n"
+                    "or resumed work: primary `board_watch.py --session` plus the independent\n"
+                    "`--check-liveness` watchdog. Follow the "
+                    "[Copilot runbook](.agents/common/harness-copilot.md)\n"
+                    "and [Claude Code runbook](.agents/common/harness-claude-code.md).\n"
+                    "Ordinary questions, edits and single-task workers do not start watchers.\n\n"
+                    "At startup, read the shared "
+                    "[core principles](.agents/common/core-principles.md),\n"
+                    "[decisions](.agents/common/decisions.md) and "
+                    "[board protocol](.agents/common/board.md).\n"
+                )
+                root = self._setup_repo(agents_content=content)
+                code, errors, warnings = audit_agents_md(root)
+                self.assertEqual(code, 0)
+                self.assertEqual(errors, [])
+                self.assertEqual(warnings, [])
+
+    def test_coordinator_agents_md_step_one_requires_watcher_startup(self) -> None:
+        for step in (
+            "Read the guides; the watcher comes last",
+            "Read the guides and review the watcher instructions",
+            "Do not start watchers",
+            "Never launch watchers",
+            "Start watchers later",
+            "Defer arming watchers until later",
+            "Run the checks; the watcher comes last",
+        ):
+            with self.subTest(step=step):
+                content = (
+                    "# Agent guide\n\n"
+                    "Repository coordinators start here.\n\n"
+                    "## Start here\n\n"
+                    f"1. {step}.\n"
+                    "2. Arm dual watchers with `board_watch.py --session <tag>` per "
+                    "[Copilot](.agents/common/harness-copilot.md) or "
+                    "[Claude Code](.agents/common/harness-claude-code.md).\n"
+                    "3. Read [core principles](.agents/common/core-principles.md), "
+                    "[decisions](.agents/common/decisions.md), and "
+                    "[board protocol](.agents/common/board.md).\n"
+                )
+                root = self._setup_repo(agents_content=content)
+                code, errors, warnings = audit_agents_md(root)
+                self.assertEqual(code, 0)
+                self.assertEqual(errors, [])
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("watcher-first", warnings[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,12 +1,12 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "e8c700e990cf378f7d56bc13674605586db6b22d",
-  "synced_at_utc": "2026-12-09T22:55:27Z",
+  "synced_sha": "7cc5ef8e3e3bb389f0d2ba82dd431d854e3a2809",
+  "synced_at_utc": "2026-12-10T23:21:44Z",
   "wave": 1,
   "files": {
     "common/README.md": {
       "local_path": ".agents/common/README.md",
-      "sha256": "cfe2731a0eb225440f8d5648ffe38b46590176a48e1cc8788c948b321b7af32e"
+      "sha256": "12c6c92bcc8b203a246bf97fa3009d5e9a8a3182b8eba7ee5331f35470013d7a"
     },
     "common/core-principles.md": {
       "local_path": ".agents/common/core-principles.md",
@@ -18,15 +18,15 @@
     },
     "common/board.md": {
       "local_path": ".agents/common/board.md",
-      "sha256": "4f43733696cde3f7cd16f5ad6724d4b9397374a562ff61f635683880faa30678"
+      "sha256": "ccb6db09de1c3364ebe62d9a8a37105a82c8729b8904b210176ee7d2d2663526"
     },
     "common/delegation-and-slices.md": {
       "local_path": ".agents/common/delegation-and-slices.md",
-      "sha256": "cb24465ab65ba74be4c6e35d048de555056a489b7fc529fe4bfec4ed7c918327"
+      "sha256": "104dacad65e1568f3d10fe35c975eb112155ee9069fec1e0a73772699bd79314"
     },
     "common/instructions-structure.md": {
       "local_path": ".agents/common/instructions-structure.md",
-      "sha256": "ac3354f75d036e15cf0e96917a56dd9b0dde59caaf87492cb4a5ef2abc81845a"
+      "sha256": "f4d2f50a4a79f4cd66fca5355fe3abe941e5ad07458507e74f565a533b78f2b1"
     },
     "common/metrics-and-loops.md": {
       "local_path": ".agents/common/metrics-and-loops.md",
@@ -34,7 +34,7 @@
     },
     "common/harness-copilot.md": {
       "local_path": ".agents/common/harness-copilot.md",
-      "sha256": "9b888335e55acc3691061e2fb2e103ee446c39f79aa1497e26e444694501daad"
+      "sha256": "a7cbe85d572566b943eeafcb1dbf4bcdf2f08ff2837b37cf061c3840f833176c"
     },
     "common/harness-claude-code.md": {
       "local_path": ".agents/common/harness-claude-code.md",
@@ -46,7 +46,7 @@
     },
     "common/watchers.md": {
       "local_path": ".agents/common/watchers.md",
-      "sha256": "dfe7a747cf3e5c85a592985c2820be9a8bb1ae3e8106f1f4addb93d6900627d3"
+      "sha256": "d66e0dbd674655169234a72117fccb23bc326f8e0117a73bf5402d397fe3afad"
     },
     "tools/board_watch.py": {
       "local_path": ".agents/tools/board_watch.py",
@@ -58,7 +58,7 @@
     },
     "tools/sync_common.py": {
       "local_path": ".agents/tools/sync_common.py",
-      "sha256": "e5c6a2e3b6226015eed96a02a6bf705b70564718febda48df37b196428919304"
+      "sha256": "6cbd5f9224ff414272fa066c12202d0a34cd94a192ba3ffd91f86693336a39d7"
     },
     "tools/heartbeat.py": {
       "local_path": ".agents/tools/heartbeat.py",
@@ -74,7 +74,7 @@
     },
     "tools/test_sync_common.py": {
       "local_path": ".agents/tools/test_sync_common.py",
-      "sha256": "3b7fd31eeebbbf833c0aff82d1878922b9ee0757452dd5ffb9e320c02adabaf5"
+      "sha256": "606912bd66087a99c7fa7d6a6f0d129afc225dc737913782ad227208979a1745"
     },
     "tools/test_heartbeat.py": {
       "local_path": ".agents/tools/test_heartbeat.py",

@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Three-tier instruction management model (common rules, thin project AGENTS.md, and on-demand runbooks), update classification, precedence, and drift guard.
-ms.date: 2026-12-05
+ms.date: 2026-12-10
 ---
 # Three-tier instruction management
 
@@ -40,6 +40,11 @@ organizing every rule into one of three explicit tiers.
   - Security and data-handling boundaries
   - Build, lint, and test commands
   - A routing table pointing to on-demand Tier 1 files and Tier 3 guides/runbooks
+- **Watcher-first startup for coordinator repos:** Coordinator repositories
+  list arming dual watchers (primary + backup watchdog) as the first
+  cold-start action in `Start Here` and link both
+  [harness-copilot.md](harness-copilot.md) and
+  [harness-claude-code.md](harness-claude-code.md).
 - **Never duplicate Tier 1 prose.** When vendoring or updating a Tier 1 file,
   delete any overlapping local text in `AGENTS.md` in the same change.
 
@@ -105,5 +110,7 @@ python .agents/tools/sync_common.py --manifest .agents/common/UPSTREAM.json
   verification (or `--audit-only` to run it standalone): it verifies that
   `AGENTS.md` exists, links `common/core-principles.md`, `common/decisions.md`,
   and `common/board.md`, includes a `board_watch.py --session` startup step
-  (directly or in a 1-hop linked `.agents/` file), and warns if `AGENTS.md`
-  exceeds the 150-line budget.
+  (directly or in a 1-hop linked `.agents/` file), warns if `AGENTS.md`
+  exceeds the 150-line budget, and warns if a coordinator `AGENTS.md` is
+  missing either harness runbook link (`common/harness-copilot.md` and
+  `common/harness-claude-code.md`) or watcher-first cold-start guidance.
