@@ -125,49 +125,12 @@ or app child sessions. They add no commit, merge, release or runtime authority.
   developer input is not blocked. While the developer is active, report and
   take steering before starting another batch. Run status checks with explicit
   repository paths so a delegate's working directory cannot mislead the report.
-- **Attach one self-wake automation while coordinating active work.** In the
-  GitHub Copilot app, attach a single same-session automation that wakes about
-  every 10 minutes and clear it on explicit shutdown with a final handoff. Use
-  this step list as its prompt template, in order:
-  0. Preflight: before any `gh` write, clear `GH_TOKEN` and `GITHUB_TOKEN`, run
-     `gh auth switch --hostname github.com --user <origin-owner>` in the same
-     process, and verify `gh api user --jq .login`.
-  1. Check: run `uv run --script tools/coordinator-check.py`, then check child
-     state and the collaboration-board watcher under
-     [Board watcher and shared standards](#board-watcher-and-shared-standards).
-     When the check has no findings and no child or channel item needs
-     attention, end the tick silently.
-  2. Unblock: read session status; answer every owned child awaiting input or
-     plan approval within existing authority and resume interrupted children.
-     Investigate each `STALLED` worker. Escalate only new scope or authority,
-     with options and a recommendation.
-  3. Pull requests: for each PR the check reports ready, merge only a PR
-     authorized by the developer or Chief of Staff (`cos`) (for `cos`, a board
-     post on `johnshew/life#419` from the current active `cos` session
-     explicitly naming the PR number and full head commit SHA, and only when
-     `cos` did not author or direct the PR). Routine shared-pack sync PRs
-     limited to `.agents/common/` and `.agents/tools/`, pinned to a named
-     `johnshew/agent-standards` version, with `sync_common.py --audit-only`
-     exiting 0 and green CI, are exempt: `cos` or `coach` may approve them
-     despite `cos` authorship or direction. Approval is a post on
-     `johnshew/life#419` from the current active `cos` or `coach` session naming
-     the PR number and full 40-character head SHA; `coach` reads the diff and
-     green CI, and never merges. Other `cos`-authored/directed PRs need explicit
-     developer approval. Merge one head at a time with the full-SHA guard, then
-     read the result back; otherwise report it ready for review.
-  4. Runtime health: for reported runtime errors, query detail with
-     `agents-live logs --all --since 15m --errors`; investigate through a
-     delegate and never change the live runtime without authority.
-  5. Release state: when release-relevant state changed, run
-     `uv run --script tools/release-report.py` and note changes in readiness,
-     blockers or next action.
-  6. Cleanup: archive finished owned children (see below), preserving needed
-     artifacts first. Remove only clean worktrees the check reports as
-     `HYGIENE`, without `--force`.
-  7. Report: message the creator only when something changed or needs a
-     decision, in plain language. Silence is fine on a no-change tick. The
-     heartbeat reports but never acts or posts to the issue; change its
-     behavior through the script.
+- **Use deterministic watchers and status checks.** Follow the shared
+  [watcher/watchdog contract](common/watchers.md) and
+  [Copilot runbook](common/harness-copilot.md), not model-driven self-wake ticks.
+  Run `uv run --script tools/coordinator-check.py` for deterministic status
+  checks. PR merge approvals remain governed by
+  [Standard Workflow and Detailed Rules](#standard-workflow-and-detailed-rules).
 - **A coordinator turn dispatches, records and ends.** Use the coordinator only
   for commands that finish in seconds, decisions and verification of delegate
   evidence; delegate tests, builds and implementation. Long work belongs in
@@ -456,9 +419,11 @@ The standard loop for any change that lands as commits:
 Additional repository rules:
 
 - **GitHub write account:** An enterprise-managed account may be active by
-  default and return 403 on writes. Before every `gh` write, clear tokens,
-  switch to the `origin` owner, and verify in the same process:
-  `$env:GH_TOKEN = $null; $env:GITHUB_TOKEN = $null; gh auth switch --hostname github.com --user <origin-owner>; gh api user --jq .login; gh ...`.
+  default and return 403 on writes. Before every `gh` write, clear
+  `GITHUB_TOKEN`, bind `GH_TOKEN` to the `origin` owner per process, and verify
+  that `gh api user --jq .login` matches that owner in the same process:
+  `$env:GITHUB_TOKEN = $null; $env:GH_TOKEN = (gh auth token --user <origin-owner>).Trim(); gh api user --jq .login; gh ...`.
+  Never switch global `gh` sign-in on a shared host; it affects other sessions.
   When an app issue/PR tool returns 403, any existing authority to open that
   issue or PR also authorizes `gh issue create` / `gh pr create` under
   `<origin-owner>`.
