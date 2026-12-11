@@ -3162,6 +3162,76 @@ class TestStartedState(TempRepository):
 
 
 class TestRuntimeProcessPolicy(unittest.TestCase):
+    def test_watcher_process_inventory_recognizes_cli_launch_forms(self) -> None:
+        from agents_live.runtime.hosts.windows import WindowsProcesses
+
+        metadata = runtime.artifacts.InvocationMetadata(
+            "0123456789abcdef01234567", "repo:sample", "agent:sample")
+        arguments = [
+            "--repo", "sample", "internal", "watch-loop", "sample",
+            "--metadata", runtime.artifacts.encode(metadata),
+        ]
+        launchers = [
+            ["agents-live"],
+            ["/opt/runtime/bin/agents-live"],
+            ["/opt/runtime/bin/python3.12", "/opt/runtime/bin/agents-live"],
+            ["python", "-m", "agents_live.cli"],
+            ["python", "/opt/runtime/agents_live/cli.py"],
+            [r"C:\runtime\agents-live.exe"],
+            [r"C:\runtime\python.exe", r"C:\runtime\agents-live.exe"],
+            [r"C:\runtime\pythonw.exe", r"C:\runtime\agents-live.exe"],
+        ]
+        commands = [launcher + arguments for launcher in launchers]
+        rejected = [
+            ["agents-live", "--repo", "sample", "run", "sample",
+             "--metadata", runtime.artifacts.encode(metadata)],
+            ["python", "worker.py", *arguments],
+            ["python", "-m", "unrelated", *arguments],
+            ["python", "-c", "pass", *arguments],
+            ["worker", *arguments],
+            ["python", "worker.py", "agents-live", *arguments],
+            ["agents-live", "internal", "watch-observe", *arguments],
+            ["agents-live", "internal", "watch-supervise", *arguments],
+            ["agents-live", *arguments[:-2]],
+        ]
+        rejected.extend(
+            [*launcher, "--repo", "sample", "run", "sample",
+             "--metadata", runtime.artifacts.encode(metadata)]
+            for launcher in launchers)
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            for pid, argv in enumerate(commands + rejected, start=100):
+                entry = proc / str(pid)
+                entry.mkdir()
+                (entry / "cmdline").write_bytes(
+                    ("\0".join(argv) + "\0").encode())
+                (entry / "stat").write_text("", encoding="utf-8")
+            with (
+                mock.patch.object(
+                    processes, "Path",
+                    side_effect=lambda path: proc if path == "/proc" else Path(path)),
+                mock.patch.object(
+                    processes.system, "process_start_time", return_value=123.0),
+            ):
+                posix = LocalProcesses().owned(role="watcher")
+            with (
+                mock.patch.object(
+                    processes.system, "process_command_lines",
+                    return_value=[
+                        (pid, subprocess.list2cmdline(argv))
+                        for pid, argv in enumerate(commands + rejected, start=100)
+                    ]),
+                mock.patch.object(
+                    processes.system, "process_start_time", return_value=123.0),
+            ):
+                windows = WindowsProcesses().owned(role="watcher")
+        for inventory in (posix, windows):
+            self.assertEqual(list(range(100, 100 + len(commands))),
+                             sorted(item.pid for item in inventory))
+            self.assertEqual({metadata.id}, {item.key for item in inventory})
+        self.assertEqual(windows[5].fingerprint, windows[6].fingerprint)
+        self.assertEqual(windows[5].fingerprint, windows[7].fingerprint)
+
     def test_posix_supervisor_uses_host_spawn_policy(self) -> None:
         from agents_live.runtime import watcher
         process = mock.Mock(pid=42, created_at=1)
@@ -3206,6 +3276,21 @@ class TestRuntimeProcessPolicy(unittest.TestCase):
                 "C:/tools/agents-live/agents-live.exe --repo C:/work/one "
                 f"internal watch-loop --metadata {metadata} metadata-sample",
             ),
+            (
+                105,
+                "C:/tools/agents-live/python C:/tools/agents-live/agents-live "
+                "--repo C:/work/one internal watch-loop shebang",
+            ),
+            (
+                106,
+                "C:/tools/agents-live/python -m agents_live.cli "
+                "--repo C:/work/one internal watch-loop module",
+            ),
+            (
+                107,
+                "C:/tools/agents-live/python worker.py agents-live "
+                "--repo C:/work/one internal watch-loop unrelated",
+            ),
         ]
         with mock.patch.object(
                 processes.system, "process_command_lines", return_value=rows):
@@ -3213,6 +3298,8 @@ class TestRuntimeProcessPolicy(unittest.TestCase):
                 [
                     (101, "sample", "C:/work/one"),
                     (104, "metadata-sample", "C:/work/one"),
+                    (105, "shebang", "C:/work/one"),
+                    (106, "module", "C:/work/one"),
                 ],
                 processes.watchers_on_host(under=environment),
             )
