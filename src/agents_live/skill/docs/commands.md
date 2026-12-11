@@ -359,7 +359,8 @@ invocation   ::= "agents-live" pre_command* ( command post_command* | help_word 
 help_word    ::= "-h" | "--help" | "help" [ COMMAND | "--all" ] | "--version" | ""
 pre_command  ::= "--json" | "--repo" ( PATH | ALIAS )
 post_command ::= "--json" | "-h" | "--help" | "help"
-command      ::= context | run | start | stop | status | logs | smoketest | doctor | lock | init | upgrade | versions | migrate | uninstall | repos | ownership | completions | dashboard
+command      ::= supervisor | context | run | start | stop | status | logs | smoketest | doctor | lock | init | upgrade | versions | migrate | uninstall | repos | ownership | completions | dashboard
+supervisor   ::= "supervisor" ( "check" [ "--config" VALUE ] [ "--dry-run" ] | "install" [ "--config" VALUE ] | "uninstall" | "status" [ "--config" VALUE ] )
 context      ::= "context" ( NAME | "--name" NAME ) [ "--role" ( "pre" | "agent" | "post" ) ] [ "--changed-files" VALUE ] [ ( "-p" | "--prompt" ) VALUE ] [ "--prompt-file" VALUE ] [ ( "-o" | "--option" ) VALUE ]
 run          ::= "run" ( NAME | "--name" NAME ) [ "--changed-files" VALUE ] [ ( "-p" | "--prompt" ) VALUE ] [ "--prompt-file" VALUE ] [ ( "-o" | "--option" ) VALUE ] [ "--quiet" ] [ "--timeout" VALUE ] [ "--no-retry" ]
 start        ::= "start" ( NAME | "--name" NAME | "--all" ) [ ( "--dry-run" | "-n" ) ] [ "--transfer-here" ] [ "--transfer-to" VALUE ]
@@ -389,6 +390,11 @@ stop_args ::= [ "--port" VALUE ] [ "--all" ]
 
 | command | dispatch | root | probes | JSON | all repos | name sugar | flags | summary |
 |---|---|---|---|---|---|---|---|---|
+| supervisor | in-process | none |  | yes |  |  |  | Check local coordinator recovery liveness. |
+| supervisor check | in-process | none |  | yes |  |  | --config, --dry-run | Check configured repositories and notify once per incident. |
+| supervisor install | in-process | none |  | yes |  |  | --config | Install the Windows recovery supervisor task. |
+| supervisor uninstall | in-process | none |  | yes |  |  |  | Remove the Windows recovery supervisor task. |
+| supervisor status | in-process | none |  | yes |  |  | --config | Show task installation and recorded incidents. |
 | context | in-process | registry |  | yes |  | yes | --name, --role, --changed-files, -p, --prompt, --prompt-file, -o, --option | Inspect what one run step would receive. |
 | run | in-process | required |  | yes |  | yes | --name, --changed-files, -p, --prompt, --prompt-file, -o, --option, --quiet, --timeout, --no-retry | Execute an agent once. |
 | start | in-process | required | schedule, watch | yes |  | yes | --name, --all, --dry-run, -n, --transfer-here, --transfer-to | Start automatic runs for an agent. |

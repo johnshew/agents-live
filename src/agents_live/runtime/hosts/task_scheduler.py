@@ -516,6 +516,19 @@ def _child(parent: ET.Element, tag: str, text: str | None = None) -> ET.Element:
 
 def _append_trigger(parent: ET.Element, trigger: dict[str, object],
                     now: datetime, user_id: str) -> None:
+    if trigger["kind"] == "event":
+        element = _child(parent, "EventTrigger")
+        _child(element, "Enabled", "true")
+        _child(element, "Subscription", str(trigger["subscription"]))
+        return
+    if trigger["kind"] == "time":
+        element = _child(parent, "TimeTrigger")
+        repetition = _child(element, "Repetition")
+        _child(repetition, "Interval", str(trigger["interval"]))
+        _child(repetition, "StopAtDurationEnd", "false")
+        _child(element, "StartBoundary", _wall_clock(now))
+        _child(element, "Enabled", "true")
+        return
     if trigger["kind"] == "boot":
         # A BootTrigger needs elevation to register, which a user-scoped
         # tool does not have and should not ask for. Logon is the closer
@@ -540,7 +553,8 @@ def _append_trigger(parent: ET.Element, trigger: dict[str, object],
 
 def build_task_xml(*, command: str, arguments: str, working_dir: str,
                    schedules: Sequence[str], description: str, uri: str,
-                   user_id: str, now: datetime | None = None) -> str:
+                   user_id: str, now: datetime | None = None,
+                   native_triggers: Sequence[dict[str, object]] = ()) -> str:
     """The task definition document for one agent.
 
     Built as a tree so paths are escaped by the XML writer. *now* supplies
@@ -558,7 +572,7 @@ def build_task_xml(*, command: str, arguments: str, working_dir: str,
     _child(registration, "URI", uri)
 
     trigger_parent = _child(task, "Triggers")
-    for trigger in _task_triggers(schedules):
+    for trigger in [*_task_triggers(schedules), *native_triggers]:
         _append_trigger(trigger_parent, trigger, now, user_id)
 
     principals = _child(task, "Principals")
@@ -837,6 +851,10 @@ def trigger_signature(schedules: Sequence[str]) -> list[tuple]:
 
 def _signature_of(trigger: dict[str, object]) -> tuple:
     kind = trigger["kind"]
+    if kind == "event":
+        return ("event", str(trigger["subscription"]))
+    if kind == "time":
+        return ("time", _interval_minutes(str(trigger["interval"])), 0)
     if kind == "boot":
         return ("logon",)
     rep_interval = trigger.get("interval_minutes")
@@ -890,6 +908,10 @@ def _definition_signature(document: str, *,
         if tag == "LogonTrigger":
             found.append(("logon",) if enabled else ("logon", "disabled"))
             continue
+        if tag == "EventTrigger":
+            subscription = element.findtext(f"{{{_NS}}}Subscription", default="")
+            found.append(("event", subscription) if enabled else ("event", subscription, "disabled"))
+            continue
         boundary = element.findtext(f"{{{_NS}}}StartBoundary", default="")
         try:
             start = datetime.fromisoformat(boundary.strip())
@@ -907,6 +929,9 @@ def _definition_signature(document: str, *,
             dur_mins = _interval_minutes(duration_str) if duration_str else 0
             if int_mins is not None:
                 rep_part = (int_mins, dur_mins)
+        if tag == "TimeTrigger" and enabled and rep_part:
+            found.append(("time", *rep_part))
+            continue
         days = element.findtext(f"{{{_NS}}}ScheduleByDay/{{{_NS}}}DaysInterval")
         if enabled and days is not None and days.strip() == "1":
             found.append(("daily", start.hour, start.minute, *rep_part))
@@ -1524,3 +1549,104 @@ def persisted_roots() -> list[Path]:
         if root.is_dir() and root not in roots:
             roots.append(root)
     return roots
+
+
+SUPERVISOR_TASK = TASK_FOLDER + "\\recovery-supervisor.host"
+WAKE_SUBSCRIPTION = (
+    "<QueryList><Query Id=\"0\" Path=\"System\"><Select Path=\"System\">"
+    "*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]"
+    "</Select></Query></QueryList>"
+)
+_SUPERVISOR_DESCRIPTION = "Agents Live: Layer 1 recovery supervisor"
+_SUPERVISOR_TRIGGERS: tuple[dict[str, object], ...] = (
+    {"kind": "boot"},
+    {"kind": "event", "subscription": WAKE_SUBSCRIPTION},
+    {"kind": "time", "interval": "PT10M"},
+)
+
+
+def build_supervisor_task_xml(*, pythonw: str, cli: Sequence[str],
+                              config: str, user_id: str,
+                              now: datetime | None = None) -> str:
+    """Render the single user-interactive, machine-level supervisor task."""
+    return build_task_xml(
+        command=pythonw,
+        arguments=argument_string([
+            *_HIDDEN_ARGS, *cli, "supervisor", "check", "--config", config]),
+        working_dir=str(PureWindowsPath(pythonw).parent),
+        schedules=[], native_triggers=_SUPERVISOR_TRIGGERS,
+        description=_SUPERVISOR_DESCRIPTION, uri=SUPERVISOR_TASK,
+        user_id=user_id, now=now)
+
+
+def _supervisor_owned(document: str) -> bool:
+    if "\ufffd" in document:
+        return False
+    try:
+        task = ET.fromstring(document.split("?>", 1)[-1].strip())
+    except ET.ParseError:
+        return False
+    action = _definition_action(document)
+    if action is None:
+        return False
+    command, arguments, _directory = action
+    argv = parse_command_line(f"{_PROGRAM_TOKEN} {arguments}")[1:]
+    return (
+        task.findtext(f"{{{_NS}}}RegistrationInfo/{{{_NS}}}Description")
+        == _SUPERVISOR_DESCRIPTION
+        and task.findtext(f"{{{_NS}}}RegistrationInfo/{{{_NS}}}URI") == SUPERVISOR_TASK
+        and PureWindowsPath(command).stem.casefold() == "pythonw"
+        and argv[:3] == list(_HIDDEN_ARGS)
+        and argv[-4:-2] == ["supervisor", "check"]
+        and argv[-2:-1] == ["--config"]
+    )
+
+
+def query_supervisor() -> str | None:
+    if sys.platform != "win32":
+        raise TaskSchedulerUnavailable("recovery supervisor tasks require Windows")
+    document = read_definition(SUPERVISOR_TASK)
+    if document is not None and not _supervisor_owned(document):
+        raise TaskNotOurs("the recovery supervisor task is not owned by Agents Live")
+    return document
+
+
+def install_supervisor(config: Path) -> str:
+    """Install and verify the supervisor without touching repository tasks."""
+    from ...state import registry
+
+    query_supervisor()
+    host = hidden_host()
+    if host is None:
+        raise TaskError("pythonw is required for the windowless recovery supervisor")
+    document = build_supervisor_task_xml(
+        pythonw=str(host), cli=registry.cli_base(), config=str(config.resolve()),
+        user_id=current_user_id())
+    handle, filename = tempfile.mkstemp(suffix=".xml", prefix="agents-live-supervisor-")
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(document.encode("utf-16"))
+        code, _out, error = _run(["/Create", "/TN", SUPERVISOR_TASK, "/XML", filename, "/F"])
+        if code:
+            raise TaskError(error.strip() or "supervisor task registration failed")
+    finally:
+        Path(filename).unlink(missing_ok=True)
+    registered = query_supervisor()
+    # Task Scheduler may normalize an account name to its SID.
+    principal = principal_of_definition(registered) if registered is not None else None
+    if registered is None or (
+        _definition_action(registered) != _definition_action(document)
+        or principal is None or not principal[0] or principal[1] != LOGON_TYPE
+        or _definition_signature(registered) != _definition_signature(document)
+    ):
+        raise TaskError("supervisor task readback differs from the requested definition")
+    return SUPERVISOR_TASK
+
+
+def remove_supervisor() -> bool:
+    if query_supervisor() is None:
+        return False
+    code, _out, error = _run(["/Delete", "/TN", SUPERVISOR_TASK, "/F"])
+    if code:
+        raise TaskError(error.strip() or "supervisor task removal failed")
+    return True

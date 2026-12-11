@@ -90,6 +90,303 @@ _PREVIOUS_CONFIG_HOME: str | None = None
 
 
 @unittest.skipUnless(os.name == "nt", "Windows bootstrap")
+class TestRecoverySupervisor(unittest.TestCase):
+    """Recovery stays local when healthy and notifies once per outage."""
+
+    def setUp(self) -> None:
+        from agents_live.runtime import recovery_supervisor
+
+        self.supervisor = recovery_supervisor
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.environment = mock.patch.dict(os.environ, {
+            "XDG_STATE_HOME": str(self.root / "state"),
+            "XDG_CONFIG_HOME": str(self.root / "config"),
+        })
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        self.config_file = self.root / "supervisor.toml"
+        self.checker = self.root / "checker.py"
+        self.checker.write_text("raise SystemExit(0)\n", encoding="utf-8")
+        self.config_file.write_text(
+            "reopen_vscode = true\n"
+            "[board]\nrepo = 'owner/project'\nissue = 1\n"
+            "[[repos]]\nname = 'project'\n"
+            f"path = {json.dumps(str(self.root))}\n"
+            "checker = 'checker.py'\n",
+            encoding="utf-8")
+        self.config = self.supervisor.load_config(self.config_file)
+        self.now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def stale(self, reason: str = "STALE board_watch: age=3600s limit=600s") -> None:
+        self.checker.write_text(f"print({reason!r})\nraise SystemExit(1)\n", encoding="utf-8")
+
+    def test_healthy_cli_is_silent_and_does_not_load_plugins(self) -> None:
+        from agents_live.cli.main import main
+
+        output, error = io.StringIO(), io.StringIO()
+        with mock.patch("agents_live.cli.main._load_declared_plugins") as plugins, \
+             mock.patch.object(self.supervisor, "_toast") as toast, \
+             mock.patch.object(self.supervisor, "_board_notice") as board, \
+             mock.patch.object(self.supervisor, "_reopen") as reopen, \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+            self.assertEqual(0, main(["supervisor", "check", "--config", str(self.config_file)]))
+        self.assertEqual("", output.getvalue() + error.getvalue())
+        for action in (plugins, toast, board, reopen):
+            action.assert_not_called()
+        self.assertFalse((self.root / "state").exists())
+
+    def test_outage_deduplication_recovery_and_new_incident(self) -> None:
+        self.stale()
+        # Two stale repositories share one toast and one board notice.
+        self.config["repos"].append({**self.config["repos"][0], "name": "other"})
+        with mock.patch.object(self.supervisor, "_toast") as toast, \
+             mock.patch.object(self.supervisor, "_board_notice") as board, \
+             mock.patch.object(self.supervisor, "_reopen") as reopen:
+            first = self.supervisor.check(self.config, now=self.now)
+            self.assertFalse(first["healthy"])
+            self.assertFalse(first["errors"])
+            toast.assert_called_once_with(["project", "other"])
+            board.assert_called_once_with(self.config["board"], 2)
+            self.assertEqual(2, reopen.call_count)
+            recorded = self.supervisor.load_state()
+            self.assertEqual(self.now.isoformat(), recorded["project"]["reopened_utc"])
+            self.assertEqual([], self.supervisor.check(self.config, now=self.now)["actions"])
+            self.assertEqual(1, toast.call_count)
+            self.assertEqual(1, board.call_count)
+            self.assertEqual(2, reopen.call_count)
+            self.checker.write_text("raise SystemExit(0)\n", encoding="utf-8")
+            self.assertTrue(self.supervisor.check(self.config, now=self.now)["healthy"])
+            self.assertEqual({}, self.supervisor.load_state())
+            self.assertEqual(1, toast.call_count)
+            self.stale()
+            self.supervisor.check(self.config, now=self.now)
+            self.assertEqual(2, toast.call_count)
+            self.assertEqual(2, board.call_count)
+            self.assertEqual(4, reopen.call_count)
+
+    def test_missing_state_grace_period_and_dry_run_never_persist(self) -> None:
+        self.stale("STALE board_watch: state missing")
+        with mock.patch.object(self.supervisor, "_toast") as toast, \
+             mock.patch.object(self.supervisor, "_board_notice") as board, \
+             mock.patch.object(self.supervisor, "_reopen") as reopen:
+            self.assertEqual([], self.supervisor.check(self.config, now=self.now)["actions"])
+            before = self.supervisor.state_path().read_bytes()
+            later = self.now + timedelta(seconds=600)
+            preview = self.supervisor.check(self.config, now=later, dry_run=True)
+            self.assertEqual(3, len(preview["actions"]))
+            self.assertEqual(before, self.supervisor.state_path().read_bytes())
+            for action in (toast, board, reopen):
+                action.assert_not_called()
+            self.supervisor.check(self.config, now=later)
+            for action in (toast, board, reopen):
+                action.assert_called_once()
+
+    def test_dry_run_new_outage_does_not_create_state_or_launch(self) -> None:
+        self.stale()
+        with mock.patch.object(self.supervisor, "_toast") as toast, \
+             mock.patch.object(self.supervisor, "_board_notice") as board, \
+             mock.patch.object(self.supervisor, "_reopen") as reopen:
+            result = self.supervisor.check(self.config, dry_run=True, now=self.now)
+            self.assertEqual(3, len(result["actions"]))
+            self.assertFalse((self.root / "state").exists())
+            for action in (toast, board, reopen):
+                action.assert_not_called()
+
+    def test_failed_notification_is_reported_and_retried_without_reopening(self) -> None:
+        self.stale()
+        with mock.patch.object(self.supervisor, "_toast", side_effect=OSError("unavailable")), \
+             mock.patch.object(self.supervisor, "_board_notice") as board, \
+             mock.patch.object(self.supervisor, "_reopen") as reopen:
+            result = self.supervisor.check(self.config, now=self.now)
+            self.assertIn("toast notification failed", result["errors"][0])
+            self.assertIsNone(self.supervisor.load_state()["project"]["notified_toast_utc"])
+            self.assertIsNotNone(self.supervisor.load_state()["project"]["notified_board_utc"])
+            with mock.patch.object(self.supervisor, "_toast") as retry:
+                self.supervisor.check(self.config, now=self.now)
+                retry.assert_called_once()
+            board.assert_called_once()
+            reopen.assert_called_once()
+
+    def test_checker_failure_is_reported_without_immediate_recovery(self) -> None:
+        self.checker.unlink()
+        result = self.supervisor.check(self.config, now=self.now)
+        self.assertFalse(result["healthy"])
+        self.assertTrue(result["errors"])
+        self.assertEqual([], result["actions"])
+
+    def test_config_defaults_overrides_and_invalid_types(self) -> None:
+        config_path = self.supervisor.config_path()
+        config_path.parent.mkdir(parents=True)
+        config_path.write_text(
+            "desktop_toast = false\n[[repos]]\nname = 'project'\n"
+            f"path = {json.dumps(str(self.root))}\nreopen_vscode = true\n"
+            "vscode_args = ['--new-window']\n", encoding="utf-8")
+        config = self.supervisor.load_config()
+        self.assertEqual(600, config["stale_threshold_seconds"])
+        self.assertTrue(config["repos"][0]["reopen_vscode"])
+        self.assertEqual(["--new-window"], config["repos"][0]["vscode_args"])
+        for text in (
+            "stale_threshold_seconds = true", "stale_threshold_seconds = 0",
+            "[[repos]]\nname = 'project'\npath = 'relative'",
+            f"[[repos]]\nname = 'project'\npath = {json.dumps(str(self.root))}\nvscode_args = [1]",
+            "[board]\nrepo = 'not-a-repository'\nissue = 1",
+        ):
+            with self.subTest(text=text):
+                config_path.write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    self.supervisor.load_config()
+
+    def test_board_token_is_process_scoped_and_notice_contains_no_repo_details(self) -> None:
+        calls = []
+
+        def gh(argv, **kwargs):
+            calls.append((argv, {**kwargs, "env": kwargs["env"].copy()}))
+            output = "test-token\n" if argv[1] == "auth" else "test-account\n"
+            return subprocess.CompletedProcess(argv, 0, output, "")
+
+        board = {**self.config["board"], "gh_user": "test-account"}
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "inherited", "GH_TOKEN": "wrong"}), \
+             mock.patch.object(self.supervisor, "_run", side_effect=gh):
+            self.supervisor._board_notice(board, 2)
+            self.assertEqual("wrong", os.environ["GH_TOKEN"])
+        self.assertIsNone(calls[0][1]["env"].get("GH_TOKEN"))
+        self.assertIsNone(calls[-1][1]["env"].get("GITHUB_TOKEN"))
+        self.assertEqual("test-token", calls[-1][1]["env"]["GH_TOKEN"])
+        self.assertEqual(
+            ["gh", "api", "repos/owner/project/issues/1/comments", "-X", "POST", "-f",
+             "body=[supervisor] STATUS: Recovery attention needed for 2 local coordinator(s)."],
+            calls[-1][0])
+
+    def test_cli_help_check_status_and_error_envelopes(self) -> None:
+        from agents_live.cli.main import main
+
+        for argv in (
+            ["supervisor", "--help"],
+            ["supervisor", "check", "--config", str(self.config_file), "--json"],
+            ["supervisor", "status", "--config", str(self.config_file), "--json"],
+        ):
+            with self.subTest(argv=argv), \
+                 mock.patch("agents_live.cli.commands.supervisor.task_scheduler.query_supervisor",
+                            return_value=None), \
+                 contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(0, main(argv))
+                if "--json" in argv:
+                    result = json.loads(output.getvalue())
+                    if "check" in argv:
+                        self.assertTrue(result["healthy"])
+                    else:
+                        self.assertFalse(result["installed"])
+                        self.assertEqual(["project"], result["repos"])
+                else:
+                    self.assertIn("check,install,uninstall,status", output.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(1, main([
+                "supervisor", "check", "--config", str(self.root / "missing.toml"), "--json"]))
+        self.assertIn("error", json.loads(output.getvalue()))
+
+    def test_notification_and_workspace_subprocesses_are_windowless(self) -> None:
+        from agents_live.runtime.hosts.hidden import CREATE_NO_WINDOW
+        from agents_live.runtime.hosts import recovery as recovery_host
+
+        with mock.patch.object(self.supervisor.sys, "platform", "win32"), \
+             mock.patch.object(self.supervisor.subprocess, "run") as run, \
+             mock.patch.object(recovery_host.shutil, "which", return_value="code"), \
+             mock.patch.object(recovery_host.system, "spawn_detached") as spawn:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            self.supervisor._toast(["project & <other>"])
+            self.assertEqual(CREATE_NO_WINDOW, run.call_args.kwargs["creationflags"])
+            command = run.call_args.args[0]
+            self.assertEqual(["powershell.exe", "-NoProfile", "-NonInteractive"], command[:3])
+            self.assertIn("ToastNotificationManager", command[-1])
+            self.assertIn("project &amp; &lt;other&gt;", command[-1])
+            self.supervisor._reopen(self.config["repos"][0], "code")
+            self.assertEqual(["code", str(self.root)], spawn.call_args.args[0])
+
+    def test_windows_code_batch_shim_uses_native_cli_without_shell_reparsing(self) -> None:
+        from agents_live.runtime.hosts import recovery as recovery_host
+
+        installation = self.root / "editor"
+        shim = installation / "bin" / "code.cmd"
+        shim.parent.mkdir(parents=True)
+        shim.touch()
+        image = installation / "Code.exe"
+        image.touch()
+        script = installation / "resources" / "app" / "out" / "cli.js"
+        script.parent.mkdir(parents=True)
+        script.touch()
+        repo = {**self.config["repos"][0], "vscode_args": ["--new-window"]}
+        with mock.patch.object(self.supervisor.sys, "platform", "win32"), \
+             mock.patch.object(recovery_host.shutil, "which", return_value=str(shim)), \
+             mock.patch.object(recovery_host.system, "spawn_detached") as spawn:
+            self.supervisor._reopen(repo, "code")
+            self.assertEqual(
+                [str(image), str(script), "--new-window", str(self.root)], spawn.call_args.args[0])
+            self.assertEqual("1", spawn.call_args.kwargs["env"]["ELECTRON_RUN_AS_NODE"])
+            self.assertNotIn("shell", spawn.call_args.kwargs)
+
+    def test_task_install_verifies_readback_and_uninstall_only_deletes_owned_task(self) -> None:
+        from agents_live.runtime.hosts import task_scheduler as scheduler
+
+        saved = {}
+
+        def schtasks(argv):
+            if argv[0] == "/Create":
+                saved["xml"] = Path(argv[argv.index("/XML") + 1]).read_text(
+                    encoding="utf-16").replace("test-principal", "S-1-5-21-1001")
+            return 0, "", ""
+
+        with mock.patch.object(scheduler.sys, "platform", "win32"), \
+             mock.patch.object(scheduler, "parse_command_line",
+                               side_effect=scheduler._parse_command_line_reference), \
+             mock.patch.object(scheduler, "hidden_host", return_value=Path(r"C:\tool\pythonw.exe")), \
+             mock.patch.object(scheduler, "current_user_id", return_value="test-principal"), \
+             mock.patch("agents_live.state.registry.cli_base", return_value=[r"C:\tool\agents-live.exe"]), \
+             mock.patch.object(scheduler, "read_definition", side_effect=lambda _path: saved.get("xml")), \
+             mock.patch.object(scheduler, "_run", side_effect=schtasks) as run:
+            self.assertEqual(scheduler.SUPERVISOR_TASK, scheduler.install_supervisor(self.config_file))
+            self.assertTrue(scheduler.remove_supervisor())
+            self.assertEqual(["/Delete", "/TN", scheduler.SUPERVISOR_TASK, "/F"], run.call_args.args[0])
+            saved["xml"] = saved["xml"].replace("PT10M", "PT20M")
+            with mock.patch.object(scheduler, "query_supervisor", side_effect=[None, saved["xml"]]):
+                with self.assertRaisesRegex(scheduler.TaskError, "readback differs"):
+                    scheduler.install_supervisor(self.config_file)
+
+    def test_supervisor_task_roundtrip_and_ownership_guard(self) -> None:
+        from agents_live.runtime.hosts import task_scheduler as scheduler
+
+        document = scheduler.build_supervisor_task_xml(
+            pythonw=r"C:\tool environment\pythonw.exe",
+            cli=[r"C:\tool environment\agents-live.exe"],
+            config=r"C:\config directory\supervisor.toml", user_id="test-principal",
+            now=self.now)
+        self.assertEqual(
+            sorted(scheduler._signature_of(trigger) for trigger in scheduler._SUPERVISOR_TRIGGERS),
+            scheduler._definition_signature(document))
+        self.assertEqual(("test-principal", "InteractiveToken"),
+                         scheduler.principal_of_definition(document))
+        action = scheduler._definition_action(document)
+        self.assertEqual(r"C:\tool environment\pythonw.exe", action[0])
+        self.assertEqual([
+            "-P", "-m", "agents_live.runtime.hosts.hidden",
+            r"C:\tool environment\agents-live.exe", "supervisor", "check",
+            "--config", r"C:\config directory\supervisor.toml",
+        ], scheduler.parse_command_line("program " + action[1])[1:])
+        self.assertIn(r"\AgentsLive\recovery-supervisor.host", document)
+        self.assertIn("PT10M", document)
+        self.assertIn("EventTrigger", document)
+        self.assertIn("LogonTrigger", document)
+        self.assertIn("TimeTrigger", document)
+        self.assertTrue(scheduler._supervisor_owned(document))
+        with mock.patch.object(scheduler.sys, "platform", "win32"), \
+             mock.patch.object(scheduler, "read_definition", return_value="<Task/>"), \
+             mock.patch.object(scheduler, "_run") as mutation:
+            with self.assertRaises(scheduler.TaskNotOurs):
+                scheduler.remove_supervisor()
+            mutation.assert_not_called()
+
+
 class TestWindowsBootstrap(unittest.TestCase):
     def test_fresh_uv_and_empty_inventory_complete_in_supported_shells(self):
         compiler = shutil.which("powershell")

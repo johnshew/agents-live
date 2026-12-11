@@ -64,6 +64,30 @@ POST_COMMAND_ARGS = (GLOBAL_ARGS[0], HELP_ARG)
 
 COMMANDS = (
     Cmd(
+        "supervisor", "Check local coordinator recovery liveness.",
+        "cli.commands.supervisor", "in-process",
+        root="none", json=True, update_notice=False, subcommand_required=True,
+        subcommands=tuple(
+            Cmd(
+                action, summary, "cli.commands.supervisor", "in-process",
+                root="none", json=True, update_notice=False,
+                args=(
+                    (Arg(("--config",), "Supervisor TOML configuration.", kind="value"),)
+                    if action != "uninstall" else ()
+                ) + (
+                    (Arg(("--dry-run",), "Preview without side effects."),)
+                    if action == "check" else ()
+                ),
+            )
+            for action, summary in (
+                ("check", "Check configured repositories and notify once per incident."),
+                ("install", "Install the Windows recovery supervisor task."),
+                ("uninstall", "Remove the Windows recovery supervisor task."),
+                ("status", "Show task installation and recorded incidents."),
+            )
+        ),
+    ),
+    Cmd(
         "context", "Inspect what one run step would receive.",
         "cli.commands.context", "in-process",
         root="registry", json=True, name_sugar=True,

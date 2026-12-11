@@ -1,7 +1,7 @@
 ---
 title: Native Windows Support
 description: Current native Windows host architecture, security model, and operational boundaries
-ms.date: 2026-11-24
+ms.date: 2026-12-11
 ms.topic: concept
 ---
 
@@ -66,6 +66,11 @@ Day, weekday and month restrictions are checked at dispatch. Dueness atomically 
 minute, so a covering trigger cannot run the same logical firing twice.
 `@reboot` maps to a logon trigger because tasks run in the developer's
 interactive session.
+
+The opt-in [recovery supervisor](recovery-supervisor.md) uses one separate
+machine-level task for logon, wake-from-sleep events, and ten-minute liveness
+checks. Layer 1 provides deduplicated alerts and optional workspace reopening,
+not automatic chat or CLI session resumption.
 
 Windows packaged readiness registers isolated `PT9M` and `PT12H` probe tasks.
 The first anchor is in the future; the second is yesterday at an upcoming local

@@ -487,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
             _emit_failure("agent_invalid", cmd, str(exc), json_mode=json_mode)
             return 1
 
-    plugin_conflicts = _load_declared_plugins()
+    plugin_conflicts = () if command.name == "supervisor" else _load_declared_plugins()
     if plugin_conflicts and command.name not in {
             "doctor", "repos", "upgrade", "init"}:
         _emit_failure(
