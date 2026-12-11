@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Harness runbook for Claude Code sessions (thin CLAUDE.md, avoiding @-import bloat, board watcher and rotation runbooks, and board hygiene).
-ms.date: 2026-12-09
+ms.date: 2026-12-11
 ---
 # Harness runbook: Claude Code
 
@@ -11,6 +11,11 @@ background-watcher mechanics. Harness-neutral board rules live in
 
 ## 1. Thin `CLAUDE.md` — avoid `@`-import double-loading
 
+- User-level instructions live at `~/.claude/CLAUDE.md`, copied from the same
+  canonical `templates/user-instructions.md` only when `~/.claude/` exists.
+  Keep machine-wide hard rules tiny and private repo settings in
+  `.local/AGENTS.md`; follow
+  the [public/exported privacy layers and machine-local install gate](instructions-structure.md#5-publicexported-repositories-three-privacy-layers).
 - Keep `CLAUDE.md` as a tiny pointer (<=30 lines) directing Claude Code to
   read root `AGENTS.md` and route into `.agents/` on demand.
 - **Avoid `@`-importing large guides** in `CLAUDE.md`: eager `@`-imports
@@ -18,6 +23,9 @@ background-watcher mechanics. Harness-neutral board rules live in
   double-loading across harnesses that already read `AGENTS.md` natively.
 
 ## 2. Board watcher runbook
+
+- **First-post path:** Lint every board draft with `board_post_check.py` before publishing, including a coordinator's first post, so local paths cannot leak.
+- **Post-restart recovery:** Verify liveness, re-arm primary + backup watchdog, and catch up missed posts since the saved `last_check_utc` before other work.
 
 Contract: [watchers.md](watchers.md). Use two background shell commands (Bash
 tool with `run_in_background`; the exit wakes the session). Do not use a
@@ -33,8 +41,9 @@ for manual lookups; never fix shared-host sign-in by running `gh auth switch`.
    [board.md](board.md#1-session-level-identity-anonymized-host-and-role-owned-labels)),
    then start the primary and the watchdog below. Do this before other work.
 2. **Primary.** `board_watch.py` caps one run at 7200 seconds, so loop it.
-   The loop continues through quiet windows (exit `0`) and exits, waking the
-   session, only on a post (`1`) or an error (`2`):
+   Quiet polls suppress stdout and cost zero coordinator turns/tokens.
+   The loop continues through quiet windows (exit `0`), waking the session
+   only on actionable events (a post, `1`) or anomalies (an error, `2`):
 
    ```bash
    while true; do python .agents/tools/board_watch.py --state .local/board-watch-state.json --session s-<8hex> --interval 60 --max-seconds 7200; rc=$?; if [ $rc -ne 0 ]; then exit $rc; fi; sleep 5; done

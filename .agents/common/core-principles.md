@@ -1,21 +1,20 @@
 ---
 type: instructions
 description: Top-line engineering and operating principles shared across all repositories.
-ms.date: 2026-12-08
+ms.date: 2026-12-11
 ---
 # Core operating principles
 
 ## 1. Outcome over activity (`MEASURE`)
 
-- A written plan, drafted reply, local commit, or merged PR is **not** the
-  finished outcome.
+- Plans, drafts, local commits, and merged PRs are **not** finished outcomes.
 - Verify the real-world or live-system result before marking work complete.
 
 ## 2. Safety in tools, not prompts
 
-- Make unsafe actions structurally unreachable instead of relying on agents
-  to remember prompt reminders.
-- Prefer fail-closed deterministic checks:
+- Make unsafe actions structurally unreachable, not dependent on prompt reminders.
+- Prefer fail-closed deterministic checks for real threats, applying the
+  [Trust & Inform rubric](#6-trust--inform-rubric-proportionate-security):
   - Lint shared-board posts with `board_post_check.py` before posting.
   - Keep background watchers strictly read-only.
   - Separate worker editing/testing from coordinator or human push/merge
@@ -24,11 +23,15 @@ ms.date: 2026-12-08
 ## 3. Turn recurring lessons into machinery
 
 - Only edit instructions on concrete evidence or explicit human direction.
-- Keep root `AGENTS.md` slim (target <=150 lines) as a routing index, not a
-  growing history log.
+- Keep root `AGENTS.md` a slim routing index (target <=150 lines), not a history log.
 - **Twice-triggered rule:** Any failure mode or lesson that recurs twice must
-  be promoted from prose into a deterministic check, script, or hook — and
-  the redundant prose rule removed.
+  become a deterministic check, script, or hook, replacing redundant prose.
+- **Principles in core, solutions in runbooks:** Always-loaded instructions
+  state principles, goals, and required characteristics; concrete solutions
+  belong in non-mandatory runbooks as defaults or options.
+- **Prefer deterministic scripts:** For repeatable behavior, strongly prefer
+  low-cost, testable, monitorable, debuggable code over rigid agent prose steps.
+- **Quiet when nominal:** Healthy helpers stay quiet; surface only actionable changes, anomalies, or stalls.
 
 ## 4. Standardized Human-Reserved List
 
@@ -63,7 +66,56 @@ developer's behalf, follow [messaging.md](messaging.md).
 ## 5. Reversible internal work & escalation
 
 - Run at most one [coordinator per repo per machine](board.md#coordinator-ownership-and-transitions), with one master per repo.
-- Coordinators should drive reversible internal work and cross-repo technical
-  consensus autonomously.
+- Autonomously drive reversible internal work and cross-repo technical consensus.
 - See [decisions.md](decisions.md) for when to decide yourself, when to ask,
   and how to format decision prompts.
+
+## 6. Trust & Inform rubric (proportionate security)
+
+Per developer decision `D-219`, this rubric concerns the authorized human user
+of a product capturing data already displayed to them, not an agent session;
+it does not widen what an agent session may do. Stop over-engineering DRM-style
+defenses against that human user; focus engineering and review effort on real
+threats and silent bugs.
+
+Section 4 (Human-Reserved), its non-relayed approval rule, and stricter repository
+boundaries remain unchanged; the Tier-3 forensic-erasure example does not settle
+open product decisions on whole-scope purge triggers.
+
+When removing an existing guard under this rubric, record what it protected and
+which tier put it out of scope.
+
+Apply four criteria:
+
+1. **Actor & trust boundary:** Trust the authorized human user crossing a
+   visible boundary; warn/confirm and log. An agent session is not that trusted
+   human, even when sharing the same OS user account. Agent sessions reading or
+   steered by untrusted remote content (for example, mail, web, or external feeds)
+   and silent code bugs remain in scope. Tier-1 invariants, including no token
+   leakage and untrusted-content marking, bind agent sessions regardless of OS
+   identity.
+2. **Silent mistake vs. deliberate choice:** Prevent cheap silent automation
+   bugs; keep deliberate user crossings easy, warn when sensitive, confirm,
+   and log.
+3. **Feature degradation:** For product features displayed to the authorized
+   user only, never fail closed in a way that disables normal user features
+   without an explicit decision. Publication, CI, content-free lint,
+   public-repo leak checks, outbound guards, and Tier-1 invariants stay
+   fail-closed.
+4. **Proportionate cost:** Reject heavy concurrency plumbing, OS ACL walks,
+   or multi-round local-race hardening for unrealistic threats.
+
+Choose the matching tier:
+
+1. **Prevent (simple invariants):** No token/secret leakage; correct scope
+   routing; mark untrusted remote content (for example, `untrusted: true`);
+   confirm and log agent-initiated writes to user data or external systems,
+   not routine reversible internal repository/code edits, which remain
+   autonomous under Section 5.
+2. **Guide, Confirm & Log:** Guide user-visible boundary crossings with safe
+   defaults, warnings when sensitive, confirmation, and logging.
+3. **Do Nothing (non-threats):** Deliberate local OS-user tampering by the
+   authorized human user, not agent sessions sharing that OS identity;
+   per-call single-user local token-race proofs; missing optional upstream
+   metadata; or forensic-erasure hardening (for example, while native apps
+   still run).

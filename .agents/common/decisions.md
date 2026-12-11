@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Shared decision authority rules — what to decide yourself, when to ask, decision-prompt format, proportionality test, and output-freshness checks.
-ms.date: 2026-12-05
+ms.date: 2026-12-11
 ---
 # Decisions, proportionality, and freshness
 
@@ -10,6 +10,13 @@ ms.date: 2026-12-05
 **Research before asking:** Inspect the repository, Git history, tools,
 status pages, and live state before escalating a question. Never ask the
 human owner for a fact you can look up directly.
+
+**Proposal/investigation capture:** Whenever the developer asks to drive a
+proposal or investigation, capture both a dated investigation document in
+the appropriate owning repository and a corresponding GitHub issue linking
+to it in that same repository. Both follow that repository's privacy layer;
+in a public repository, the issue carries only a contributor-safe title and
+a pointer, never private investigation detail.
 
 Apply the **3-part test** before interrupting the human owner — if the action
 is any of the following, **act, state what you are doing, and note to speak up

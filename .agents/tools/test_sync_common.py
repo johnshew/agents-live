@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -274,7 +275,7 @@ class AuditAgentsMdTests(unittest.TestCase):
     )
 
     def _setup_repo(self, agents_content: str | None = COMPLIANT_AGENTS_MD) -> Path:
-        tmp = Path(tempfile.mkdtemp())
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         common = tmp / ".agents" / "common"
         common.mkdir(parents=True)
         sample = common / "core-principles.md"
@@ -327,6 +328,182 @@ class AuditAgentsMdTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(warnings, [])
         self.assertTrue(any("AGENTS.md not found" in e for e in errors))
+
+    def test_auth_switch_recommendations_warn_in_local_guides(self) -> None:
+        for guide in ("AGENTS.md", ".agents/development.md", ".local/AGENTS.md"):
+            for instruction in (
+                "Run `gh auth switch --user example` before pushing.",
+                "```powershell\ngh auth switch --user example\n```",
+                "Use `GH AUTH SWITCH` to select the account.",
+                "`gh auth switch` is used to select the account.",
+                "Never leak tokens; run `gh auth switch`.",
+                "Never use `gh auth switch`, but run `gh auth switch --user example`.",
+                "Never use `gh auth switch`.\nRun `gh auth switch` instead.",
+                "| Command | Policy |\n| --- | --- |\n| `gh auth switch` | Run before pushing |",
+                "## Authentication\n\n```powershell\ngh auth switch\n```",
+            ):
+                with self.subTest(guide=guide, instruction=instruction):
+                    root = self._setup_repo()
+                    path = root / guide
+                    if guide == "AGENTS.md":
+                        instruction = self.COMPLIANT_AGENTS_MD + instruction
+                    elif guide.startswith(".agents/"):
+                        with (root / "AGENTS.md").open("a", encoding="utf-8") as entry:
+                            entry.write("\n[Development](.agents/development.md)\n")
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(instruction, encoding="utf-8")
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        code = main(["--audit-only", "--root", str(root)])
+                    self.assertEqual(code, 0)
+                    self.assertIn("AUDIT_WARN", stderr.getvalue())
+                    self.assertNotIn("AUDIT_FAIL", stderr.getvalue())
+                    self.assertIn("host-global gh auth switch", stderr.getvalue())
+                    self.assertIn(f"{path.relative_to(root)}:", stderr.getvalue())
+
+    def test_auth_switch_prohibitions_pass_without_false_positives(self) -> None:
+        for instruction in (
+            "Never use `gh auth switch`.",
+            "Never run `gh auth switch`.",
+            "Do not use `gh auth switch`.",
+            "Do not run global `gh auth switch` on a shared host.",
+            "Avoid `gh auth switch`; bind GH_TOKEN per process.",
+            "You must not execute `gh auth switch`.",
+            "Never use\n`gh auth switch`.",
+            "`gh auth switch` is forbidden.",
+            "`gh auth switch` is banned.",
+            "`gh auth switch` is never allowed.",
+            "`gh auth switch` is not permitted.",
+            "`gh auth switch` must not be used.",
+            "Use `gh auth token --user example` to bind GH_TOKEN per process.",
+        ):
+            with self.subTest(instruction=instruction):
+                root = self._setup_repo()
+                (root / ".agents" / "development.md").write_text(instruction, encoding="utf-8")
+                with (root / "AGENTS.md").open("a", encoding="utf-8") as entry:
+                    entry.write(f"\n{instruction}\n[Development](.agents/development.md)\n")
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    code = main(["--audit-only", "--root", str(root)])
+                self.assertEqual(code, 0)
+                self.assertEqual(stderr.getvalue(), "")
+
+    def test_auth_switch_table_prohibitions_produce_no_warnings(self) -> None:
+        for label in ("never use", "banned", "forbidden", "do not", "prohibited"):
+            for cells in (
+                f"| `gh auth switch` | {label} |",
+                f"| {label} | `gh auth switch` |",
+            ):
+                with self.subTest(cells=cells):
+                    root = self._setup_repo(
+                        self.COMPLIANT_AGENTS_MD
+                        + f"\n| Command | Policy |\n| --- | --- |\n{cells}\n"
+                    )
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        code = main(["--audit-only", "--root", str(root)])
+                    self.assertEqual(code, 0)
+                    self.assertEqual(stderr.getvalue(), "")
+
+    def test_auth_switch_prohibition_sections_produce_no_warnings(self) -> None:
+        for heading in ("## Banned commands", "### Forbidden", "## Do not run", "## Avoid"):
+            for command in (
+                "Run `gh auth switch`.",
+                "```powershell\ngh auth switch\n```",
+                "~~~sh\ngh auth switch\n~~~",
+                "#### Examples\n\n```sh\ngh auth switch\n```",
+            ):
+                with self.subTest(heading=heading, command=command):
+                    root = self._setup_repo(
+                        self.COMPLIANT_AGENTS_MD + f"\n{heading}\n\n{command}\n"
+                    )
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        code = main(["--audit-only", "--root", str(root)])
+                    self.assertEqual(code, 0)
+                    self.assertEqual(stderr.getvalue(), "")
+
+    def test_auth_switch_prohibitions_do_not_hide_commands_outside_their_scope(self) -> None:
+        for instruction in (
+            "## Banned commands\n\n`gh auth switch`\n\n"
+            "## Authentication\n\nRun `gh auth switch`.",
+            "## Banned commands\n\n### Examples\n\n`gh auth switch`\n\n"
+            "# Authentication\n\nRun `gh auth switch`.",
+            "| Command | Policy |\n| --- | --- |\n"
+            "| `gh auth switch` | Never use |\n| `gh auth switch` | Run this |",
+            "```markdown\n## Banned commands\n```\nRun `gh auth switch`.",
+            "~~~markdown\n## Banned commands\n~~~\nRun `gh auth switch`.",
+        ):
+            with self.subTest(instruction=instruction):
+                root = self._setup_repo(self.COMPLIANT_AGENTS_MD + "\n" + instruction)
+                code, errors, warnings = audit_agents_md(root)
+                self.assertEqual(code, 0)
+                self.assertEqual(errors, [])
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("AUDIT_WARN", warnings[0])
+                self.assertIn("host-global gh auth switch", warnings[0])
+
+    def test_auth_switch_in_vendored_common_is_not_a_local_guide(self) -> None:
+        root = self._setup_repo()
+        (root / ".agents" / "common" / "board.md").write_text(
+            "Run `gh auth switch`.\n", encoding="utf-8",
+        )
+        self.assertEqual(audit_agents_md(root), (0, [], []))
+
+    def test_auth_switch_diagnostic_with_relative_root(self) -> None:
+        root = self._setup_repo()
+        with (root / "AGENTS.md").open("a", encoding="utf-8") as entry:
+            entry.write("\n[Development](.agents/development.md)\n")
+        (root / ".agents" / "development.md").write_text(
+            "# Development\n\nRun `gh auth switch`.\n", encoding="utf-8",
+        )
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("sync_common.py").resolve()),
+             "--audit-only", "--root", "."],
+            cwd=root, capture_output=True, text=True, check=False, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(
+            result.stderr,
+            f"AUDIT_WARN {Path('.agents/development.md')}:3 recommends banned "
+            "host-global gh auth switch; bind GH_TOKEN per process instead\n",
+        )
+
+    def test_unreadable_local_guide_fails_explicitly(self) -> None:
+        root = self._setup_repo()
+        with (root / "AGENTS.md").open("a", encoding="utf-8") as entry:
+            entry.write("\n[Development](.agents/development.md)\n")
+        (root / ".agents" / "development.md").write_bytes(b"\xff")
+        code, errors, warnings = audit_agents_md(root)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("cannot read local guide", errors[0])
+        self.assertEqual(warnings, [])
+
+    def test_invalid_utf8_linked_guide_without_entry_watcher_does_not_crash(self) -> None:
+        root = self._setup_repo(
+            self.COMPLIANT_AGENTS_MD.replace("board_watch.py --session <tag>", "other.py")
+            + "\n[Development](.agents/development.md)\n"
+        )
+        (root / ".agents" / "development.md").write_bytes(b"\xff\xfe\x80")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = main(["--audit-only", "--root", str(root)])
+        self.assertEqual(code, 1)
+        self.assertIn("cannot read local guide", stderr.getvalue())
+        self.assertIn("missing board watcher", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_invalid_utf8_entry_file_fails_explicitly(self) -> None:
+        root = self._setup_repo()
+        (root / "AGENTS.md").write_bytes(b"\xff\xfe\x80")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = main(["--audit-only", "--root", str(root)])
+        self.assertEqual(code, 1)
+        self.assertIn("cannot read AGENTS.md", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
 
     def test_missing_each_wave1_core_link_fails(self) -> None:
         for missing in ("core-principles.md", "decisions.md", "board.md"):
@@ -661,6 +838,13 @@ class AuditAgentsMdTests(unittest.TestCase):
             "Start watchers later",
             "Defer arming watchers until later",
             "Run the checks; the watcher comes last",
+            "Read the guides first and start watchers after",
+            "Read the guides first; start watchers",
+            "Read the guides first. Start watchers",
+            "Read the guides, then start watchers",
+            "Start watchers after reading the guides",
+            "Read the guides first, then run `board_watch.py --session <tag>`",
+            "Run the checks then start watchers",
         ):
             with self.subTest(step=step):
                 content = (
@@ -681,6 +865,115 @@ class AuditAgentsMdTests(unittest.TestCase):
                 self.assertEqual(errors, [])
                 self.assertEqual(len(warnings), 1)
                 self.assertIn("watcher-first", warnings[0])
+
+    def test_watcher_first_known_good_entry_patterns_pass(self) -> None:
+        for step in (
+            "Responsive coordinators: arm both board watchers (primary + backup watchdog)\n"
+            "   as the first cold-start action; code workers do not start watchers.",
+            "**For responsive coordinators, arm dual watchers first:** primary board\n"
+            "   watcher + backup liveness watchdog.",
+            "Start dual watchers; read the guides next.",
+            "Run both board watchers first.",
+            "Start the primary watcher and backup watchdog first.",
+            "Start `board_watch.py --session <tag>` plus the backup liveness watchdog first.",
+        ):
+            with self.subTest(step=step):
+                root = self._setup_repo(
+                    "# Repository coordinator\n\n## Start here\n\n"
+                    f"1. {step}\n"
+                    "   Use `board_watch.py --session <tag>` per "
+                    "[Copilot](.agents/common/harness-copilot.md) or "
+                    "[Claude Code](.agents/common/harness-claude-code.md).\n"
+                    "2. Read [core](.agents/common/core-principles.md), "
+                    "[decisions](.agents/common/decisions.md) and "
+                    "[board](.agents/common/board.md).\n"
+                )
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    code = main(["--audit-only", "--root", str(root)])
+                self.assertEqual(code, 0)
+                self.assertEqual(stderr.getvalue(), "")
+
+    def test_watcher_first_requires_both_watchers_before_other_actions(self) -> None:
+        for step in (
+            "Start the primary board watcher first",
+            "Start `board_watch.py --session <tag>` first",
+            "Run the `--check-liveness` watchdog first",
+            "Start watchers first",
+            "Start the primary watcher without a backup watchdog",
+            "Read the guides, then arm dual board watchers",
+            "Read the guides; arm dual board watchers",
+            "Read the guides. Arm dual board watchers",
+            "Post an acknowledgement, then arm dual board watchers",
+            "Post an acknowledgement; arm dual board watchers",
+            "Post an acknowledgement. Arm dual board watchers",
+            "Run the tests and then start dual watchers",
+            "Update status and arm both board watchers",
+            "Plan the task before you start the primary watcher and backup watchdog",
+            "Start the primary watcher; start the backup watchdog after reading guides",
+            "Start the primary watcher and read the backup watchdog instructions",
+            "Start the primary watcher and check the backup watchdog instructions",
+        ):
+            with self.subTest(step=step):
+                root = self._setup_repo(
+                    "# Repository coordinator\n\n## Start here\n\n"
+                    f"1. {step}.\n"
+                    "   Use `board_watch.py --session <tag>` per "
+                    "[Copilot](.agents/common/harness-copilot.md) or "
+                    "[Claude Code](.agents/common/harness-claude-code.md).\n"
+                    "2. Read [core](.agents/common/core-principles.md), "
+                    "[decisions](.agents/common/decisions.md) and "
+                    "[board](.agents/common/board.md).\n"
+                )
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    code = main(["--audit-only", "--root", str(root)])
+                self.assertEqual(code, 0)
+                self.assertIn("watcher-first", stderr.getvalue())
+                self.assertEqual(stderr.getvalue().count("AUDIT_WARN"), 1)
+
+    def test_watcher_first_accepts_unconditional_first_step_list_styles(self) -> None:
+        for first, second in (("-", "-"), ("*", "*"), ("1)", "2)")):
+            with self.subTest(marker=first):
+                root = self._setup_repo(
+                    "# Repository coordinator\n\n## Start here\n\n"
+                    f"{first} Arm dual board watchers (`board_watch.py --session <tag>`) per "
+                    "[Copilot](.agents/common/harness-copilot.md) or "
+                    "[Claude Code](.agents/common/harness-claude-code.md).\n"
+                    f"{second} Read [core](.agents/common/core-principles.md), "
+                    "[decisions](.agents/common/decisions.md) and "
+                    "[board](.agents/common/board.md).\n"
+                )
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    code = main(["--audit-only", "--root", str(root)])
+                self.assertEqual(code, 0)
+                self.assertEqual(stderr.getvalue(), "")
+
+    def test_watcher_first_list_styles_reject_conditional_or_late_startup(self) -> None:
+        for first, second in (("1.", "2."), ("-", "-"), ("*", "*"), ("1)", "2)")):
+            for step in (
+                "If more work is expected, arm both watchers",
+                "Arm both watchers if more work is expected",
+                "Arm both watchers only when waiting for a reply",
+                "Read the guides",
+            ):
+                with self.subTest(marker=first, step=step):
+                    root = self._setup_repo(
+                        "# Repository coordinator\n\n## Start here\n\n"
+                        f"{first} {step} (`board_watch.py --session <tag>`) per "
+                        "[Copilot](.agents/common/harness-copilot.md) or "
+                        "[Claude Code](.agents/common/harness-claude-code.md).\n"
+                        f"{second} Arm both watchers, then read "
+                        "[core](.agents/common/core-principles.md), "
+                        "[decisions](.agents/common/decisions.md) and "
+                        "[board](.agents/common/board.md).\n"
+                    )
+                    code, errors, warnings = audit_agents_md(root)
+                    self.assertEqual(code, 0)
+                    self.assertEqual(errors, [])
+                    self.assertEqual(len(warnings), 1)
+                    self.assertIn("watcher-first", warnings[0])
 
 
 if __name__ == "__main__":

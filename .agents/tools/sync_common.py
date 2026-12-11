@@ -273,13 +273,55 @@ _BACKGROUND_RE = re.compile(r"\bin\s+the\s+background\b", re.IGNORECASE)
 _COORDINATOR_RE = re.compile(r"\b(coordinators?|chief\s+of\s+staff)\b", re.IGNORECASE)
 _START_HERE_HEADING_RE = re.compile(r"^#{1,6}\s+start\s+here\b.*$", re.IGNORECASE | re.MULTILINE)
 _HEADING_RE = re.compile(r"^#{1,6}\s+", re.MULTILINE)
-_STEP_ONE_RE = re.compile(r"^\s*1\.\s+(.+?)(?=\n\s*2\.\s|\n#{1,6}\s|\Z)", re.DOTALL | re.MULTILINE)
+_FIRST_STARTUP_STEP_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?:1[.)]|[-*])[ \t]+(?P<body>.+?)"
+    r"(?=\n(?P=indent)(?:\d+[.)]|[-*])[ \t]+|\n#{1,6}\s|\Z)",
+    re.DOTALL | re.MULTILINE,
+)
 _WATCHER_START_RE = re.compile(
-    r"\b(?:arm|start|launch|mint|run)\b.{0,120}?\b(?:board_watch\.py|watchers?|watchdog)\b",
+    r"\b(?:arm|start|launch|mint|run)\s+[`*]*"
+    r"(?:(?:the|both|dual|two|primary|backup|independent|liveness)\s+)*"
+    r"(?:board[- ]watchers?|watchers?|watchdog"
+    r"|(?:python\s+)?(?:[\w./\\-]+[/\\])?board_watch\.py)\b",
+    re.IGNORECASE,
+)
+_WATCHER_ACTION_PREFIX_RE = re.compile(
+    r"^[\s*_-]*(?:(?:for\s+)?(?:responsive\s+)?"
+    r"(?:coordinators?|chief\s+of\s+staff)[\s:*,-]+)?(?:first[\s,:*-]+)?$",
+    re.IGNORECASE,
+)
+_DUAL_WATCHER_RE = re.compile(
+    r"\b(?:dual|both|two)\s+(?:board[- ]+)?watchers?\b"
+    r"|\bprimary(?:\s+board)?\s*(?:watcher\s*)?(?:\+|and|plus|/)\s*"
+    r"(?:the\s+)?(?:independent\s+)?backup\b"
+    r"|\b(?:board[- ]watchers?|watchers?|board_watch\.py(?:[^`;\n]*`)?)\s*"
+    r"(?:\+|and|plus)\s+(?:the\s+)?(?:independent\s+)?backup\s+"
+    r"(?:liveness\s+)?(?:watchers?|watchdog)\b",
     re.IGNORECASE,
 )
 _WATCHER_DEFERRED_RE = re.compile(
-    r"\b(?:not|never|don't|avoid|skip|defer|postpone|later|last|afterwards?|eventually)\b",
+    r"\b(?:not|never|don't|without|avoid|skip|defer|postpone|later|last|after|afterwards?"
+    r"|eventually|if|unless|only\s+when|as\s+needed)\b",
+    re.IGNORECASE,
+)
+_PRIOR_STARTUP_WORK_RE = re.compile(
+    r"(?<![\w-])(?:read|review|load|consult|check|checks)(?![\w-])", re.IGNORECASE,
+)
+_GH_AUTH_SWITCH_RE = re.compile(r"\bgh\s+auth\s+switch\b", re.IGNORECASE)
+_GH_AUTH_SWITCH_PROHIBITION_RE = re.compile(
+    r"\b(?:never|do\s+not|don't|must\s+not|should\s+not|cannot|avoid)\s+"
+    r"(?:(?:run|use|invoke|execute|recommend|running|using)\s+)?"
+    r"(?:(?:the|global|host-global|command)\s+)*[`*\"' ]*$",
+    re.IGNORECASE,
+)
+_GH_AUTH_SWITCH_BANNED_RE = re.compile(
+    r"^[`*\"' ]*(?:(?:is|are)\s+(?:banned|forbidden|prohibited)"
+    r"|(?:is|are)\s+(?:never|not)\s+(?:allowed|permitted)"
+    r"|(?:must|should)\s+not\s+be\s+(?:used|run))\b",
+    re.IGNORECASE,
+)
+_PROHIBITION_LABEL_RE = re.compile(
+    r"\b(?:never\s+(?:use|run)|banned|forbidden|do\s+not|prohibited|avoid)\b",
     re.IGNORECASE,
 )
 _WATCHER_FIRST_PROSE_RE = re.compile(
@@ -299,7 +341,7 @@ def _is_coordinator_agents_md(text: str) -> bool:
 
 
 def _has_watcher_first_guidance(text: str) -> bool:
-    """Return True if `AGENTS.md` puts watcher startup first on cold start."""
+    """Return True if `AGENTS.md` puts dual watcher startup first on cold start."""
     match = _START_HERE_HEADING_RE.search(text)
     if match:
         rest = text[match.end():]
@@ -308,15 +350,72 @@ def _has_watcher_first_guidance(text: str) -> bool:
     else:
         section = text
 
-    step_one = _STEP_ONE_RE.search(section)
-    startup = step_one.group(1) if step_one else section
+    step_one = _FIRST_STARTUP_STEP_RE.search(section)
+    startup = step_one.group("body") if step_one else section
     clauses = re.split(r"[;!?]|\.(?:\s+|$)", " ".join(startup.split()))
-    return any(
-        _WATCHER_START_RE.search(clause)
-        and not _WATCHER_DEFERRED_RE.search(clause)
-        and (step_one is not None or _WATCHER_FIRST_PROSE_RE.search(clause))
-        for clause in clauses
-    )
+    for clause in clauses:
+        start = _WATCHER_START_RE.search(clause)
+        if start:
+            return bool(
+                _WATCHER_ACTION_PREFIX_RE.fullmatch(clause[:start.start()])
+                and _DUAL_WATCHER_RE.search(clause)
+                and not _WATCHER_DEFERRED_RE.search(clause)
+                and (step_one is not None or _WATCHER_FIRST_PROSE_RE.search(clause))
+            )
+        if clause.strip() and (match or step_one or _PRIOR_STARTUP_WORK_RE.search(clause)):
+            return False
+    return False
+
+
+def _gh_auth_switch_lines(text: str) -> list[int]:
+    """Find host-global auth commands unless the occurrence explicitly forbids them."""
+    prohibited_lines: set[int] = set()
+    headings: list[tuple[int, bool]] = []
+    fence = ""
+    for number, line in enumerate(text.splitlines(), 1):
+        delimiter = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if delimiter:
+            marker = delimiter.group(1)
+            if not fence:
+                fence = marker
+            elif (
+                marker[0] == fence[0] and len(marker) >= len(fence)
+                and not line[delimiter.end():].strip()
+            ):
+                fence = ""
+            continue
+        if not fence:
+            heading = re.match(r"^ {0,3}(#{1,6})\s+(.+)", line)
+            if heading:
+                level = len(heading.group(1))
+                while headings and headings[-1][0] >= level:
+                    headings.pop()
+                headings.append((level, bool(_PROHIBITION_LABEL_RE.search(heading.group(2)))))
+            cells = re.split(r"(?<!\\)\|", line)
+            if len(cells) > 1 and any(
+                _PROHIBITION_LABEL_RE.search(cell) and not _GH_AUTH_SWITCH_RE.search(cell)
+                for cell in cells
+            ):
+                prohibited_lines.add(number)
+        if any(prohibited for _, prohibited in headings):
+            prohibited_lines.add(number)
+
+    lines: list[int] = []
+    for clause in re.finditer(r"[^;.!?]+", text):
+        body = clause.group()
+        for command in _GH_AUTH_SWITCH_RE.finditer(body):
+            line = text.count("\n", 0, clause.start() + command.start()) + 1
+            prefix = body[:command.start()]
+            suffix = body[command.end():]
+            if (
+                line in prohibited_lines
+                or _GH_AUTH_SWITCH_PROHIBITION_RE.search(prefix)
+                or _GH_AUTH_SWITCH_BANNED_RE.search(suffix)
+            ):
+                continue
+            if line not in lines:
+                lines.append(line)
+    return lines
 
 
 def _extract_local_markdown_links(text: str) -> list[str]:
@@ -384,14 +483,34 @@ def audit_agents_md(repo_root: Path) -> tuple[int, list[str], list[str]]:
 
     Returns (exit_code, errors, warnings).
     """
+    repo_root = repo_root.resolve()
     agents_path = repo_root / "AGENTS.md"
     if not agents_path.exists():
         return 1, [f"AUDIT_FAIL AGENTS.md not found: {agents_path}"], []
 
-    text = agents_path.read_text(encoding="utf-8")
+    try:
+        text = agents_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return 1, [f"AUDIT_FAIL cannot read AGENTS.md: {exc}"], []
     targets = _extract_local_markdown_links(text)
     errors: list[str] = []
     warnings: list[str] = []
+
+    local_guides = [agents_path, *_iter_linked_agents_files(repo_root, targets)]
+    overlay = repo_root / ".local" / "AGENTS.md"
+    if overlay.is_file():
+        local_guides.append(overlay)
+    for guide in local_guides:
+        try:
+            guide_text = text if guide == agents_path else guide.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"AUDIT_FAIL cannot read local guide {guide}: {exc}")
+            continue
+        for line in _gh_auth_switch_lines(guide_text):
+            warnings.append(
+                f"AUDIT_WARN {guide.relative_to(repo_root)}:{line} recommends banned "
+                "host-global gh auth switch; bind GH_TOKEN per process instead"
+            )
 
     for core_file in WAVE1_CORE_FILES:
         if not _has_common_core_link(targets, core_file):
@@ -405,7 +524,7 @@ def audit_agents_md(repo_root: Path) -> tuple[int, list[str], list[str]]:
         for linked_file in _iter_linked_agents_files(repo_root, targets):
             try:
                 linked_text = linked_file.read_text(encoding="utf-8")
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 continue
             if _has_watcher_start_step(linked_text):
                 has_watcher = True

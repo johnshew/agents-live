@@ -1,13 +1,17 @@
 ---
 type: instructions
 description: Read to understand how the shared Common Pack is structured, vendored, and updated across standalone repositories.
-ms.date: 2026-12-10
+ms.date: 2026-12-11
 ---
 # Shared Common Pack (`.agents/common/`)
 
 This folder holds the **domain-free, content-free** baseline instructions
-shared across our repositories. Every repository keeps its own standalone
-vendored copy so it never depends on another repo at runtime.
+shared across our repositories. Vendored repositories keep their own
+standalone copy so they never depend on another repo at runtime.
+Public/exported repositories may instead use the
+[three privacy layers](instructions-structure.md#5-publicexported-repositories-three-privacy-layers):
+contributor-safe public instructions, tiny user-level machine instructions,
+and a gitignored private overlay routing coordinators to one local clone.
 
 ## Precedence
 
@@ -41,14 +45,17 @@ routed on demand when relevant. Vendor `messaging.md` by default alongside
 `core-principles.md` so its conditional link always resolves; it adds no
 startup token cost. `sync_common.py` fails closed if this companion is
 missing from the manifest or disk, or is placed in a different directory.
+When vendoring `instructions-structure.md`, also vendor `learning-protocol.md`
+so its on-demand link resolves.
 
 | File | Wave | Loading | Scope |
 | --- | --- | --- | --- |
-| [core-principles.md](core-principles.md) | Wave 1 (core) | Always | `MEASURE`, safety-in-tools, lessons -> machinery, Human-Reserved list |
+| [core-principles.md](core-principles.md) | Wave 1 (core) | Always | `MEASURE`, safety-in-tools, lessons -> machinery, Human-Reserved list, Trust & Inform rubric |
 | [decisions.md](decisions.md) | Wave 1 (core) | Always | Decide-yourself vs. ask, decision-prompt format, proportionality test, output freshness |
 | [board.md](board.md) | Wave 1 (core) | Always | Harness-neutral `#419` content-free guard, 3-line ASK protocol, pre-edit notices |
-| [instructions-structure.md](instructions-structure.md) | Wave 1 | On demand | Three-tier instruction structure (common rules, thin `AGENTS.md`, on-demand runbooks/role guides), update rule, precedence, drift guard |
-| [delegation-and-slices.md](delegation-and-slices.md) | Wave 2 (code repos) | On demand | Context-preserving slices, Phase 0 design consensus, cross-family review/fix loop, `VERIFY`, break-decider |
+| [instructions-structure.md](instructions-structure.md) | Wave 1 | On demand | Three-tier loading structure, public/exported privacy layers, update rule, precedence, drift guards |
+| [learning-protocol.md](learning-protocol.md) | Wave 1 companion | On demand | Event-driven retrospectives, four-destination routing, Tier-1 budgets, cold-start findability, runbook and metric ownership |
+| [delegation-and-slices.md](delegation-and-slices.md) | Wave 2 (code repos) | On demand | Context-preserving slices, Phase 0 design consensus, cross-family review/fix loop, Trust & Inform review gate, `VERIFY`, break-decider |
 | [metrics-and-loops.md](metrics-and-loops.md) | Wave 2 | On demand | Post-ship `MEASURE`, veto tracking, build/test speed, watcher liveness |
 | [watchers.md](watchers.md) | Wave 2 | On demand | Watcher contract: deterministic, silent, self-sustaining, tick plus watchdog; `board_watch.py` exit codes |
 | [harness-copilot.md](harness-copilot.md) | Harness | On demand | Copilot CLI / VS Code mechanisms only |
@@ -77,8 +84,9 @@ Shared deterministic tools shipped alongside Wave 1: `board_watch.py`,
 
 ### 1. Automatic tracking (zero LLM tokens)
 
-Hook `sync_common.py` into the repository's periodic check (such as
-`tools/heartbeat.py --manifest` or a daily/session-start check):
+Hook `sync_common.py` into the repository's periodic check.
+`tools/heartbeat.py --manifest` is an upstream-specific example; vendored
+repositories should run the standalone command below (for example at session start):
 
 ```bash
 python .agents/tools/sync_common.py --manifest .agents/common/UPSTREAM.json
