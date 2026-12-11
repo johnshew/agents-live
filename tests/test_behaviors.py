@@ -89,7 +89,6 @@ _PREVIOUS_INSTALL_ROOT: str | None = None
 _PREVIOUS_CONFIG_HOME: str | None = None
 
 
-@unittest.skipUnless(os.name == "nt", "Windows bootstrap")
 class TestRecoverySupervisor(unittest.TestCase):
     """Recovery stays local when healthy and notifies once per outage."""
 
@@ -387,6 +386,7 @@ class TestRecoverySupervisor(unittest.TestCase):
             mutation.assert_not_called()
 
 
+@unittest.skipUnless(os.name == "nt", "Windows bootstrap")
 class TestWindowsBootstrap(unittest.TestCase):
     def test_fresh_uv_and_empty_inventory_complete_in_supported_shells(self):
         compiler = shutil.which("powershell")
