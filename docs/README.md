@@ -1,7 +1,7 @@
 ---
 title: Agents Live Repository Documentation
 description: Index of current architecture, decisions, platform guides, and backlog
-ms.date: 2026-09-19
+ms.date: 2026-12-11
 ms.topic: overview
 ---
 
@@ -57,6 +57,8 @@ this directory is installed by `agents-live init` or `upgrade`.
 - [processor-contract.md](processor-contract.md) - why the processor contract
   is shaped the way it is, and which alternatives were rejected. The contract
   itself is specified in the skill payload.
+- [proposals/2026-12-11-runtime-component-updates.md](proposals/2026-12-11-runtime-component-updates.md) -
+  proposed idle-only runtime and provider CLI update maintenance.
 - [dashboard/dashboard-product-requirements.md](dashboard/dashboard-product-requirements.md) -
   durable dashboard product direction and experience contract.
 - [dashboard/dashboard-requirements.md](dashboard/dashboard-requirements.md) -
