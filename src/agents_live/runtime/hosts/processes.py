@@ -1,7 +1,9 @@
 """Subprocess and detached-process host capabilities."""
 from __future__ import annotations
 
+import ntpath
 import os
+import re
 import shlex
 import subprocess
 import threading
@@ -50,16 +52,13 @@ def watchers_on_host(
     found: list[tuple[int, str, str | None]] = []
     for pid, command in system.process_command_lines():
         args = system.split_command_line(command)
-        command_index = next((
-            index for index, argument in enumerate(args)
-            if "activate.py" in argument or Path(argument).stem == "agents-live"
-        ), None)
-        if command_index is None:
+        invocation = _cli_argv(args)
+        if not invocation:
             continue
         if under is not None and not any(
             within(argument, under) for argument in args):
             continue
-        name = _watcher_name(args[command_index + 1:])
+        name = _watcher_name(invocation[1:])
         if not name:
             continue
         project = next(
@@ -72,6 +71,23 @@ def watchers_on_host(
         )
         found.append((pid, name, project))
     return found
+
+
+def _cli_argv(argv: Sequence[str]) -> Sequence[str]:
+    """Strip a Python launcher without searching inside unrelated commands."""
+    if not argv:
+        return ()
+    command = ntpath.basename(argv[0]).casefold()
+    if re.fullmatch(r"pythonw?(?:\d+(?:\.\d+)*)?(?:\.exe)?", command):
+        argv = argv[1:]
+        if tuple(argv[:2]) == ("-m", "agents_live.cli"):
+            return argv[1:]
+        if not argv:
+            return ()
+        command = ntpath.basename(argv[0]).casefold()
+    if command in {"agents-live", "agents-live.exe", "cli.py", "activate.py"}:
+        return argv
+    return ()
 
 
 def _watcher_name(args: Sequence[str]) -> str | None:
@@ -375,6 +391,7 @@ def _shell_processor_argv(argv: Sequence[str]) -> tuple[str, ...]:
 
 def _markers(argv: Sequence[str]) -> dict[str, str] | None:
     from .. import artifacts
+    argv = _cli_argv(argv)
     metadata = artifacts.from_argv(argv)
     if metadata is None or _watcher_name(argv[1:]) is None:
         return None

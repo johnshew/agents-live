@@ -1,7 +1,7 @@
 ---
 title: Architecture
 description: Runtime, agent, dispatch, state, and observability seams
-ms.date: 2026-11-26
+ms.date: 2026-12-11
 ms.topic: concept-article
 ---
 
@@ -25,7 +25,11 @@ adapter with a staged, verified Windows-side liveness task.
 
 One `converge(desired)` operation renders the complete subscription set,
 compares it with structured owned artifacts and watcher process markers, and
-repairs drift. `health()` is the read-side operation. Version activation
+repairs drift. `health()` is the read-side operation. Process inventory recognizes
+direct console scripts, Python shebang invocations, and Python module or CLI
+script invocations before checking the watch-loop route and structured metadata.
+Ordinary `run` commands and unrelated Python scripts are not watcher evidence.
+Version activation
 temporarily withdraws triggers and stops idle watchers before selecting a runtime;
 the selected runtime then uses normal convergence to restore started intent.
 An interprocess launch gate coordinates activation, lifecycle convergence, and

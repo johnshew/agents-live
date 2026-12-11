@@ -26,7 +26,7 @@ from ..values import (
     Subscription,
 )
 from .posix import _address
-from .processes import LocalChildRunner, process_generation, _watcher_name
+from .processes import LocalChildRunner, process_generation, _cli_argv, _watcher_name
 from . import task_scheduler as wintasks
 from . import windows_watch as winwatch
 
@@ -345,12 +345,7 @@ def _trigger_fingerprint(action: str, trigger: str | None) -> str:
 
 
 def _process_markers(argv: Sequence[str]) -> dict[str, str] | None:
-    if (
-        len(argv) > 1
-        and ntpath.basename(argv[0]).casefold() in {"python.exe", "pythonw.exe"}
-        and ntpath.basename(argv[1]).casefold() == "agents-live.exe"
-    ):
-        argv = argv[1:]
+    argv = _cli_argv(argv)
     metadata = artifacts.from_argv(argv)
     if metadata is None or _watcher_name(argv[1:]) is None:
         return None
