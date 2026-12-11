@@ -29,9 +29,9 @@ Design:
     ``--role`` never silently hides another coordinator's posts.
   - ``--only-to NAME`` (repeatable) reports a non-self post only when its first
     line has a ``(TO: ...)`` group naming ALL or one of the NAMEs (including
-    ``CC:`` / ``FYI:`` tokens), has `` ASK `` as post type, or has no ``(TO:``
-    group at all. Bare ``<role>`` matches both bare ``<role>`` and
-    host-qualified ``<role>@<host>``; host-qualified
+    ``CC:`` / ``FYI:`` tokens), or has no ``(TO:`` group at all. Addressed
+    ``ASK`` posts follow the same routing rules. Bare ``<role>`` matches both
+    bare ``<role>`` and host-qualified ``<role>@<host>``; host-qualified
     ``<role>@<host>`` matches that exact host-qualified address and bare
     ``<role>`` (ignoring posts addressed only to a different host). Filtered
     posts still advance the watermark.
@@ -216,8 +216,6 @@ def passes_addressee_filter(first_line: str, only_to: tuple[str, ...]) -> bool:
     routing_block = _header_routing_block(first_line)
     if routing_block is None:
         return True  # unaddressed posts still wake
-    if _header_post_type(first_line) == "ASK":
-        return True
     wanted = {n.strip("` ").lower() for n in only_to if n.strip("` ")}
     names: set[str] = set()
     for raw_clause in routing_block.split(";"):
@@ -976,8 +974,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="append",
         dest="only_to",
         default=None,
-        help="Report non-self posts only if addressed (TO: ...) to ALL or NAME, ASK, "
-        "or unaddressed (repeatable).",
+        help="Report non-self posts (including ASK) only if the (TO: ...) block "
+        "names ALL or NAME via TO/CC/FYI, or if unaddressed (repeatable).",
     )
     parser.add_argument("--interval", type=int, default=60)
     parser.add_argument("--max-seconds", type=int, default=3600)

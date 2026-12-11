@@ -1058,11 +1058,41 @@ class EditAndFilterTests(unittest.TestCase):
         self.assertTrue(f("[a @ b] POST (TO: `WC`) x", names))
         self.assertTrue(f("[a @ b] POST (TO: knav and wc) x", names))
         self.assertTrue(f("[a @ b] POST (TO: knav; wc) x", names))
-        self.assertTrue(f("[a @ b] ASK (TO: knav) x", names))
+        self.assertFalse(f("[a @ b] ASK (TO: knav) x", names))
         self.assertTrue(f("[a @ b] no addressee here", names))
         self.assertFalse(f("[a @ b] POST (TO: knav) x", names))
         self.assertFalse(f("[a @ b] POST (TO: knav, cos/life) x", names))
         self.assertTrue(f("[a @ b] POST (TO: knav) x", ()))
+        self.assertTrue(f("[a @ b] ASK (TO: unknown-role) x", ()))
+
+    def test_only_to_ask_routing(self) -> None:
+        target = "johnshew-notes@host-bce24f2e"
+        for routing, wakes in (
+            (" (TO: life@host-bce24f2e)", False),
+            (f" (TO: {target})", True),
+            (f" (TO: life@host-bce24f2e; CC: {target})", True),
+            (f" (TO: life@host-bce24f2e; FYI: {target})", True),
+            (" (TO: johnshew-notes@host-other)", False),
+            (" (TO: ALL)", True),
+            ("", True),
+        ):
+            with self.subTest(routing=routing), tempfile.TemporaryDirectory() as tmp:
+                sp = Path(tmp) / "state.json"
+                bw.save_state(sp, {"last_comment_id": 12, "since": "2026-12-05T13:10:00Z"})
+                rc, out = _poll(
+                    sp,
+                    [_c(13, f"[a @ b] ASK a-1{routing}: please review",
+                        created="2026-12-05T13:15:00Z")],
+                    only_to=(target,),
+                )
+                if wakes:
+                    self.assertEqual(rc, 1)
+                    self.assertTrue(out.startswith("BOARD 13 "))
+                else:
+                    self.assertEqual((rc, out), (0, ""))
+                saved = json.loads(sp.read_text(encoding="utf-8"))
+                self.assertEqual(saved["last_comment_id"], 13)
+                self.assertEqual(saved["since"], "2026-12-05T13:15:00Z")
 
     def test_only_to_host_qualified_and_cc_fyi(self) -> None:
         f = bw.passes_addressee_filter
@@ -1141,11 +1171,9 @@ class EditAndFilterTests(unittest.TestCase):
             f("[a @ b] STATUS a-1: summary mentions (TO: other)", target)
         )
 
-    def test_only_to_post_type_from_header_and_ignores_re_labels(self) -> None:
+    def test_only_to_ignores_post_type_and_re_labels(self) -> None:
         f = bw.passes_addressee_filter
-        # Header ASK still wakes even when addressed to another role.
-        self.assertTrue(f("[a @ b] ASK a-1 (TO: other): please review", ("knav-coord",)))
-        # Summary-only ASK in STATUS/INFO posts must NOT trigger ASK matching.
+        self.assertFalse(f("[a @ b] ASK a-1 (TO: other): please review", ("knav-coord",)))
         self.assertFalse(
             f("[a @ b] STATUS a-1 (TO: other): answered ASK cos-75", ("knav-coord",))
         )

@@ -32,6 +32,15 @@ rule/runbook, or developer correction. Do not schedule busywork sweeps.
 
 ## Capture the smallest durable fix
 
+- **Capture expansively:** Log key learnings generously in the appropriate
+  owning repository's learning log or knowledge base to preserve experience.
+- **Update instructions conservatively:** A captured learning is not
+  automatically an instruction update. Keep a high bar: core instructions
+  focus on goals, inviolables, and principles; procedures belong in optional
+  runbooks.
+- **Discover on demand:** Keep upfront reading minimal; use lean routing
+  pointers to find the specific runbook or learning record only when working
+  on that kind of task.
 - **Repo-backed portability over harness memory:** Put durable learning in
   the owning Git repository, not agent-tool memory; follow the
   [portability principle](instructions-structure.md#repo-backed-portability-over-harness-memory)

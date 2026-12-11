@@ -32,6 +32,7 @@ ms.date: 2026-12-11
 - **Prefer deterministic scripts:** For repeatable behavior, strongly prefer
   low-cost, testable, monitorable, debuggable code over rigid agent prose steps.
 - **Quiet when nominal:** Healthy helpers stay quiet; surface only actionable changes, anomalies, or stalls.
+- **Local-first testing & lean CI:** Run tests and linters locally before pushing and keep private-repo GitHub Actions minimal ([lean CI runbook](lean-ci-runbook.md)).
 
 ## 4. Standardized Human-Reserved List
 

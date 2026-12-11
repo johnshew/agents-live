@@ -1,24 +1,24 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "e86a2f4e0c65902ff36cc1dc5ece2791f0da429e",
-  "synced_at_utc": "2026-12-11T13:32:11Z",
+  "synced_sha": "93a9d83dd08a6d8774951ed6049f1ac9ba55abca",
+  "synced_at_utc": "2026-12-11T18:29:44Z",
   "wave": 1,
   "files": {
     "common/README.md": {
       "local_path": ".agents/common/README.md",
-      "sha256": "1af9267c0603ac116391c10b9ead0d223a23380b5f60214da087d77d2e88342f"
+      "sha256": "dff6e2d9519e76c78c3a6f0ae380130639757f8ebbe4b69e42f27bf327595ebf"
     },
     "common/core-principles.md": {
       "local_path": ".agents/common/core-principles.md",
-      "sha256": "fe71cbbc9ce819f94f6c5d1007fa6f0fe961b2b27378d1e2309e88330e4c7e05"
+      "sha256": "3b4de4352f84e54bcc33e95203bbbe42c4a8b415b6023da5516dd82c42b96883"
     },
     "common/decisions.md": {
       "local_path": ".agents/common/decisions.md",
-      "sha256": "2f835099d9162ba1b02ff625113ec99b061bb422eb50af2d327d241e6dad1268"
+      "sha256": "dc0eefc0ce07bd8a2f28974f01be3cc5114b2fef76e253e500fa4a49e67858b3"
     },
     "common/board.md": {
       "local_path": ".agents/common/board.md",
-      "sha256": "ccb6db09de1c3364ebe62d9a8a37105a82c8729b8904b210176ee7d2d2663526"
+      "sha256": "9e6cc77a84234819e5e46c3d819c4225c329a0caa86393113331658a148839d0"
     },
     "common/delegation-and-slices.md": {
       "local_path": ".agents/common/delegation-and-slices.md",
@@ -34,11 +34,11 @@
     },
     "common/harness-copilot.md": {
       "local_path": ".agents/common/harness-copilot.md",
-      "sha256": "326e4f8db13492798e1b740386aca968966efc8cd7a6bfd206d1fd3e7d1e5e0e"
+      "sha256": "ee041c00c9c158ced6bfc1bdfe3dd4b7733f464b1018c88fb52640e838179155"
     },
     "common/harness-claude-code.md": {
       "local_path": ".agents/common/harness-claude-code.md",
-      "sha256": "a28f4bb1975555612c189fc11c7f8efc3192ceb84aa64eb851768b012b53de2d"
+      "sha256": "8fcc533226a4db7bbc7add123ea07b38eaaa96f086f59735ef3817a82c595bd3"
     },
     "common/sources.md": {
       "local_path": ".agents/common/sources.md",
@@ -50,7 +50,7 @@
     },
     "tools/board_watch.py": {
       "local_path": ".agents/tools/board_watch.py",
-      "sha256": "fe0c1b997bf88270c2f0d3ee614d4916cb7b57a589a05743da7031423389031a"
+      "sha256": "21205ed75503c10d0d1bfd292e9b3f9098f93d932c75f9e81631adce7929a341"
     },
     "tools/board_post_check.py": {
       "local_path": ".agents/tools/board_post_check.py",
@@ -58,7 +58,7 @@
     },
     "tools/sync_common.py": {
       "local_path": ".agents/tools/sync_common.py",
-      "sha256": "97be3bdc0446f9281dd2572c8a463b170625f74eb3324ac1ab246b65b4d6c2f9"
+      "sha256": "d9d0140b233380b5821d9b2affe4bc442c25187fb012e4159f8001e79506c993"
     },
     "tools/heartbeat.py": {
       "local_path": ".agents/tools/heartbeat.py",
@@ -66,7 +66,7 @@
     },
     "tools/test_board_watch.py": {
       "local_path": ".agents/tools/test_board_watch.py",
-      "sha256": "9fe7298812feb1cbc8a25f97a5d32501873a8b1b771ceb637fba3be784d9b095"
+      "sha256": "0bb505bf1e641aafb024cdfa3c251e97e92dec3539ded387bb289460d10167fb"
     },
     "tools/test_board_post_check.py": {
       "local_path": ".agents/tools/test_board_post_check.py",
@@ -74,7 +74,7 @@
     },
     "tools/test_sync_common.py": {
       "local_path": ".agents/tools/test_sync_common.py",
-      "sha256": "6110a9df215f968ac9846dd07ecf6df27b8e40cd9845a790339a66e36dd1569b"
+      "sha256": "e1077e76318a8f211af3f79d1c29d1297649310bb7151aa2a2e24861a5210591"
     },
     "tools/test_heartbeat.py": {
       "local_path": ".agents/tools/test_heartbeat.py",
@@ -86,7 +86,15 @@
     },
     "common/learning-protocol.md": {
       "local_path": ".agents/common/learning-protocol.md",
-      "sha256": "39367e29ca3b6cfc9f7b5629efc4af35015d8ac31e67cafad8fec72671690624"
+      "sha256": "a555852cdba7f3fc9f0722992979e2d3b3556f8a0137e2d66af80e445cb062a6"
+    },
+    "common/gh-oauth-runbook.md": {
+      "local_path": ".agents/common/gh-oauth-runbook.md",
+      "sha256": "3be32c4793855b8c446f0d0cad55262d3af4d782a0698b132e6c0ebbd6e70158"
+    },
+    "common/lean-ci-runbook.md": {
+      "local_path": ".agents/common/lean-ci-runbook.md",
+      "sha256": "4afa81ee40ecbc1b76a73f6c24d36c913aac5e9b5da1039463343a7dd2dcd647"
     }
   }
 }

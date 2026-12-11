@@ -288,3 +288,13 @@ synced folder, then brief the worker to operate only there. If a failed
 attempt leaves a locked worktree under `.claude/worktrees/`, its owner must
 list and inspect it before unlocking and removing it through Git; never
 delete it by hand.
+
+## 5. Opening finished investigation documents
+
+- After completing a developer-requested investigation or proposal document
+  (see [decisions.md](decisions.md#1-research-first-then-apply-the-3-part-test)),
+  open it in VS Code for review without waiting to be asked:
+
+  ```bash
+  code <path>
+  ```

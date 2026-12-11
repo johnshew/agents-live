@@ -61,6 +61,8 @@ so its on-demand link resolves.
 | [harness-copilot.md](harness-copilot.md) | Harness | On demand | Copilot CLI / VS Code mechanisms only |
 | [harness-claude-code.md](harness-claude-code.md) | Harness | On demand | Claude Code mechanisms only |
 | [sources.md](sources.md) | Optional | On demand | Markdown Sources format and local checker |
+| [gh-oauth-runbook.md](gh-oauth-runbook.md) | Optional | On demand | Headless `gh` OAuth scope refresh and shared-host-safe inactive-account login |
+| [lean-ci-runbook.md](lean-ci-runbook.md) | Optional | On demand | Local-first testing and lean GitHub Actions CI checklist |
 | [messaging.md](messaging.md) | Wave 1 companion (default) | On demand | Outbound Mail, Teams messages, and calendar invitations, including event creation, changes, and cancellations; approval, fidelity, OOF checks, framing, formatting, and draft rules |
 | [UPSTREAM.json](UPSTREAM.json) | Manifest | Tool-only | Upstream repo, synced commit SHA, repo-relative paths, per-file SHA-256 hashes |
 
