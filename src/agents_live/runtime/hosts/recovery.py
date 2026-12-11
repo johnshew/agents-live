@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
-from pathlib import Path
+from hashlib import sha256
+from pathlib import Path, PureWindowsPath
 
 from . import system
 from .hidden import CREATE_NO_WINDOW
@@ -14,6 +17,10 @@ from .hidden import CREATE_NO_WINDOW
 
 def supported() -> bool:
     return sys.platform == "win32"
+
+
+def host_tag() -> str:
+    return "host-" + sha256(socket.gethostname().strip().lower().encode("utf-8")).hexdigest()[:8]
 
 
 def run_hidden(argv: list[str], **kwargs) -> subprocess.CompletedProcess:
@@ -58,8 +65,15 @@ def reopen(repo: dict, command: str) -> None:
             installation = executable.parent.parent
             image = installation / (
                 "Code - Insiders.exe" if executable.stem.lower() == "code-insiders" else "Code.exe")
-            script = installation / "resources" / "app" / "out" / "cli.js"
-            if not image.is_file() or not script.is_file():
+            candidates = []
+            shim = executable.read_text(encoding="utf-8-sig")
+            for match in re.finditer(r'"%~dp0([^"\r\n]*cli\.js)"', shim, re.IGNORECASE):
+                candidate = executable.parent.joinpath(*PureWindowsPath(match.group(1)).parts).resolve()
+                if candidate.is_relative_to(installation.resolve()):
+                    candidates.append(candidate)
+            candidates.append(installation / "resources" / "app" / "out" / "cli.js")
+            script = next((candidate for candidate in candidates if candidate.is_file()), None)
+            if not image.is_file() or script is None:
                 raise OSError("vscode_command batch shim has no native VS Code CLI; configure its executable")
             env["ELECTRON_RUN_AS_NODE"] = "1"
             argv = [str(image), str(script), *argv[1:]]

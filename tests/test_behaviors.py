@@ -134,7 +134,9 @@ class TestRecoverySupervisor(unittest.TestCase):
         self.assertEqual("", output.getvalue() + error.getvalue())
         for action in (plugins, toast, board, reopen):
             action.assert_not_called()
-        self.assertFalse((self.root / "state").exists())
+        recorded = self.supervisor.load_state()
+        self.assertEqual({}, recorded["incidents"])
+        self.assertTrue(recorded["last_run"]["ok"])
 
     def test_outage_deduplication_recovery_and_new_incident(self) -> None:
         self.stale()
@@ -146,24 +148,36 @@ class TestRecoverySupervisor(unittest.TestCase):
             first = self.supervisor.check(self.config, now=self.now)
             self.assertFalse(first["healthy"])
             self.assertFalse(first["errors"])
+            self.assertEqual([], first["actions"])
+            for action in (toast, board, reopen):
+                action.assert_not_called()
+            later = self.now + timedelta(seconds=600)
+            self.supervisor.check(self.config, now=later)
             toast.assert_called_once_with(["project", "other"])
-            board.assert_called_once_with(self.config["board"], 2)
+            board.assert_called_once()
+            self.assertIn("2 local coordinator(s)", board.call_args.args[1])
             self.assertEqual(2, reopen.call_count)
             recorded = self.supervisor.load_state()
-            self.assertEqual(self.now.isoformat(), recorded["project"]["reopened_utc"])
-            self.assertEqual([], self.supervisor.check(self.config, now=self.now)["actions"])
+            self.assertEqual(later.isoformat(), recorded["incidents"]["project"]["reopened_utc"])
+            self.assertNotIn("reopened_boot_id", recorded["incidents"]["project"])
+            self.assertEqual(1, recorded["board_seq"])
+            session = recorded["session_tag"]
+            self.assertEqual([], self.supervisor.check(self.config, now=later)["actions"])
             self.assertEqual(1, toast.call_count)
             self.assertEqual(1, board.call_count)
             self.assertEqual(2, reopen.call_count)
             self.checker.write_text("raise SystemExit(0)\n", encoding="utf-8")
-            self.assertTrue(self.supervisor.check(self.config, now=self.now)["healthy"])
-            self.assertEqual({}, self.supervisor.load_state())
+            self.assertTrue(self.supervisor.check(self.config, now=later)["healthy"])
+            self.assertEqual({}, self.supervisor.load_state()["incidents"])
             self.assertEqual(1, toast.call_count)
             self.stale()
-            self.supervisor.check(self.config, now=self.now)
+            self.supervisor.check(self.config, now=later)
+            self.supervisor.check(self.config, now=later + timedelta(seconds=600))
             self.assertEqual(2, toast.call_count)
             self.assertEqual(2, board.call_count)
             self.assertEqual(4, reopen.call_count)
+            self.assertEqual(2, self.supervisor.load_state()["board_seq"])
+            self.assertEqual(session, self.supervisor.load_state()["session_tag"])
 
     def test_missing_state_grace_period_and_dry_run_never_persist(self) -> None:
         self.stale("STALE board_watch: state missing")
@@ -182,28 +196,57 @@ class TestRecoverySupervisor(unittest.TestCase):
             for action in (toast, board, reopen):
                 action.assert_called_once()
 
+    def test_old_heartbeat_requires_two_stale_passes_and_observed_grace(self) -> None:
+        self.stale("STALE board_watch: age=28800s limit=600s")
+        with mock.patch.object(self.supervisor, "_toast") as toast, \
+             mock.patch.object(self.supervisor, "_board_notice") as board, \
+             mock.patch.object(self.supervisor, "_reopen") as reopen:
+            for seconds in (0, 60, 599):
+                result = self.supervisor.check(
+                    self.config, now=self.now + timedelta(seconds=seconds))
+                self.assertEqual([], result["actions"])
+                for effect in (toast, board, reopen):
+                    effect.assert_not_called()
+            self.supervisor.check(self.config, now=self.now + timedelta(seconds=600))
+            for effect in (toast, board, reopen):
+                effect.assert_called_once()
+
+    def test_recovery_after_wake_clears_grace_without_notifications(self) -> None:
+        self.stale("STALE board_watch: age=28800s limit=600s")
+        with mock.patch.object(self.supervisor, "_toast") as toast, \
+             mock.patch.object(self.supervisor, "_board_notice") as board, \
+             mock.patch.object(self.supervisor, "_reopen") as reopen:
+            self.supervisor.check(self.config, now=self.now)
+            self.checker.write_text("raise SystemExit(0)\n", encoding="utf-8")
+            self.supervisor.check(self.config, now=self.now + timedelta(seconds=60))
+            self.assertEqual({}, self.supervisor.load_state()["incidents"])
+            for effect in (toast, board, reopen):
+                effect.assert_not_called()
+
     def test_dry_run_new_outage_does_not_create_state_or_launch(self) -> None:
         self.stale()
         with mock.patch.object(self.supervisor, "_toast") as toast, \
              mock.patch.object(self.supervisor, "_board_notice") as board, \
              mock.patch.object(self.supervisor, "_reopen") as reopen:
             result = self.supervisor.check(self.config, dry_run=True, now=self.now)
-            self.assertEqual(3, len(result["actions"]))
+            self.assertEqual([], result["actions"])
             self.assertFalse((self.root / "state").exists())
             for action in (toast, board, reopen):
                 action.assert_not_called()
 
     def test_failed_notification_is_reported_and_retried_without_reopening(self) -> None:
         self.stale()
+        self.supervisor.check(self.config, now=self.now)
+        later = self.now + timedelta(seconds=600)
         with mock.patch.object(self.supervisor, "_toast", side_effect=OSError("unavailable")), \
              mock.patch.object(self.supervisor, "_board_notice") as board, \
              mock.patch.object(self.supervisor, "_reopen") as reopen:
-            result = self.supervisor.check(self.config, now=self.now)
+            result = self.supervisor.check(self.config, now=later)
             self.assertIn("toast notification failed", result["errors"][0])
-            self.assertIsNone(self.supervisor.load_state()["project"]["notified_toast_utc"])
-            self.assertIsNotNone(self.supervisor.load_state()["project"]["notified_board_utc"])
+            self.assertIsNone(self.supervisor.load_state()["incidents"]["project"]["notified_toast_utc"])
+            self.assertIsNotNone(self.supervisor.load_state()["incidents"]["project"]["notified_board_utc"])
             with mock.patch.object(self.supervisor, "_toast") as retry:
-                self.supervisor.check(self.config, now=self.now)
+                self.supervisor.check(self.config, now=later)
                 retry.assert_called_once()
             board.assert_called_once()
             reopen.assert_called_once()
@@ -245,17 +288,24 @@ class TestRecoverySupervisor(unittest.TestCase):
             output = "test-token\n" if argv[1] == "auth" else "test-account\n"
             return subprocess.CompletedProcess(argv, 0, output, "")
 
-        board = {**self.config["board"], "gh_user": "test-account"}
+        board = {**self.config["board"], "gh_user": "test-account", "cc": ["coach"]}
+        data = self.supervisor.load_state()
+        data["board_seq"] = 1
+        body = self.supervisor.build_board_notice(board, self.config["repos"], data)
+        rules = runpy.run_path(str(REPOSITORY / ".agents" / "tools" / "board_post_check.py"))
+        self.assertEqual([], rules["check_post"](body, require_session=True))
+        self.assertEqual(("supervisor", 1), rules["extract_label"](body))
+        self.assertIn(f"(TO: project@{board['host_tag']}, cos; CC: coach)", body)
         with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "inherited", "GH_TOKEN": "wrong"}), \
              mock.patch.object(self.supervisor, "_run", side_effect=gh):
-            self.supervisor._board_notice(board, 2)
+            self.supervisor._board_notice(board, body)
             self.assertEqual("wrong", os.environ["GH_TOKEN"])
         self.assertIsNone(calls[0][1]["env"].get("GH_TOKEN"))
         self.assertIsNone(calls[-1][1]["env"].get("GITHUB_TOKEN"))
         self.assertEqual("test-token", calls[-1][1]["env"]["GH_TOKEN"])
         self.assertEqual(
             ["gh", "api", "repos/owner/project/issues/1/comments", "-X", "POST", "-f",
-             "body=[supervisor] STATUS: Recovery attention needed for 2 local coordinator(s)."],
+             f"body={body}"],
             calls[-1][0])
 
     def test_cli_help_check_status_and_error_envelopes(self) -> None:
@@ -302,6 +352,55 @@ class TestRecoverySupervisor(unittest.TestCase):
             self.assertIn("project &amp; &lt;other&gt;", command[-1])
             self.supervisor._reopen(self.config["repos"][0], "code")
             self.assertEqual(["code", str(self.root)], spawn.call_args.args[0])
+
+    def test_status_surfaces_config_errors_and_records_failed_check(self) -> None:
+        from agents_live.cli.main import main
+
+        self.config_file.write_text("desktop_toast = 'invalid'\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(1, main([
+                "supervisor", "check", "--config", str(self.config_file), "--json"]))
+        for json_mode in (False, True):
+            with self.subTest(json_mode=json_mode), \
+                 mock.patch("agents_live.cli.commands.supervisor.task_scheduler.query_supervisor",
+                            return_value=None), \
+                 contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(1, main([
+                    "supervisor", "status", "--config", str(self.config_file),
+                    *(["--json"] if json_mode else [])]))
+                self.assertIn("configuration unreadable", output.getvalue())
+                if json_mode:
+                    result = json.loads(output.getvalue())
+                    self.assertFalse(result["last_run"]["ok"])
+                    self.assertIn("desktop_toast", result["last_run"]["error"])
+                    self.assertIsNotNone(result["last_run"]["timestamp_utc"])
+
+    def test_status_preserves_corrupt_state_and_surfaces_last_run_failure(self) -> None:
+        from agents_live.cli.main import main
+
+        valid_state = self.supervisor.load_state()
+        path = self.supervisor.state_path()
+        path.parent.mkdir(parents=True)
+        path.write_text("{", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(1, main([
+                "supervisor", "check", "--config", str(self.config_file), "--json"]))
+        self.assertEqual("{", path.read_text(encoding="utf-8"))
+        for json_mode in (False, True):
+            with self.subTest(json_mode=json_mode), \
+                 mock.patch("agents_live.cli.commands.supervisor.task_scheduler.query_supervisor",
+                            return_value=None), \
+                 contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(1, main([
+                    "supervisor", "status", "--config", str(self.config_file),
+                    *(["--json"] if json_mode else [])]))
+                self.assertIn("incident state unreadable", output.getvalue())
+                if json_mode:
+                    self.assertFalse(json.loads(output.getvalue())["last_run"]["ok"])
+        path.write_text(json.dumps(valid_state), encoding="utf-8")
+        self.supervisor.check(self.config)
+        self.assertFalse(path.with_suffix(".last-run.json").exists())
+        self.assertTrue(self.supervisor.status(self.config_file)["ok"])
 
     def test_windows_code_batch_shim_uses_native_cli_without_shell_reparsing(self) -> None:
         from agents_live.runtime.hosts import recovery as recovery_host
@@ -352,6 +451,31 @@ class TestRecoverySupervisor(unittest.TestCase):
                 with self.assertRaisesRegex(scheduler.TaskError, "readback differs"):
                     scheduler.install_supervisor(self.config_file)
 
+    def test_versioned_windows_code_shim_prefers_its_selected_cli(self) -> None:
+        from agents_live.runtime.hosts import recovery as recovery_host
+
+        installation = self.root / "editor"
+        shim = installation / "bin" / "code.cmd"
+        shim.parent.mkdir(parents=True)
+        shim.write_text(
+            '@echo off\n"%~dp0..\\Code.exe" '
+            '"%~dp0..\\build42\\resources\\app\\out\\cli.js" %*\n', encoding="utf-8")
+        image = installation / "Code.exe"
+        image.touch()
+        selected = installation / "build42" / "resources" / "app" / "out" / "cli.js"
+        selected.parent.mkdir(parents=True)
+        selected.touch()
+        legacy = installation / "resources" / "app" / "out" / "cli.js"
+        legacy.parent.mkdir(parents=True)
+        legacy.touch()
+        with mock.patch.object(recovery_host, "supported", return_value=True), \
+             mock.patch.object(recovery_host.shutil, "which", return_value=str(shim)), \
+             mock.patch.object(recovery_host.system, "spawn_detached") as spawn:
+            self.supervisor._reopen(self.config["repos"][0], "code")
+            self.assertEqual(
+                [str(image), str(selected), str(self.root)], spawn.call_args.args[0])
+            self.assertEqual("1", spawn.call_args.kwargs["env"]["ELECTRON_RUN_AS_NODE"])
+
     def test_supervisor_task_roundtrip_and_ownership_guard(self) -> None:
         from agents_live.runtime.hosts import task_scheduler as scheduler
 
@@ -377,6 +501,13 @@ class TestRecoverySupervisor(unittest.TestCase):
         self.assertIn("EventTrigger", document)
         self.assertIn("LogonTrigger", document)
         self.assertIn("TimeTrigger", document)
+        self.assertEqual(2, document.count("<Delay>PT2M</Delay>"))
+        self.assertIn("EventID=1", document)
+        self.assertIn("EventID=507", document)
+        self.assertIn("Microsoft-Windows-Kernel-Power", document)
+        self.assertNotEqual(
+            scheduler._definition_signature(document),
+            scheduler._definition_signature(document.replace("<Delay>PT2M</Delay>", "")))
         self.assertTrue(scheduler._supervisor_owned(document))
         with mock.patch.object(scheduler.sys, "platform", "win32"), \
              mock.patch.object(scheduler, "read_definition", return_value="<Task/>"), \

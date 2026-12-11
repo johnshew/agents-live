@@ -520,6 +520,8 @@ def _append_trigger(parent: ET.Element, trigger: dict[str, object],
         element = _child(parent, "EventTrigger")
         _child(element, "Enabled", "true")
         _child(element, "Subscription", str(trigger["subscription"]))
+        if trigger.get("delay"):
+            _child(element, "Delay", str(trigger["delay"]))
         return
     if trigger["kind"] == "time":
         element = _child(parent, "TimeTrigger")
@@ -536,6 +538,8 @@ def _append_trigger(parent: ET.Element, trigger: dict[str, object],
         # session is what it actually needs (docs/windows-support.md).
         element = _child(parent, "LogonTrigger")
         _child(element, "Enabled", "true")
+        if trigger.get("delay"):
+            _child(element, "Delay", str(trigger["delay"]))
         _child(element, "UserId", user_id)
         return
 
@@ -851,12 +855,13 @@ def trigger_signature(schedules: Sequence[str]) -> list[tuple]:
 
 def _signature_of(trigger: dict[str, object]) -> tuple:
     kind = trigger["kind"]
+    delay = ("delay", _interval_minutes(str(trigger["delay"]))) if trigger.get("delay") else ()
     if kind == "event":
-        return ("event", str(trigger["subscription"]))
+        return ("event", str(trigger["subscription"]), *delay)
     if kind == "time":
         return ("time", _interval_minutes(str(trigger["interval"])), 0)
     if kind == "boot":
-        return ("logon",)
+        return ("logon", *delay)
     rep_interval = trigger.get("interval_minutes")
     rep_duration = trigger.get("duration_minutes")
     rep_part = (int(rep_interval), int(rep_duration or 0)) if rep_interval is not None else ()
@@ -905,12 +910,15 @@ def _definition_signature(document: str, *,
     for element in _trigger_elements(document) or []:
         tag = element.tag.rsplit("}", 1)[-1]
         enabled = element.findtext(f"{{{_NS}}}Enabled", default="true").strip() != "false"
+        delay_text = element.findtext(f"{{{_NS}}}Delay", default="")
+        delay = ("delay", _interval_minutes(delay_text)) if delay_text else ()
         if tag == "LogonTrigger":
-            found.append(("logon",) if enabled else ("logon", "disabled"))
+            found.append(("logon", *delay) if enabled else ("logon", "disabled", *delay))
             continue
         if tag == "EventTrigger":
             subscription = element.findtext(f"{{{_NS}}}Subscription", default="")
-            found.append(("event", subscription) if enabled else ("event", subscription, "disabled"))
+            found.append(("event", subscription, *delay) if enabled else
+                         ("event", subscription, "disabled", *delay))
             continue
         boundary = element.findtext(f"{{{_NS}}}StartBoundary", default="")
         try:
@@ -1554,13 +1562,14 @@ def persisted_roots() -> list[Path]:
 SUPERVISOR_TASK = TASK_FOLDER + "\\recovery-supervisor.host"
 WAKE_SUBSCRIPTION = (
     "<QueryList><Query Id=\"0\" Path=\"System\"><Select Path=\"System\">"
-    "*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]"
+    "*[System[(Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1)"
+    " or (Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=507)]]"
     "</Select></Query></QueryList>"
 )
 _SUPERVISOR_DESCRIPTION = "Agents Live: Layer 1 recovery supervisor"
 _SUPERVISOR_TRIGGERS: tuple[dict[str, object], ...] = (
-    {"kind": "boot"},
-    {"kind": "event", "subscription": WAKE_SUBSCRIPTION},
+    {"kind": "boot", "delay": "PT2M"},
+    {"kind": "event", "subscription": WAKE_SUBSCRIPTION, "delay": "PT2M"},
     {"kind": "time", "interval": "PT10M"},
 )
 
