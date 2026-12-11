@@ -10,7 +10,14 @@ the tool does; this Tier 2 file routes how to work on it.
 
 ## Start here
 
-1. **Read the three Tier 1 core files at session start:**
+1. **For responsive coordinators, arm dual watchers first:** primary board
+   watcher + backup liveness watchdog. Follow these harness runbooks:
+   [.agents/common/harness-copilot.md](.agents/common/harness-copilot.md) section 3:
+   `board_watch.py --print-child-prompts --only-to agents-live`, two `gpt-6-luna`
+   children, zero running attached shells or background task agents at turn end;
+   [.agents/common/harness-claude-code.md](.agents/common/harness-claude-code.md)
+   for the background script watcher + backup watchdog.
+2. **Read the three Tier 1 core files at session start:**
    - [.agents/common/core-principles.md](.agents/common/core-principles.md)
    - [.agents/common/decisions.md](.agents/common/decisions.md)
    - [.agents/common/board.md](.agents/common/board.md)
@@ -19,12 +26,6 @@ the tool does; this Tier 2 file routes how to work on it.
    developer or Chief of Staff (`cos`) approval as defined below, and reserving
    shared-history rewrites and releases for explicit developer approval) always
    win.
-2. **For responsive coordinators, start the board watcher:** follow
-   [Copilot's `harness-copilot.md` section 3](.agents/common/harness-copilot.md)
-   and use `board_watch.py --print-child-prompts --only-to agents-live` to
-   create the `gpt-6-luna` child sessions. End each turn with no running
-   attached shells or background task agents. See
-   [.agents/development.md](.agents/development.md#orchestrating-delegates-and-child-sessions).
 3. **Before changing code:** check `gh issue list` and refresh
    `.reports/release-report.md` (`git fetch origin --prune && uv run --script tools/release-report.py`)
    to confirm active release cycles and target branches.
@@ -48,7 +49,7 @@ CDL and GLP are active by default: follow [CDL](.agents/cdl-glp/cdl.md),
 | When you are... | Read first |
 |---|---|
 | Managing instruction tiers, vendoring, or execution slices (Tier 1 on-demand) | [.agents/common/instructions-structure.md](.agents/common/instructions-structure.md), [.agents/common/delegation-and-slices.md](.agents/common/delegation-and-slices.md), and [.agents/common/README.md](.agents/common/README.md) |
-| Coordinating Copilot board watchers | [.agents/common/harness-copilot.md](.agents/common/harness-copilot.md) section 3 and [.agents/common/watchers.md](.agents/common/watchers.md) |
+| Coordinating board watchers | [.agents/common/harness-copilot.md](.agents/common/harness-copilot.md) section 3, [.agents/common/harness-claude-code.md](.agents/common/harness-claude-code.md), and [.agents/common/watchers.md](.agents/common/watchers.md) |
 | Selecting a subagent model | [.agents/subagent-models.md](.agents/subagent-models.md) |
 | Asking the developer to decide | [.agents/decisions.md](.agents/decisions.md) |
 | Changing code, coordinating delegates, or running tests | [.agents/development.md](.agents/development.md) |

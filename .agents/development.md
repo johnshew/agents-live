@@ -127,9 +127,11 @@ or app child sessions. They add no commit, merge, release or runtime authority.
   repository paths so a delegate's working directory cannot mislead the report.
 - **Use deterministic watchers and status checks.** Follow the shared
   [watcher/watchdog contract](common/watchers.md) and
-  [Copilot runbook](common/harness-copilot.md), not model-driven self-wake ticks.
-  Run `uv run --script tools/coordinator-check.py` for deterministic status
-  checks. PR merge approvals remain governed by
+  [Copilot runbook](common/harness-copilot.md) or
+  [Claude Code runbook](common/harness-claude-code.md), not model-driven self-wake
+  ticks. Use `tools/coordinator-check.py` for repository status and
+  `.agents/tools/heartbeat.py` for scheduled deterministic health checks.
+  PR merge approvals remain governed by
   [Standard Workflow and Detailed Rules](#standard-workflow-and-detailed-rules).
 - **A coordinator turn dispatches, records and ends.** Use the coordinator only
   for commands that finish in seconds, decisions and verification of delegate
@@ -178,7 +180,8 @@ or app child sessions. They add no commit, merge, release or runtime authority.
      are invisible to a successor.
   5. Talk to it with `send_message` using the full chat link: `steer` for a
      correction or blocker mid-turn, `queue` for an idle worker. Read its state
-     with `get_session_context` on each heartbeat instead of interrupting it.
+     with `get_session_context` when deterministic status checks flag stalled
+     or unknown work, instead of interrupting it.
   6. Keep slices under about 45 minutes; when one merges, start the next in a
      fresh session from current `origin/main` rather than reusing the old one.
   A long command with no reasoning needed (a build or gate run) can instead
@@ -199,10 +202,6 @@ or app child sessions. They add no commit, merge, release or runtime authority.
   blocked requests unblocking strategies through the cross-team coordination
   issue, with no private content. Meanwhile it switches to other authorized,
   unblocked work rather than waiting idle.
-- **Run the heartbeat as its own worker.** Use a same-session automation where
-  the harness offers one. In other harnesses, start a `Heartbeat` child session
-  with the same check, issue and child-state responsibilities above, about
-  every 10 minutes. Retire it when the goals are met.
 
 ### Board watcher and shared standards
 
