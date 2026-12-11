@@ -1,20 +1,20 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "7cc5ef8e3e3bb389f0d2ba82dd431d854e3a2809",
-  "synced_at_utc": "2026-12-10T23:21:44Z",
+  "synced_sha": "e86a2f4e0c65902ff36cc1dc5ece2791f0da429e",
+  "synced_at_utc": "2026-12-11T13:32:11Z",
   "wave": 1,
   "files": {
     "common/README.md": {
       "local_path": ".agents/common/README.md",
-      "sha256": "12c6c92bcc8b203a246bf97fa3009d5e9a8a3182b8eba7ee5331f35470013d7a"
+      "sha256": "1af9267c0603ac116391c10b9ead0d223a23380b5f60214da087d77d2e88342f"
     },
     "common/core-principles.md": {
       "local_path": ".agents/common/core-principles.md",
-      "sha256": "44f9e218d326672a54cc2ddab90eb3d4af9ca2b56aad6d7365a4c0f59f5eded3"
+      "sha256": "fe71cbbc9ce819f94f6c5d1007fa6f0fe961b2b27378d1e2309e88330e4c7e05"
     },
     "common/decisions.md": {
       "local_path": ".agents/common/decisions.md",
-      "sha256": "b7bf83ee2e9280b0a536cec1e4f7f546e90397b5720ccf023b665bd9838a635a"
+      "sha256": "2f835099d9162ba1b02ff625113ec99b061bb422eb50af2d327d241e6dad1268"
     },
     "common/board.md": {
       "local_path": ".agents/common/board.md",
@@ -22,11 +22,11 @@
     },
     "common/delegation-and-slices.md": {
       "local_path": ".agents/common/delegation-and-slices.md",
-      "sha256": "104dacad65e1568f3d10fe35c975eb112155ee9069fec1e0a73772699bd79314"
+      "sha256": "d1995b8bd41f4e94a717fde1d1f1098f4f276fdbfc54ec0d2269ed7dd6e90f21"
     },
     "common/instructions-structure.md": {
       "local_path": ".agents/common/instructions-structure.md",
-      "sha256": "f4d2f50a4a79f4cd66fca5355fe3abe941e5ad07458507e74f565a533b78f2b1"
+      "sha256": "e32865a25a3825871aa0d392d0219ad446d0a3bebbf795733664b2304d5bf43a"
     },
     "common/metrics-and-loops.md": {
       "local_path": ".agents/common/metrics-and-loops.md",
@@ -34,11 +34,11 @@
     },
     "common/harness-copilot.md": {
       "local_path": ".agents/common/harness-copilot.md",
-      "sha256": "a7cbe85d572566b943eeafcb1dbf4bcdf2f08ff2837b37cf061c3840f833176c"
+      "sha256": "326e4f8db13492798e1b740386aca968966efc8cd7a6bfd206d1fd3e7d1e5e0e"
     },
     "common/harness-claude-code.md": {
       "local_path": ".agents/common/harness-claude-code.md",
-      "sha256": "c13200057181aab9c81595d02a1a089be6557a7063b4466fa1c8da8e9cb037bd"
+      "sha256": "a28f4bb1975555612c189fc11c7f8efc3192ceb84aa64eb851768b012b53de2d"
     },
     "common/sources.md": {
       "local_path": ".agents/common/sources.md",
@@ -58,7 +58,7 @@
     },
     "tools/sync_common.py": {
       "local_path": ".agents/tools/sync_common.py",
-      "sha256": "6cbd5f9224ff414272fa066c12202d0a34cd94a192ba3ffd91f86693336a39d7"
+      "sha256": "97be3bdc0446f9281dd2572c8a463b170625f74eb3324ac1ab246b65b4d6c2f9"
     },
     "tools/heartbeat.py": {
       "local_path": ".agents/tools/heartbeat.py",
@@ -74,7 +74,7 @@
     },
     "tools/test_sync_common.py": {
       "local_path": ".agents/tools/test_sync_common.py",
-      "sha256": "606912bd66087a99c7fa7d6a6f0d129afc225dc737913782ad227208979a1745"
+      "sha256": "6110a9df215f968ac9846dd07ecf6df27b8e40cd9845a790339a66e36dd1569b"
     },
     "tools/test_heartbeat.py": {
       "local_path": ".agents/tools/test_heartbeat.py",
@@ -83,6 +83,10 @@
     "common/messaging.md": {
       "local_path": ".agents/common/messaging.md",
       "sha256": "7ec52ab8d9e51bd70ddcb9181e7581001d8be20066c6eac7d9b779d30ee58c85"
+    },
+    "common/learning-protocol.md": {
+      "local_path": ".agents/common/learning-protocol.md",
+      "sha256": "39367e29ca3b6cfc9f7b5629efc4af35015d8ac31e67cafad8fec72671690624"
     }
   }
 }

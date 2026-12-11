@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Delegation model covering coordinator-vs-worker split, execution-slice matrix, context-preserving operational slices, Phase 0 design consensus, cross-family review/fix loops, VERIFY, and break-decider rules.
-ms.date: 2026-12-10
+ms.date: 2026-12-11
 ---
 # Delegation, operational slices, and cross-family review
 
@@ -33,6 +33,8 @@ ms.date: 2026-12-10
   review pass stays focused and preserves clean context. Each slice states its
   exact goal, files in scope, out-of-scope boundaries, and verification
   criteria before execution starts.
+- State each slice's writer authority and exact worktree; reviewers write only when explicitly authorized.
+- For Copilot child sessions, include the [explicit `send_message` callback](harness-copilot.md#4-subagent--slice-hygiene) in the slice prompt.
 
 ## 2. Execution slice matrix
 
@@ -91,6 +93,11 @@ are caught:
 - **Run what you review:** Any reviewer of a documentation or tooling change
   that prescribes a command sequence must run that exact command sequence
   before posting `GO`.
+- **Validate the check:** Test a check on a known-good case before raising a `NO-GO`.
+- **Proportionate review gate:** Apply the [Trust & Inform rubric](core-principles.md#6-trust--inform-rubric-proportionate-security);
+  do not block (`NO-GO`) on Tier-3 non-threats or demand disproportionate
+  hardening against an authorized local human user (not an agent session
+  sharing that OS identity).
 
 ## 4. Break-decider rule for red tests or CI checks
 
