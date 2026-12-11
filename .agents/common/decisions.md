@@ -9,14 +9,23 @@ ms.date: 2026-12-11
 
 **Research before asking:** Inspect the repository, Git history, tools,
 status pages, and live state before escalating a question. Never ask the
-human owner for a fact you can look up directly.
+human owner for a fact you can look up directly, or hand the developer a
+manual step you have the tools to run. Apply the decision rules below first;
+do not over-gate routine or reversible work. If approval is genuinely
+required, ask permission to execute it yourself (`1A` approve me to run /
+`1B` skip or alternative). This moves nothing off the Human-Reserved List:
+offer to execute after approval, never skip required approval. When setting
+a secret, read its value from a local file or stdin so it never appears in
+a command line, transcript, or board post.
 
 **Proposal/investigation capture:** Whenever the developer asks to drive a
 proposal or investigation, capture both a dated investigation document in
 the appropriate owning repository and a corresponding GitHub issue linking
 to it in that same repository. Both follow that repository's privacy layer;
 in a public repository, the issue carries only a contributor-safe title and
-a pointer, never private investigation detail.
+a pointer, never private investigation detail. Open the finished
+investigation document in the developer's editor for review without being
+asked ([harness-copilot.md](harness-copilot.md#6-opening-finished-investigation-documents) / [harness-claude-code.md](harness-claude-code.md#5-opening-finished-investigation-documents)).
 
 Apply the **3-part test** before interrupting the human owner — if the action
 is any of the following, **act, state what you are doing, and note to speak up

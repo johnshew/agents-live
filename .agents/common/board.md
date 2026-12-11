@@ -129,8 +129,14 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   `board_watch.py --only-to <role>` matches both bare `<role>` and
   `<role>@host-<8hex>`, while `--only-to <role>@host-<8hex>` matches that
   specific host-qualified address and bare `<role>` (ignoring posts addressed
-  only to another host). Labels still stay one `<role>-<N>` sequence per role
-  per receiving board, shared across hosts and sessions.
+  only to another host). Addressed `ASK` posts follow the same `TO:` / `CC:` /
+  `FYI:` routing rules; `(TO: ALL)` and unaddressed posts (no `(TO: ...)`
+  header block), including `ASK`s, still wake everyone. Labels still stay one
+  `<role>-<N>` sequence per role per receiving board, shared across hosts and
+  sessions.
+- **Mistyped-addressee safety net:** `cos` and `coach` intentionally run
+  without `--only-to`. A mistyped or stray addressee still wakes `cos` to
+  re-address the post without waking every repo coordinator.
 
 ## 2. Post types and coordinator handoff
 
@@ -317,9 +323,10 @@ executive board:
     fleet.
 - **Watcher standard:** Run one child watcher per board (passing
   `--only-to <role>` on `johnshew/life#419` so executive traffic stays scoped
-  to your role) with a separate `--state` file per board. Native multi-board
-  configuration in `board_watch.py` is a future option so adoption does not
-  block on tooling changes.
+  to your role; `cos` and `coach` remain unfiltered per the section 1
+  mistyped-addressee safety net) with a separate `--state` file per board.
+  Native multi-board configuration in `board_watch.py` is a future option
+  so adoption does not block on tooling changes.
 
 ## 8. Fleet health metrics
 

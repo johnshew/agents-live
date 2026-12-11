@@ -443,6 +443,22 @@ class AuditAgentsMdTests(unittest.TestCase):
                 self.assertIn("AUDIT_WARN", warnings[0])
                 self.assertIn("host-global gh auth switch", warnings[0])
 
+    def test_unrelated_prohibitions_do_not_suppress_auth_switch_warnings(self) -> None:
+        for instruction, line_offset in (
+            ("Never leak tokens, then run `gh auth switch`.", 1),
+            ("## Never leak tokens\n\nRun `gh auth switch`.", 3),
+            ("## Do not delete configuration\n\n```sh\ngh auth switch\n```", 4),
+            ("| `gh auth switch` | Do not leak tokens |", 1),
+            ("| Never delete configuration | `gh auth switch` |", 1),
+        ):
+            with self.subTest(instruction=instruction):
+                root = self._setup_repo(self.COMPLIANT_AGENTS_MD + "\n" + instruction)
+                code, errors, warnings = audit_agents_md(root)
+                self.assertEqual((code, errors), (0, []))
+                self.assertEqual(len(warnings), 1)
+                line_no = len(self.COMPLIANT_AGENTS_MD.splitlines()) + 1 + line_offset
+                self.assertIn(f"AGENTS.md:{line_no} recommends banned", warnings[0])
+
     def test_auth_switch_in_vendored_common_is_not_a_local_guide(self) -> None:
         root = self._setup_repo()
         (root / ".agents" / "common" / "board.md").write_text(
@@ -913,6 +929,8 @@ class AuditAgentsMdTests(unittest.TestCase):
             "Start the primary watcher; start the backup watchdog after reading guides",
             "Start the primary watcher and read the backup watchdog instructions",
             "Start the primary watcher and check the backup watchdog instructions",
+            "Start the primary watcher and backup documentation first",
+            "Start the primary watcher and backup watchdog optionally",
         ):
             with self.subTest(step=step):
                 root = self._setup_repo(
@@ -931,6 +949,44 @@ class AuditAgentsMdTests(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertIn("watcher-first", stderr.getvalue())
                 self.assertEqual(stderr.getvalue().count("AUDIT_WARN"), 1)
+
+    def test_watcher_first_does_not_skip_startup_prose_before_a_list(self) -> None:
+        for preamble in (
+            "Read the guides first.",
+            "Post an acknowledgement.",
+            "Start the primary board watcher first.",
+        ):
+            with self.subTest(preamble=preamble):
+                root = self._setup_repo(
+                    "# Repository coordinator\n\n## Start here\n\n"
+                    f"{preamble}\n\n"
+                    "1. Arm both board watchers (primary + backup watchdog) with "
+                    "`board_watch.py --session <tag>` per "
+                    "[Copilot](.agents/common/harness-copilot.md) or "
+                    "[Claude Code](.agents/common/harness-claude-code.md).\n"
+                    "2. Read [core](.agents/common/core-principles.md), "
+                    "[decisions](.agents/common/decisions.md) and "
+                    "[board](.agents/common/board.md).\n"
+                )
+                code, errors, warnings = audit_agents_md(root)
+                self.assertEqual((code, errors), (0, []))
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("watcher-first", warnings[0])
+
+    def test_watcher_first_accepts_first_action_without_start_here_or_a_list(self) -> None:
+        for heading, marker in (("", "1."), ("## Start here\n\n", "First")):
+            with self.subTest(heading=heading, marker=marker):
+                root = self._setup_repo(
+                    "# Repository coordinator\n\n"
+                    f"{heading}{marker} arm both board watchers (primary + backup watchdog) "
+                    "with `board_watch.py --session <tag>` per "
+                    "[Copilot](.agents/common/harness-copilot.md) or "
+                    "[Claude Code](.agents/common/harness-claude-code.md).\n\n"
+                    "1. Read [core](.agents/common/core-principles.md), "
+                    "[decisions](.agents/common/decisions.md) and "
+                    "[board](.agents/common/board.md).\n"
+                )
+                self.assertEqual(audit_agents_md(root), (0, [], []))
 
     def test_watcher_first_accepts_unconditional_first_step_list_styles(self) -> None:
         for first, second in (("-", "-"), ("*", "*"), ("1)", "2)")):

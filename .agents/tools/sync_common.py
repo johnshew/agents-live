@@ -293,7 +293,7 @@ _WATCHER_ACTION_PREFIX_RE = re.compile(
 _DUAL_WATCHER_RE = re.compile(
     r"\b(?:dual|both|two)\s+(?:board[- ]+)?watchers?\b"
     r"|\bprimary(?:\s+board)?\s*(?:watcher\s*)?(?:\+|and|plus|/)\s*"
-    r"(?:the\s+)?(?:independent\s+)?backup\b"
+    r"(?:the\s+)?(?:independent\s+)?backup\s+(?:liveness\s+)?(?:watchers?|watchdog)\b"
     r"|\b(?:board[- ]watchers?|watchers?|board_watch\.py(?:[^`;\n]*`)?)\s*"
     r"(?:\+|and|plus)\s+(?:the\s+)?(?:independent\s+)?backup\s+"
     r"(?:liveness\s+)?(?:watchers?|watchdog)\b",
@@ -301,7 +301,7 @@ _DUAL_WATCHER_RE = re.compile(
 )
 _WATCHER_DEFERRED_RE = re.compile(
     r"\b(?:not|never|don't|without|avoid|skip|defer|postpone|later|last|after|afterwards?"
-    r"|eventually|if|unless|only\s+when|as\s+needed)\b",
+    r"|eventually|if|unless|only\s+when|as\s+needed|optional(?:ly)?)\b",
     re.IGNORECASE,
 )
 _PRIOR_STARTUP_WORK_RE = re.compile(
@@ -321,7 +321,8 @@ _GH_AUTH_SWITCH_BANNED_RE = re.compile(
     re.IGNORECASE,
 )
 _PROHIBITION_LABEL_RE = re.compile(
-    r"\b(?:never\s+(?:use|run)|banned|forbidden|do\s+not|prohibited|avoid)\b",
+    r"^\s*(?:never\s+(?:use|run)|banned|forbidden|do\s+not(?:\s+(?:use|run))?"
+    r"|prohibited|avoid)(?:\s+commands)?\s*:?\s*$",
     re.IGNORECASE,
 )
 _WATCHER_FIRST_PROSE_RE = re.compile(
@@ -348,10 +349,14 @@ def _has_watcher_first_guidance(text: str) -> bool:
         next_heading = _HEADING_RE.search(rest)
         section = rest[: next_heading.start()] if next_heading else rest
     else:
-        section = text
+        section = re.sub(r"\A\s*#{1,6}\s+[^\n]*(?:\n|$)", "", text)
 
     step_one = _FIRST_STARTUP_STEP_RE.search(section)
-    startup = step_one.group("body") if step_one else section
+    if step_one and not section[:step_one.start()].strip():
+        startup = step_one.group("body")
+    else:
+        step_one = None
+        startup = section
     clauses = re.split(r"[;!?]|\.(?:\s+|$)", " ".join(startup.split()))
     for clause in clauses:
         start = _WATCHER_START_RE.search(clause)
@@ -404,17 +409,17 @@ def _gh_auth_switch_lines(text: str) -> list[int]:
     for clause in re.finditer(r"[^;.!?]+", text):
         body = clause.group()
         for command in _GH_AUTH_SWITCH_RE.finditer(body):
-            line = text.count("\n", 0, clause.start() + command.start()) + 1
+            line_no = text.count("\n", 0, clause.start() + command.start()) + 1
             prefix = body[:command.start()]
             suffix = body[command.end():]
             if (
-                line in prohibited_lines
+                line_no in prohibited_lines
                 or _GH_AUTH_SWITCH_PROHIBITION_RE.search(prefix)
                 or _GH_AUTH_SWITCH_BANNED_RE.search(suffix)
             ):
                 continue
-            if line not in lines:
-                lines.append(line)
+            if line_no not in lines:
+                lines.append(line_no)
     return lines
 
 
