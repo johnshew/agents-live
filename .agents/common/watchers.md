@@ -1,12 +1,14 @@
 ---
 type: instructions
 description: Watcher contract, the characteristics every coordinator board watcher must exhibit regardless of harness.
-ms.date: 2026-12-10
+ms.date: 2026-12-12
 ---
 # Watcher contract
 
 A coordinator watcher is the process that wakes a session when the board
-changes and proves it is still alive. Any harness implementation must exhibit
+changes and proves it is still alive. The optional scheduler self-heal helper
+covers only VS Code agent-host sessions, not Claude Code extension-panel or
+standalone CLI sessions. Any harness implementation must exhibit
 these characteristics. Per-harness steps live in
 [harness-claude-code.md](harness-claude-code.md) and
 [harness-copilot.md](harness-copilot.md); the shared tool is
@@ -115,6 +117,161 @@ that state path, then move the unreadable checkpoint aside and keep it.
 3. Handle the resulting posts and confirm the checkpoint was saved. Then
    resume the ordinary command **without `--seed-id`**. Do not put the seed
    in a recurring command: reusing it can replay already delivered posts.
+
+## Optional scheduler self-healing (`tools/watcher_self_heal.py`)
+
+Owner: Common Pack maintainers. Last verified: 2026-12-12 (automated tests);
+host sleep/restart acceptance is required below before deployment.
+
+This opt-in, zero-dependency Python 3.12+ command supports only VS Code
+agent-host sessions, not Claude Code extension-panel or standalone CLI
+sessions. It runs once and exits. It calls
+`board_watch.check_liveness` for each configured checkpoint, suppressing the
+expected `STALE` output. Healthy resets its consecutive-stale count to zero;
+the first stale tick only records one. From the second consecutive stale tick,
+it queues one fixed `restart-health-check` request, capped at two requests
+per repo in a sliding 60-minute window across all its checkpoints. Healthy
+ticks do not clear that hourly budget. Each reserved wake resets the
+consecutive-stale count, so wakes are at least two ticks apart. After four
+unanswered wakes for a checkpoint, it stops waking that checkpoint until one
+healthy tick resets the latch; expiry of the hourly budget does not reset it.
+Missing/corrupt watcher checkpoints are stale and do not block other repos.
+
+No daemon, toast, network/board post, model call, or direct watcher restart is
+performed by this helper. Dispatching an allowed wake can start a session turn;
+it is not developer approval. Claude Code still follows its
+[single-primary restart rule](harness-claude-code.md#2-board-watcher-runbook).
+
+### Configure once per machine
+
+Use one config and one persistent helper history file for **all** watched repos
+on the machine; separate history files would create independent rate budgets.
+Keep both outside exported/tracked files. Pass absolute paths on the command
+line and in the config. Save a JSON array, replacing the placeholders locally:
+
+```json
+[
+  {
+    "repo": "owner/repo",
+    "state": "<absolute watcher checkpoint path>",
+    "workspaceRoot": "<absolute open workspace folder>",
+    "sessionUri": "agent-host-copilotcli:/<session-id>"
+  }
+]
+```
+
+`repo` is a stable repo identifier, case-insensitive; use the same value for
+all checkpoints/worktrees of that repo. Update both the checkpoint path
+(`state`) and session address (`sessionUri`) after rotation;
+only current coordinators belong in this config, never retired sessions.
+The URI scheme determines `provider` (`agent-host-copilotcli`,
+`agent-host-claude`, or `agent-host-codex`). This targets VS Code agent-host
+sessions, not standalone CLI sessions or arbitrary extension tabs.
+`workspaceRoot` must match an open VS Code workspace folder.
+
+Installing the scheduled task (or another scheduler) and enabling the
+extension's machine-level `agentStandards.wake.enabled` setting are
+Human-Reserved actions requiring explicit approval for each host; this
+runbook is not authorization.
+Use its `agentStandards.wake.queueDir` override if set; otherwise the exact
+queue is `%LOCALAPPDATA%\agent-supervisor\wake-queue` on Windows, or
+`${XDG_STATE_HOME:-$HOME/.local/state}/agent-supervisor/wake-queue` on POSIX.
+The helper atomically publishes `<unique-id>.json` with only `id`, `provider`,
+`sessionUri`, `workspaceRoot`, `kind: "restart-health-check"`, and UTC
+`createdAt`, following the
+[extension request/receipt contract](../extensions/agent-standards-vscode/README.md#wake-request--receipt-contract).
+Requests expire after 15 minutes; the extension must be running to consume them.
+While VS Code is closed, requests remain queued on disk, including expired
+ones, until the extension runs and consumes or rejects them. The helper does
+not open VS Code or clean up those queued files.
+
+The history has `stale` and `unanswered` counters keyed by repo/checkpoint and
+per-repo `wakes` timestamp arrays. Older histories without `unanswered` gain
+empty counters on their next tick without clearing their hourly budget.
+An OS lock on `<history>.lock` covers the entire tick;
+overlapping invocations exit silently. Atomic history writes reserve the
+budget **before** queue publication: a crash/write failure can lose a wake
+but cannot exceed the cap. A corrupt/unreadable helper history fails closed
+(exit `2`, `ERROR` on stderr); preserve and repair it, not reset the budget.
+Queue/I/O errors also exit `2` and identify the entry number without local
+paths; other entries continue. Successful, healthy, first-stale, and capped
+runs exit `0` silently. Never remove a lock file to evict a running tick.
+Default tick freshness is 900 seconds; override with `--max-age SECONDS`.
+
+### Windows Task Scheduler (current user, interactive logon)
+
+Run this PowerShell from the reviewed checkout. Replace the two placeholder
+paths; the queue below is the default (change it if overridden). It registers
+one task with logon and indefinite 10-minute triggers, without starting it now:
+
+```powershell
+$python = (Get-Command python -CommandType Application).Source
+$script = (Resolve-Path tools\watcher_self_heal.py).Path
+$config = '<absolute config path>'
+$history = '<absolute helper history path>'
+$queue = Join-Path $env:LOCALAPPDATA 'agent-supervisor\wake-queue'
+$arguments = '"{0}" --config "{1}" --state "{2}" --wake-queue "{3}"' -f $script, $config, $history, $queue
+$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$action = New-ScheduledTaskAction -Execute $python -Argument $arguments
+$logon = New-ScheduledTaskTrigger -AtLogOn -User $user
+$repeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 10)
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName 'WatcherSelfHeal' -Action $action -Trigger @($logon, $repeat) -Principal $principal -Settings $settings
+```
+
+Use an actual Python executable, not an app-store alias. Inspect
+`Get-ScheduledTaskInfo -TaskName 'WatcherSelfHeal'` for the last result (`0`
+is success); Task Scheduler History records invocations, not stderr text.
+To uninstall: `Unregister-ScheduledTask -TaskName 'WatcherSelfHeal' -Confirm:$false`.
+
+For app restoration after an update restart, enable **Settings > Accounts >
+Sign-in options > Additional settings > Automatically save my restartable
+apps and restart them when I sign back in**. This only reopens supported apps
+after sign-in; it does not unlock Windows, guarantee session restoration, or
+replace checking VS Code/extension readiness. The task does not wake a sleeping
+machine; `StartWhenAvailable` allows a missed tick after resume.
+
+### macOS/Linux cron
+
+In `crontab -e`, replace every placeholder with an absolute path (no `~`).
+Use the extension's actual queue path, including any XDG/setting override:
+
+```cron
+@reboot "<python executable>" "<script path>" --config "<config path>" --state "<helper history path>" --wake-queue "<queue path>" >> "<log path>" 2>&1
+*/10 * * * * "<python executable>" "<script path>" --config "<config path>" --state "<helper history path>" --wake-queue "<queue path>" >> "<log path>" 2>&1
+```
+
+`@reboot` is cron startup, not desktop logon; the periodic tick covers later
+logon/resume. macOS must grant cron access to the chosen files. Cron does not
+wake a sleeping host or restore VS Code. Nominal ticks leave the log empty.
+Where `agents-live` is installed, optionally register this **same one-shot
+command** as a scheduled entry for status/log visibility, using that install's
+definition format. Do not also register the OS schedule: choose one owner.
+
+### Verify one machine before rollout
+
+1. With the current session and extension open, run the command manually with
+   healthy checkpoints. Confirm exit `0`, counters zero and no new queue file
+   or receipt. Confirm the scheduled task/cron can read the same config.
+2. Stop only the verified watcher/parent-loop PIDs for one test repo (do not
+   stop unrelated sessions). Let two scheduler ticks run. The first must
+   record one without a wake; the second must produce exactly one request
+   and an `executed` receipt in `<queue>/receipts/`. Confirm the intended
+   session handles health recovery with no duplicate primary.
+3. Keep it stale long enough to verify no more than two requests in any
+   60-minute window and at least two ticks between wakes; verify another
+   repo has an independent budget. After four unanswered wakes, confirm
+   further stale ticks produce no request even after the hourly budget expires.
+4. Restore the watcher, confirm a fresh liveness check resets both counters
+   and re-enables recovery without clearing the hourly budget.
+   Sleep the machine across at least two tick intervals, then sign in/resume.
+   Confirm VS Code/extension readiness, scheduled ticks resume, and two
+   consecutive stale ticks (not a single resume tick) are needed to wake.
+5. After an approved update restart, verify app reopening and the logon tick.
+   Record timings, receipts, task results and single-watcher health locally.
+   Roll out to other hosts only after this host passes; no shared-host sleep
+   or process termination is part of automated tests.
 
 ## Shared heartbeat & watchdog (`tools/heartbeat.py`)
 

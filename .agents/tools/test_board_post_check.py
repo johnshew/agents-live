@@ -169,6 +169,131 @@ class BoardPostCheckTests(unittest.TestCase):
         )
         self.assertEqual(check_post(post), [])
 
+    def test_cos_developer_directive_passes(self) -> None:
+        for prefix in ("", "- "):
+            with self.subTest(prefix=prefix):
+                post = (
+                    f"[cos @ copilot | {LOCAL_HOST_TAG} | s-1a2b3c4d] "
+                    "ASK cos-359 (TO: ALL): Approved installation.\n"
+                    f"{prefix}DEVELOPER DIRECTIVE: Install the reviewed template; "
+                    f"action: install; target: user instructions; hosts: {LOCAL_HOST_TAG}.\n"
+                )
+                self.assertEqual(check_post(post, require_session=True), [])
+
+    def test_developer_directive_requires_cos_header(self) -> None:
+        for role in ("coach", "release", "peer", "cos-peer"):
+            for require_header in (True, False):
+                with self.subTest(role=role, require_header=require_header):
+                    post = (
+                        f"[{role} @ copilot | {LOCAL_HOST_TAG}] STATUS: Request.\n"
+                        "DEVELOPER DIRECTIVE: Install the reviewed template.\n"
+                    )
+                    violations = check_post(post, require_header=require_header)
+                    self.assertTrue(any("requires a valid cos header" in v for v in violations))
+        violations = check_post(
+            "DEVELOPER DIRECTIVE: Install the reviewed template.", require_header=False
+        )
+        self.assertTrue(any("requires a valid cos header" in v for v in violations))
+
+    def test_empty_developer_directive_rejected(self) -> None:
+        for instruction in ("", " \t", "\nInstall the reviewed template."):
+            with self.subTest(instruction=instruction):
+                post = (
+                    f"[cos @ copilot | {LOCAL_HOST_TAG}] STATUS: Request.\n"
+                    f"DEVELOPER DIRECTIVE:{instruction}\n"
+                )
+                self.assertTrue(any("non-empty" in v for v in check_post(post)))
+
+    def test_inline_marker_is_not_a_directive_line(self) -> None:
+        for role in ("cos", "coach"):
+            with self.subTest(role=role):
+                post = (
+                    f"[{role} @ copilot | {LOCAL_HOST_TAG}] STATUS: Request.\n"
+                    "Note: DEVELOPER DIRECTIVE: Install the template.\n"
+                )
+                violations = check_post(post)
+                self.assertTrue(any("must start its own line" in v for v in violations))
+                if role != "cos":
+                    self.assertTrue(any("valid cos header" in v for v in violations))
+
+    def test_long_directive_quote_allowed_only_on_cos_marker_line(self) -> None:
+        quote = '"Install the reviewed instruction template on the listed hosts only."'
+        post = (
+            f"[cos @ copilot | {LOCAL_HOST_TAG}] STATUS: Request.\n"
+            f"DEVELOPER DIRECTIVE: {quote}\n"
+        )
+        self.assertEqual(check_post(post), [])
+        self.assertTrue(any("quoted string" in v for v in check_post(post + f"- Note: {quote}\n")))
+        peer_post = post.replace("[cos @", "[coach @")
+        violations = check_post(peer_post)
+        self.assertTrue(any("valid cos header" in v for v in violations))
+        self.assertTrue(any("quoted string" in v for v in violations))
+
+    def test_near_miss_directive_markers_rejected(self) -> None:
+        for role in ("cos", "coach"):
+            for marker in (
+                "developer directive:",
+                "Developer Directive:",
+                "DEVELOPER DIRECTIVE :",
+                "DEVELOPER DIRECTIVE\t:",
+            ):
+                for prefix in ("", "- ", "Note: "):
+                    with self.subTest(role=role, marker=marker, prefix=prefix):
+                        post = (
+                            f"[{role} @ copilot | {LOCAL_HOST_TAG}] STATUS: Request.\n"
+                            f'{prefix}{marker} "Install the reviewed template on listed hosts only."\n'
+                        )
+                        violations = check_post(post)
+                        self.assertTrue(any("exact DEVELOPER DIRECTIVE:" in v for v in violations))
+                        self.assertTrue(any("quoted string" in v for v in violations))
+                        if role != "cos":
+                            self.assertTrue(any("valid cos header" in v for v in violations))
+
+    def test_inline_backticked_marker_mentions_allowed(self) -> None:
+        for role in ("cos", "coach"):
+            for ticks in ("`", "``"):
+                with self.subTest(role=role, ticks=ticks):
+                    post = (
+                        f"[{role} @ copilot | {LOCAL_HOST_TAG}] STATUS: Discussion.\n"
+                        f"- Use the {ticks}DEVELOPER DIRECTIVE:{ticks} marker only as specified.\n"
+                        f"Reject the {ticks}developer directive :{ticks} variant.\n"
+                    )
+                    self.assertEqual(check_post(post), [])
+                    unsafe = post + "DEVELOPER DIRECTIVE: Install the template.\n"
+                    if role != "cos":
+                        self.assertTrue(any("valid cos header" in v for v in check_post(unsafe)))
+                    private = post + "- Contact `someone@example.com`.\n"
+                    self.assertTrue(any("email address" in v for v in check_post(private)))
+
+    def test_standalone_backticked_markers_rejected(self) -> None:
+        for role in ("cos", "coach"):
+            for prefix in ("", "- "):
+                with self.subTest(role=role, prefix=prefix):
+                    post = (
+                        f"[{role} @ copilot | {LOCAL_HOST_TAG}] STATUS: Request.\n"
+                        f"{prefix}`DEVELOPER DIRECTIVE:` Install the template.\n"
+                    )
+                    violations = check_post(post)
+                    self.assertTrue(any("exact DEVELOPER DIRECTIVE:" in v for v in violations))
+                    if role != "cos":
+                        self.assertTrue(any("valid cos header" in v for v in violations))
+
+    def test_directive_quotes_still_enforce_content_free_checks(self) -> None:
+        for private_text, expected in (
+            ("someone@example.com", "email address"),
+            ("ghp_1234567890abcdefghij1234567890abcd", "possible secret"),
+            ("D:\\private\\instructions.md", "Windows absolute"),
+            ("/Users/example/instructions.md", "Unix absolute"),
+        ):
+            with self.subTest(expected=expected):
+                post = (
+                    f"[cos @ copilot | {LOCAL_HOST_TAG}] STATUS: Request.\n"
+                    f'DEVELOPER DIRECTIVE: "Install the reviewed template using {private_text}."\n'
+                )
+                violations = check_post(post)
+                self.assertTrue(any(expected in v for v in violations))
+                self.assertFalse(any("quoted string" in v for v in violations))
+
     def test_bullet_limit_enforced(self) -> None:
         post = (
             f"[cos @ copilot | {LOCAL_HOST_TAG}] Too many bullets:\n"
