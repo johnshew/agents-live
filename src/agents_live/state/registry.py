@@ -8,26 +8,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+
+from . import user_config
 
 try:
     from ..runtime.hosts import system as hostruntime
 except ImportError:
     from runtime.hosts import system as hostruntime  # type: ignore[no-redef]
 
-
-def _paths_module():
-    """The paths module under either layout (see hostruntime above: this
-    module is also imported flat by ``uv run --script`` dispatches)."""
-    try:
-        from .. import paths
-    except ImportError:
-        import paths
-    return paths
 
 def _adminlog():
     """Import lazily so registry reads do not initialize observability."""
@@ -40,20 +32,15 @@ _COLLECT_WORKERS = 4
 
 def config_path() -> Path:
     """Return the XDG user configuration path."""
-    base = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    config_home = Path(base).expanduser() if base else Path.home() / ".config"
-    return config_home / "agents-live" / "config.toml"
+    return user_config.config_path()
 
 
 def load() -> dict:
     """Load and structurally validate the registry without requiring paths to exist."""
     path = config_path()
-    if not path.exists():
-        return {"repos": {}, "default_repo": None}
     try:
-        with path.open("rb") as handle:
-            data = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+        data = user_config.read()
+    except ValueError as exc:
         raise ValueError(f"repository registry unreadable: {path}: {exc}") from exc
     repos = data.get("repos", {})
     default = data.get("default_repo")
@@ -129,23 +116,15 @@ def _registry_lock(operation: str) -> Iterator[None]:
     Without it, two concurrent repository registrations each rewrite the file
     from their own snapshot and the last rename silently drops the other
     repo."""
-    with hostruntime.exclusive_lock(
-        config_path().parent / ".config.lock", blocking=True, kind="registry",
-        operation=operation,
-    ):
+    with user_config.locked(operation):
         yield
 
 
 def _write(registry: dict) -> None:
-    lines = []
-    if registry["default_repo"] is not None:
-        lines.append(f"default_repo = {json.dumps(registry['default_repo'])}")
-    lines.append("")
-    lines.append("[repos]")
-    for alias, value in sorted(registry["repos"].items()):
-        lines.append(f"{json.dumps(alias)} = {json.dumps(value)}")
-    _paths_module().atomic_write_text(
-        config_path(), "\n".join(lines) + "\n", mode=0o600)
+    user_config.write_sections({
+        "default_repo": registry["default_repo"],
+        "repos": registry["repos"],
+    })
 
 
 def _register_path(registry: dict, value: str) -> str:

@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from ... import __version__, agent, obs, paths, runtime, state
-from ...state import ownership, registry as repos
+from ...state import ownership, registry as repos, user_config
 from .. import agent_view, identity, resolve
 
 
@@ -195,6 +195,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("name", nargs="?")
     parser.add_argument("--all-repos", action="store_true")
     args = parser.parse_args(argv)
+    warnings: list[str] = []
+    try:
+        host_settings = user_config.load_host_settings()
+    except ValueError as exc:
+        host_settings = user_config.HostSettings()
+        warnings.append(f"{exc}; using default Host Settings")
     try:
         if args.all_repos:
             registry = repos.load()
@@ -208,13 +214,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.name and not rows and not args.all_repos:
         rows = _elsewhere(args.name, roots[0])
     if os.environ.get("AGENTS_LIVE_JSON") == "1":
-        print(json.dumps({
+        payload: dict[str, object] = {
             "ok": True,
             "runtime": identity.details(__version__),
+            "host_settings": host_settings.to_dict(),
             "agents": rows,
-        }))
+        }
+        if warnings:
+            payload["warnings"] = warnings
+        print(json.dumps(payload))
     else:
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
         print(identity.label(__version__))
+        print(
+            f"Host Settings: updates agents-live={host_settings.updates.agents_live}, "
+            f"providers={host_settings.updates.provider_default}, "
+            f"overrides={json.dumps(host_settings.updates.providers, sort_keys=True)}; "
+            f"WSL keep-alive={str(host_settings.wsl.keep_alive).lower()}; "
+            f"dashboard port={host_settings.dashboard.port}, "
+            f"auto-start={str(host_settings.dashboard.auto_start).lower()}, "
+            f"auto-open-browser={str(host_settings.dashboard.auto_open_browser).lower()}")
         if not rows:
             print("No agent definitions found.")
         else:

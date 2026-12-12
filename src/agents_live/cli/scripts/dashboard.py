@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["duckdb", "nicegui>=2.0", "pytz", "PyYAML", "pywebview", "tzdata", "uvicorn>=0.36"]
+# dependencies = ["duckdb", "nicegui>=2.0", "pytz", "PyYAML", "pywebview", "tzdata", "uvicorn>=0.36", "tomlkit>=0.13,<1"]
 # ///
 """Interactive agents-live control panel (single host).
 
