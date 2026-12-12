@@ -407,8 +407,8 @@ The standard loop for any change that lands as commits:
    `cos` acting on the developer's behalf has the same approval authority as
    the developer for PR merges and routine repository decisions. Authorship,
    relaying specifications, directing fixes or coordinating review does not
-   disqualify `cos` from approving after independent `coach` GO (or passing
-   review) and green CI.
+   disqualify `cos` from approving after independent `coach` GO at the full
+   40-character head SHA and green CI.
    Routine vendored shared-pack sync PRs limited to
    `.agents/common/` and `.agents/tools/`, pinned to a named
    `johnshew/agent-standards` version, with
@@ -426,22 +426,23 @@ to a refreshed full 40-character head SHA without re-escalating to the developer
 only when merging `origin/main` is required solely by strict branch protection.
 Before recording carried approval on `johnshew/life#419`, verify and record:
 
-- The prior approved SHA and `coach` GO, the merged `origin/main` SHA and the
-  refreshed PR head SHA.
+- The prior approved full 40-character SHA and independent `coach` GO at that
+  SHA, the merged `origin/main` SHA and the refreshed PR head SHA.
 - A clean merge with no manual conflict resolutions or extra edits, and an
   identical feature diff: compare the prior base-to-approved-head diff with
-  the refreshed base-to-current-head diff.
+  the refreshed base-to-current-head diff. Record matching SHA-256 hashes of
+  both diffs, generated with identical diff options, as mechanical proof.
 - Green CI checks on that current head, with branch protection still enforced.
 
 Feature changes or a nonidentical diff require fresh review and approval;
 never carry approval across them or bypass protection. This exception permits
 only the strict-protection merge, not routine synchronization merges.
-External messages/sends, destructive Git operations/shared-history rewrites,
-production releases and host installations still require explicit developer
-approval for the specific action; routine `cos` authority does not waive these
-Human-Reserved boundaries.
+External messages/sends, financial/legal actions, destructive Git operations/
+shared-history rewrites, production releases and host installations still
+require explicit developer approval for the specific action; routine `cos`
+authority does not waive these Human-Reserved boundaries.
 
-Additional repository rules:
+### Additional repository rules
 
 - **GitHub write account:** An enterprise-managed account may be active by
   default and return 403 on writes. Before every `gh` write, clear

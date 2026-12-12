@@ -86,17 +86,18 @@ uv run --script tools/release.py --publish --attempt <final-attempt> --yes
 - **Merge approval (Decision 25A).** PRs require developer or Chief of Staff (`cos`)
   approval and green CI. Acting on the developer's behalf, `cos` has the same merge
   and routine repository authority, including authored/directed PRs, after independent
-  `coach` GO (or passing review). Relaying specifications, fixes or review is no disqualification.
+  `coach` GO at the full 40-character head SHA. Relaying specifications, fixes or review is no disqualification.
   Record `cos`/`coach` approval on `johnshew/life#419` from the current active session,
   naming PR and full 40-character head SHA. With prior approval and `coach` GO, `cos`
   carries approval to clean `origin/main` merges solely for strict branch protection:
-  record identical feature diff, refreshed head and green CI; no developer re-escalation, feature changes or protection bypass. See
+  record identical feature diff with matching SHA-256 diff hashes, refreshed head and green CI;
+  no developer re-escalation, feature changes or protection bypass. See
   [.agents/development.md](.agents/development.md#clean-originmain-refresh-carry-over).
   Routine shared-pack syncs limited to `.agents/common/` and `.agents/tools/`, pinned
   to a named `johnshew/agent-standards` version, may also receive `coach` approval after
   diff review, `sync_common.py --audit-only` exit 0 and green CI; `coach` never merges.
-- **Human-Reserved boundaries remain.** External messages/sends, destructive Git
-  operations/shared-history rewrites, production releases and host installations
+- **Human-Reserved boundaries remain.** External messages/sends, financial/legal actions,
+  destructive Git operations/shared-history rewrites, production releases and host installations
   require specific explicit developer approval, not routine authority. See [.agents/release.md](.agents/release.md).
 - **Use the `origin` owner's GitHub account for writes.** Clear `GITHUB_TOKEN`;
   bind `GH_TOKEN` per process via `gh auth token --user <origin-owner>`.
