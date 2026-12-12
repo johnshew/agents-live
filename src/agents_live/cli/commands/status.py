@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from ... import __version__, agent, obs, paths, runtime, state
-from ...state import ownership, registry as repos
+from ...state import ownership, registry as repos, user_config
 from .. import agent_view, identity, resolve
 
 
@@ -196,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--all-repos", action="store_true")
     args = parser.parse_args(argv)
     try:
+        host_settings = user_config.load_host_settings()
         if args.all_repos:
             registry = repos.load()
             roots = [Path(value) for value in registry["repos"].values()]
@@ -211,10 +212,19 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({
             "ok": True,
             "runtime": identity.details(__version__),
+            "host_settings": host_settings.to_dict(),
             "agents": rows,
         }))
     else:
         print(identity.label(__version__))
+        print(
+            f"Host Settings: updates agents-live={host_settings.updates.agents_live}, "
+            f"providers={host_settings.updates.provider_default}, "
+            f"overrides={json.dumps(host_settings.updates.providers, sort_keys=True)}; "
+            f"WSL keep-alive={str(host_settings.wsl.keep_alive).lower()}; "
+            f"dashboard port={host_settings.dashboard.port}, "
+            f"auto-start={str(host_settings.dashboard.auto_start).lower()}, "
+            f"auto-open-browser={str(host_settings.dashboard.auto_open_browser).lower()}")
         if not rows:
             print("No agent definitions found.")
         else:

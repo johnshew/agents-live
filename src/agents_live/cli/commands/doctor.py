@@ -15,7 +15,7 @@ from ... import agent, deploy, paths, plugins, runtime, state
 from ...agent import providers
 from ...agent.values import ProviderCli
 from ...runtime.hosts import system as hostruntime
-from ...state import ownership, registry as repos
+from ...state import ownership, registry as repos, user_config
 from .. import agent_view, lifecycle, update_check
 from . import internal
 
@@ -30,9 +30,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--quick", action="store_true")
     args = parser.parse_args(argv)
+    settings_check = _host_settings_check()
     if args.quick:
+        if not settings_check["ok"]:
+            return _finish([settings_check])
         return _quick()
-    checks: list[dict[str, object]] = []
+    checks: list[dict[str, object]] = [settings_check]
     try:
         registry = repos.load()
     except ValueError as exc:
@@ -186,6 +189,18 @@ def main(argv: list[str] | None = None) -> int:
                 "detail": f"{len(result.done)} changes, {len(result.failed)} failures",
             })
     return _finish(checks)
+
+
+def _host_settings_check() -> dict[str, object]:
+    try:
+        settings = user_config.load_host_settings()
+    except ValueError as exc:
+        return {"check": "Host Settings", "ok": False, "detail": str(exc)}
+    return {
+        "check": "Host Settings", "ok": True,
+        "detail": "valid user config (defaults apply to absent settings)",
+        "host_settings": settings.to_dict(),
+    }
 
 
 def _schedule_trigger_checks(

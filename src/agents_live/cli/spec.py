@@ -64,6 +64,25 @@ POST_COMMAND_ARGS = (GLOBAL_ARGS[0], HELP_ARG)
 
 COMMANDS = (
     Cmd(
+        "config", "Inspect or edit shared user Host Settings.",
+        "cli.commands.config", "in-process", root="none", json=True,
+        update_notice=False,
+        subcommands=(
+            Cmd("show", "Show effective Host Settings.", "cli.commands.config",
+                "in-process", root="none", json=True),
+            Cmd("set", "Save one Host Setting without applying host changes.",
+                "cli.commands.config", "in-process", root="none", json=True,
+                args=(
+                    Arg(("key",), "Dotted Host Setting key.", kind="positional", required=True),
+                    Arg(("value",), "Mode, boolean, or port.", kind="positional", required=True),
+                )),
+            Cmd("reset", "Remove an override and restore its default.",
+                "cli.commands.config", "in-process", root="none", json=True,
+                args=(Arg(("key",), "Dotted Host Setting key.",
+                          kind="positional", required=True),)),
+        ),
+    ),
+    Cmd(
         "context", "Inspect what one run step would receive.",
         "cli.commands.context", "in-process",
         root="registry", json=True, name_sugar=True,

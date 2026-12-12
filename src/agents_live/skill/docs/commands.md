@@ -1,7 +1,7 @@
 ---
 title: Agents Live commands
 description: Command reference for lifecycle, diagnostics, and repository operations
-ms.date: 2026-12-07
+ms.date: 2026-12-12
 ms.topic: reference
 ---
 
@@ -247,6 +247,34 @@ that ran the agent.
 
 ## Operations
 
+- `config [show]` shows effective user Host Settings without requiring a
+  repository. `config set KEY VALUE` saves an override; `config reset KEY`
+  removes it, restoring its default (or provider inheritance). All support
+  `--json`. The existing XDG user `agents-live/config.toml` retains its
+  repository registry and unrelated sections. Invalid values and unknown
+  keys inside Host Settings sections fail without rewriting the file.
+  Settings are preferences only in this slice: no updater runs, no WSL task
+  changes, and no dashboard auto-start or browser policy is applied yet.
+  Dashboard Settings and first-run `init` controls follow separately.
+  Host recovery and reboot wake are outside core.
+  Supported dotted keys and defaults:
+
+  | Key | Values | Default |
+  | --- | --- | --- |
+  | `updates.agents_live` | `auto`, `check`, `off` | `auto` |
+  | `updates.provider_default` | `auto`, `check`, `off` | `check` |
+  | `updates.providers.<cli-name>` | `auto`, `check`, `off` | Inherits `provider_default` |
+  | `wsl.keep_alive` | `true`, `false` | `false` |
+  | `dashboard.auto_start` | `true`, `false` | `false` |
+  | `dashboard.port` | Integer 1 through 65535 | `8231` |
+  | `dashboard.auto_open_browser` | `true`, `false` | `false` |
+
+  For example, `agents-live config set updates.providers.copilot auto`
+  opts that CLI into the future automatic updater. Plugin CLI names use
+  the same override table; dots in a CLI name remain part of that name.
+  `agents-live config set updates.agents_live off` disables self-update
+  policy. A future automatic update must wait for idle and use a side-by-side
+  generation swap; provider `check` means a read-only outdatedness check.
 - `--version` reports the installed version and its `release`, `candidate`,
   `development`, or `unknown` classification. Historical development artifacts also report their commit when encoded in
   the package version.
@@ -254,12 +282,16 @@ that ran the agent.
   stopped state, preceded by the same runtime identity. Started definitions
   with missing schedule or watcher registrations are flagged on their status
   line and in `trigger_liveness`. Its JSON envelope includes the runtime
-  identity in the additive `runtime` object.
+  identity in the additive `runtime` object and effective Host Settings in
+  `host_settings`, also summarized in readable output.
 - `doctor [--all-repos] [--repair] [--dry-run]` reports runtime health. A
   normal invocation checks and repairs only the selected repository; pass
   `--all-repos` to inspect every registered repository. It fails when a started
   definition has a missing schedule registration or active watcher. `--repair`
   invokes the same convergence path as lifecycle changes within that scope.
+  The Host Settings check validates user config and reports invalid values
+  without a traceback. `doctor --quick` also validates these settings before
+  trusting cached health.
 - `doctor --quick` is the fast agent-facing automatic-maintenance check. It
   always emits JSON. A cached host health record younger than 70 minutes
   returns immediately, including an actionable category and remedy when the
@@ -359,7 +391,8 @@ invocation   ::= "agents-live" pre_command* ( command post_command* | help_word 
 help_word    ::= "-h" | "--help" | "help" [ COMMAND | "--all" ] | "--version" | ""
 pre_command  ::= "--json" | "--repo" ( PATH | ALIAS )
 post_command ::= "--json" | "-h" | "--help" | "help"
-command      ::= context | run | start | stop | status | logs | smoketest | doctor | lock | init | upgrade | versions | migrate | uninstall | repos | ownership | completions | dashboard
+command      ::= config | context | run | start | stop | status | logs | smoketest | doctor | lock | init | upgrade | versions | migrate | uninstall | repos | ownership | completions | dashboard
+config       ::= "config" [ ( "show" | "set" KEY VALUE | "reset" KEY ) ]
 context      ::= "context" ( NAME | "--name" NAME ) [ "--role" ( "pre" | "agent" | "post" ) ] [ "--changed-files" VALUE ] [ ( "-p" | "--prompt" ) VALUE ] [ "--prompt-file" VALUE ] [ ( "-o" | "--option" ) VALUE ]
 run          ::= "run" ( NAME | "--name" NAME ) [ "--changed-files" VALUE ] [ ( "-p" | "--prompt" ) VALUE ] [ "--prompt-file" VALUE ] [ ( "-o" | "--option" ) VALUE ] [ "--quiet" ] [ "--timeout" VALUE ] [ "--no-retry" ]
 start        ::= "start" ( NAME | "--name" NAME | "--all" ) [ ( "--dry-run" | "-n" ) ] [ "--transfer-here" ] [ "--transfer-to" VALUE ]
@@ -389,6 +422,10 @@ stop_args ::= [ "--port" VALUE ] [ "--all" ]
 
 | command | dispatch | root | probes | JSON | all repos | name sugar | flags | summary |
 |---|---|---|---|---|---|---|---|---|
+| config | in-process | none |  | yes |  |  |  | Inspect or edit shared user Host Settings. |
+| config show | in-process | none |  | yes |  |  |  | Show effective Host Settings. |
+| config set | in-process | none |  | yes |  |  |  | Save one Host Setting without applying host changes. |
+| config reset | in-process | none |  | yes |  |  |  | Remove an override and restore its default. |
 | context | in-process | registry |  | yes |  | yes | --name, --role, --changed-files, -p, --prompt, --prompt-file, -o, --option | Inspect what one run step would receive. |
 | run | in-process | required |  | yes |  | yes | --name, --changed-files, -p, --prompt, --prompt-file, -o, --option, --quiet, --timeout, --no-retry | Execute an agent once. |
 | start | in-process | required | schedule, watch | yes |  | yes | --name, --all, --dry-run, -n, --transfer-here, --transfer-to | Start automatic runs for an agent. |

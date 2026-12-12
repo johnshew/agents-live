@@ -1,0 +1,230 @@
+"""Shared user config storage and typed Host Settings, without host mutation."""
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from collections.abc import MutableMapping
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Iterator, Literal
+
+UpdateMode = Literal["auto", "check", "off"]
+_PROVIDER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def config_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    home = Path(base).expanduser() if base else Path.home() / ".config"
+    return home / "agents-live" / "config.toml"
+
+
+def read() -> dict:
+    path = config_path()
+    try:
+        with path.open("rb") as stream:
+            return tomllib.load(stream)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"user config unreadable: {path}: {exc}") from exc
+
+
+@contextmanager
+def locked(operation: str) -> Iterator[None]:
+    try:
+        from ..runtime.hosts import system
+    except ImportError:
+        from runtime.hosts import system
+    with system.exclusive_lock(
+        config_path().parent / ".config.lock", blocking=True, kind="registry",
+        operation=operation,
+    ):
+        yield
+
+
+def write_sections(sections: dict) -> None:
+    """Replace named sections under the shared lock, retaining all other TOML."""
+    import tomlkit
+
+    try:
+        from .. import paths
+    except ImportError:
+        import paths
+    path = config_path()
+    try:
+        document = tomlkit.parse(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        document = tomlkit.document()
+    for key, value in sections.items():
+        if value is None:
+            document.pop(key, None)
+        elif isinstance(value, dict) and isinstance(document.get(key), MutableMapping):
+            _replace_table(document[key], value)
+        else:
+            document[key] = value
+    paths.atomic_write_text(path, tomlkit.dumps(document), mode=0o600)
+
+
+def _replace_table(table: MutableMapping, values: dict) -> None:
+    for key in list(table):
+        if key not in values:
+            del table[key]
+    for key, value in values.items():
+        if isinstance(value, dict) and isinstance(table.get(key), MutableMapping):
+            _replace_table(table[key], value)
+        else:
+            table[key] = value
+
+
+@dataclass(frozen=True)
+class UpdateSettings:
+    agents_live: UpdateMode = "auto"
+    provider_default: UpdateMode = "check"
+    providers: dict[str, UpdateMode] = field(default_factory=dict)
+
+    def provider_mode(self, name: str) -> UpdateMode:
+        return self.providers.get(name, self.provider_default)
+
+
+@dataclass(frozen=True)
+class WslSettings:
+    keep_alive: bool = False
+
+
+@dataclass(frozen=True)
+class DashboardSettings:
+    auto_start: bool = False
+    port: int = 8231
+    auto_open_browser: bool = False
+
+
+@dataclass(frozen=True)
+class HostSettings:
+    updates: UpdateSettings = field(default_factory=UpdateSettings)
+    wsl: WslSettings = field(default_factory=WslSettings)
+    dashboard: DashboardSettings = field(default_factory=DashboardSettings)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _table(data: dict, key: str, allowed: set[str]) -> dict:
+    value = data.get(key, {})
+    if not isinstance(value, dict):
+        raise ValueError(f"{key} must be a TOML table")
+    unknown = value.keys() - allowed
+    if unknown:
+        raise ValueError(
+            f"unknown Host Setting {key}.{sorted(unknown)[0]}; "
+            f"allowed keys: {', '.join(sorted(allowed))}")
+    return value
+
+
+def _mode(value: object, key: str) -> UpdateMode:
+    if value == "auto":
+        return "auto"
+    if value == "check":
+        return "check"
+    if value == "off":
+        return "off"
+    raise ValueError(f"{key} must be auto, check, or off")
+
+
+def _boolean(value: object, key: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be true or false (a TOML boolean)")
+    return value
+
+
+def _port(value: object) -> int:
+    if type(value) is not int or not 1 <= value <= 65535:
+        raise ValueError("dashboard.port must be an integer from 1 to 65535")
+    return value
+
+
+def _provider_name(name: str) -> None:
+    if not _PROVIDER.fullmatch(name):
+        raise ValueError(
+            "provider CLI name must start with a letter or number and contain "
+            "only letters, numbers, '.', '_', or '-'")
+
+
+def _settings(data: dict) -> HostSettings:
+    updates = _table(data, "updates", {"agents_live", "provider_default", "providers"})
+    overrides = updates.get("providers", {})
+    if not isinstance(overrides, dict):
+        raise ValueError("updates.providers must be a TOML table of CLI update modes")
+    providers = {}
+    for name, value in overrides.items():
+        _provider_name(name)
+        providers[name] = _mode(value, f"updates.providers.{name}")
+    wsl = _table(data, "wsl", {"keep_alive"})
+    dashboard = _table(data, "dashboard", {"auto_start", "port", "auto_open_browser"})
+    return HostSettings(
+        UpdateSettings(
+            _mode(updates.get("agents_live", "auto"), "updates.agents_live"),
+            _mode(updates.get("provider_default", "check"), "updates.provider_default"),
+            providers,
+        ),
+        WslSettings(_boolean(wsl.get("keep_alive", False), "wsl.keep_alive")),
+        DashboardSettings(
+            _boolean(dashboard.get("auto_start", False), "dashboard.auto_start"),
+            _port(dashboard.get("port", 8231)),
+            _boolean(dashboard.get("auto_open_browser", False),
+                     "dashboard.auto_open_browser"),
+        ),
+    )
+
+
+def load_host_settings() -> HostSettings:
+    try:
+        return _settings(read())
+    except ValueError as exc:
+        raise ValueError(
+            f"Host Settings in {config_path()}: {exc}; "
+            "use `agents-live config show` for settings or edit config.toml") from exc
+
+
+def change_host_setting(key: str, value: str | None) -> HostSettings:
+    """Set one override, or remove it to restore its effective default."""
+    parts = key.split(".", 2)
+    defaults = HostSettings().to_dict()
+    provider = len(parts) == 3 and parts[:2] == ["updates", "providers"]
+    if provider:
+        _provider_name(parts[2])
+    elif (len(parts) != 2 or parts[0] not in defaults
+          or parts[1] not in defaults[parts[0]] or parts[1] == "providers"):
+        raise ValueError(
+            f"unknown Host Setting {key!r}; use `agents-live config show` "
+            "or updates.providers.<cli-name>")
+    parsed: object = value
+    if value is not None:
+        if provider or parts[0] == "updates":
+            parsed = _mode(value, key)
+        elif key == "dashboard.port":
+            try:
+                parsed = _port(int(value))
+            except ValueError as exc:
+                raise ValueError("dashboard.port must be an integer from 1 to 65535") from exc
+        elif value not in {"true", "false"}:
+            raise ValueError(f"{key} must be true or false")
+        else:
+            parsed = value == "true"
+    with locked("host-config"):
+        data = read()
+        section = data.setdefault(parts[0], {})
+        if not isinstance(section, dict):
+            raise ValueError(f"{parts[0]} must be a TOML table; edit config.toml")
+        target = section.setdefault("providers", {}) if provider else section
+        if not isinstance(target, dict):
+            raise ValueError("updates.providers must be a TOML table; edit config.toml")
+        leaf = parts[2] if provider else parts[1]
+        if value is None:
+            target.pop(leaf, None)
+        else:
+            target[leaf] = parsed
+        settings = _settings(data)
+        write_sections({parts[0]: section})
+    return settings
