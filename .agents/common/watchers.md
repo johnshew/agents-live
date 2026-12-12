@@ -179,7 +179,7 @@ queue is `%LOCALAPPDATA%\agent-supervisor\wake-queue` on Windows, or
 The helper atomically publishes `<unique-id>.json` with only `id`, `provider`,
 `sessionUri`, `workspaceRoot`, `kind: "restart-health-check"`, and UTC
 `createdAt`, following the
-[extension request/receipt contract](../extensions/agent-standards-vscode/README.md#wake-request--receipt-contract).
+extension request/receipt contract in `extensions/agent-standards-vscode/README.md` in `johnshew/agent-standards`.
 Requests expire after 15 minutes; the extension must be running to consume them.
 While VS Code is closed, requests remain queued on disk, including expired
 ones, until the extension runs and consumes or rejects them. The helper does

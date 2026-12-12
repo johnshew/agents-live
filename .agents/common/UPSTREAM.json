@@ -1,7 +1,7 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "29193c92d3325937ea5c451af10747bf8f6d5383",
-  "synced_at_utc": "2026-12-12T15:04:46Z",
+  "synced_sha": "1eb995bc3b1b4b70acf330f57f9a709ef6dc727c",
+  "synced_at_utc": "2026-12-12T15:16:38Z",
   "wave": 1,
   "files": {
     "common/README.md": {
@@ -46,7 +46,7 @@
     },
     "common/watchers.md": {
       "local_path": ".agents/common/watchers.md",
-      "sha256": "0cd0edf00a1bda499815c25bcc7c8d14cba53eabcb8c64ffc602986e40eff5eb"
+      "sha256": "a2c7920c7992b59dd673ee417c834895a5b5e9b48b3a93c95bb39a61461c07d6"
     },
     "tools/board_watch.py": {
       "local_path": ".agents/tools/board_watch.py",
