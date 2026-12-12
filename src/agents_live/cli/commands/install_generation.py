@@ -46,6 +46,7 @@ def _populate(
     source: Path | None,
     version: str,
     target: Path,
+    plugin_requirements: tuple[str, ...] = (),
 ) -> None:
     _run(
         [
@@ -69,6 +70,7 @@ def _populate(
             "--reinstall-package",
             "agents-live",
             requirement,
+            *plugin_requirements,
         ],
         step="installing agents-live",
     )
@@ -106,6 +108,7 @@ def install(
     root: Path | None = None,
     activate: bool = False,
     provenance: deploy.generation.Provenance | None = None,
+    plugin_requirements: tuple[str, ...] = (),
 ) -> deploy.generation.Generation:
     """Build an exact generation through the shared uv-backed seam."""
     uv = find_uv()
@@ -113,7 +116,7 @@ def install(
         version,
         root=root,
         populate=lambda target: _populate(
-            uv, source, version, target),
+            uv, source, version, target, plugin_requirements),
         validate=lambda target: _validate(version, target),
         provenance=provenance,
     )
@@ -126,8 +129,11 @@ def activate_generation(
     generation: deploy.generation.Generation,
     *,
     root: Path | None = None,
+    idle_only: bool = False,
 ) -> None:
     """Quiesce started intent, select a version, and restart through it."""
+    from ..component_updates import Busy, require_idle
+
     install_root = root or deploy.layout.installation_root()
     previous = None
     disturbed = False
@@ -136,6 +142,8 @@ def activate_generation(
         with handoff.operation():
             try:
                 with handoff.gate(operation="activation"), handoff.commit(), contextlib.ExitStack() as stopping:
+                    if idle_only:
+                        require_idle()
                     installed = deploy.generation.load(generation.name, root=install_root)
                     if installed != generation:
                         raise deploy.generation.GenerationError(
@@ -163,6 +171,8 @@ def activate_generation(
                     disturbed = True
                     deploy.generation.activate(generation, root=install_root)
                 _maintain(generation)
+            except Busy:
+                raise
             except Exception as exc:
                 if disturbed:
                     try:
@@ -191,13 +201,15 @@ def activate_generation(
                             "after resolving the failure") from exc
                 raise deploy.generation.GenerationError(str(exc)) from exc
     except hostruntime.LockBusy as exc:
+        if idle_only:
+            raise Busy("runtime activation or convergence is in progress") from exc
         raise deploy.generation.GenerationError(
             "runtime activation or convergence is in progress; retry shortly") from exc
 
 
 def _maintain(generation: deploy.generation.Generation) -> None:
     _run(
-        [str(executable(generation)), "internal", "maintain"],
+        [str(executable(generation)), "internal", "maintain", "--skip-updates"],
         step=f"converging generation {generation.name}",
     )
 

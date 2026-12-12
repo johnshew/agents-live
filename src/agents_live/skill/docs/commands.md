@@ -251,13 +251,14 @@ that ran the agent.
   repository. `config set KEY VALUE` saves an override; `config reset KEY`
   removes it, restoring its default (or provider inheritance). All support
   `--json`. The existing XDG user `agents-live/config.toml` retains its
-  repository registry and unrelated sections. Invalid values and unknown
-  keys inside Host Settings sections fail without rewriting the file.
+  repository registry and unrelated sections. Unknown
+  keys inside Host Settings sections warn per key, retaining known settings.
+  Invalid values recover per key or malformed section with a warning.
+  Invalid `config set` input fails without rewriting the file.
   Recovery errors name `config reset <key>` or editing `config.toml` directly.
   Reset can remove an existing unknown key from a Host Settings table, and
-  removing the last provider override also removes its empty table.
-  Settings are preferences only in this slice: no updater runs, no WSL task
-  changes, and no dashboard auto-start or browser policy is applied yet.
+  removing the last override also removes its empty managed section.
+  Saving settings never changes WSL tasks or dashboard services.
   Dashboard Settings and first-run `init` controls follow separately.
   Host recovery and reboot wake are outside core.
   Supported dotted keys and defaults:
@@ -273,11 +274,34 @@ that ran the agent.
   | `dashboard.auto_open_browser` | `true`, `false` | `false` |
 
   For example, `agents-live config set updates.providers.copilot auto`
-  opts that CLI into the future automatic updater. Plugin CLI names use
+  opts that CLI into idle-only automatic updates. Plugin CLI names use
   the same override table; dots in a CLI name remain part of that name.
   `agents-live config set updates.agents_live off` disables self-update
-  policy. A future automatic update must wait for idle and use a side-by-side
-  generation swap; provider `check` means a read-only outdatedness check.
+  policy; provider `check` means a read-only outdatedness check.
+- `updates [--check | --apply] [--dry-run]` checks enabled components.
+  With no flags it only checks, as does `--check`. Explicit `--apply`
+  updates both `auto` and `check` components, never `off`; `--dry-run`
+  reports intended replacements without applying them. `--json` includes
+  per-component versions, last check/attempt timestamps, results, errors,
+  and busy deferrals. Explicit checks bypass the six-hour cache; periodic
+  maintenance checks and failed attempts wait six hours before retrying.
+  Busy pending updates retry from cached versions on the next maintenance
+  tick. Check and update failures appear in `agents-live logs`.
+  Runtime updates require a self-managed installation and use authenticated
+  official release wheels, validated side-by-side generations, plugin
+  dependency preservation, and rollback on activation failure. Run locks
+  across all repository state and managed provider children prevent updates.
+  The shared launch gate prevents a new run during replacement.
+  Built-in provider checks query npm metadata. Claude uses its native
+  `claude update`; Copilot and Codex replacement currently supports npm-owned
+  installations only and refuses to convert native installations to npm.
+  Missing provider CLIs are not installed. Plugins extend `ProviderCli.updates`
+  with per-host `ProviderUpdate` descriptors: latest-version argv,
+  optional safe upgrade argv with `{version}`, and optional npm ownership
+  guard. Current versions use `ProviderCli.probe_argv`. Plugins own the
+  safety of their declared updater; providers without metadata remain usable.
+  Atomic cached results live in the XDG state `component-updates.json`,
+  separate from user configuration, under a single-flight lock.
 - `--version` reports the installed version and its `release`, `candidate`,
   `development`, or `unknown` classification. Historical development artifacts also report their commit when encoded in
   the package version.
@@ -287,8 +311,9 @@ that ran the agent.
   line and in `trigger_liveness`. Its JSON envelope includes the runtime
   identity in the additive `runtime` object and effective Host Settings in
   `host_settings`, also summarized in readable output. Bad Host Settings
-  never hide agent status: both repository scopes use defaults and report a
-  warning on stderr or in the additive JSON `warnings` array.
+  never hide agent status: both repository scopes retain valid settings and
+  report warnings on stderr or in the additive JSON `warnings` array.
+  `component_updates` reports cached checks and failures without network calls.
 - `doctor [--all-repos] [--repair] [--dry-run]` reports runtime health. A
   normal invocation checks and repairs only the selected repository; pass
   `--all-repos` to inspect every registered repository. It fails when a started
@@ -298,12 +323,15 @@ that ran the agent.
   without a traceback. `doctor --quick` reports a failed settings check
   alongside its normal cached-health or maintenance-refresh checks; bad
   settings never short-circuit those checks.
+  Component update failures and unfinished attempts are also reported from
+  the cache, without contacting registries.
 - `doctor --quick` is the fast agent-facing automatic-maintenance check. It
   always emits JSON. A cached host health record younger than 70 minutes
   returns immediately, including an actionable category and remedy when the
   cached record is degraded. A missing, invalid, or stale record runs automatic
   maintenance once and checks again. The command exits nonzero unless a current
-  healthy record exists after that attempt. It checks only the runtime where it
+  healthy record exists after that attempt. Its health refresh skips component
+  checks and updates. It checks only the runtime where it
   runs.
 - `logs` and `logs timeline` query local event records. Default log columns
   include `run_id` and `has_transcript`. `logs transcript RUN_ID` renders one
@@ -397,7 +425,8 @@ invocation   ::= "agents-live" pre_command* ( command post_command* | help_word 
 help_word    ::= "-h" | "--help" | "help" [ COMMAND | "--all" ] | "--version" | ""
 pre_command  ::= "--json" | "--repo" ( PATH | ALIAS )
 post_command ::= "--json" | "-h" | "--help" | "help"
-command      ::= config | context | run | start | stop | status | logs | smoketest | doctor | lock | init | upgrade | versions | migrate | uninstall | repos | ownership | completions | dashboard
+command      ::= updates | config | context | run | start | stop | status | logs | smoketest | doctor | lock | init | upgrade | versions | migrate | uninstall | repos | ownership | completions | dashboard
+updates      ::= "updates" [ "--check" ] [ "--apply" ] [ "--dry-run" ]
 config       ::= "config" [ ( "show" | "set" KEY VALUE | "reset" KEY ) ]
 context      ::= "context" ( NAME | "--name" NAME ) [ "--role" ( "pre" | "agent" | "post" ) ] [ "--changed-files" VALUE ] [ ( "-p" | "--prompt" ) VALUE ] [ "--prompt-file" VALUE ] [ ( "-o" | "--option" ) VALUE ]
 run          ::= "run" ( NAME | "--name" NAME ) [ "--changed-files" VALUE ] [ ( "-p" | "--prompt" ) VALUE ] [ "--prompt-file" VALUE ] [ ( "-o" | "--option" ) VALUE ] [ "--quiet" ] [ "--timeout" VALUE ] [ "--no-retry" ]
@@ -428,6 +457,7 @@ stop_args ::= [ "--port" VALUE ] [ "--all" ]
 
 | command | dispatch | root | probes | JSON | all repos | name sugar | flags | summary |
 |---|---|---|---|---|---|---|---|---|
+| updates | in-process | none |  | yes |  |  | --check, --apply, --dry-run | Check or apply idle-only component updates. |
 | config | in-process | none |  | yes |  |  |  | Inspect or edit shared user Host Settings. |
 | config show | in-process | none |  | yes |  |  |  | Show effective Host Settings. |
 | config set | in-process | none |  | yes |  |  |  | Save one Host Setting without applying host changes. |

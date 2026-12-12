@@ -12,8 +12,9 @@ ms.topic: concept
 Proposal for [#668](https://github.com/johnshew/agents-live/issues/668),
 recorded on 2026-12-11 and refined by developer directive `cos-379` on
 2026-12-12. Slice 1 implements the shared Host Settings model and CLI
-inspection/editing only. Automatic execution remains proposed behavior.
-The issue remains open for Slices 2 and 3.
+inspection/editing. Slice 2 implements idle-only runtime maintenance,
+provider update descriptors, explicit `updates` CLI, and cached diagnostics.
+Slice 3 Dashboard Settings and first-run controls remain separate work.
 
 The goal is to keep Agents Live and built-in or plugin-registered provider
 CLIs current between runs without interrupting agent execution or scheduled
@@ -36,12 +37,9 @@ dispatch.
 
 ## Gaps
 
-- No latest-version or outdatedness check, or automated update, for
-  built-in or plugin-registered provider CLIs.
-- No unattended component update cadence.
-- No plugin-extensible update/check hook on `ProviderCli`.
-- No update-specific active-run and file-lock guard coordinating runtime
-  and provider CLI maintenance.
+- Dashboard Settings and first-run controls remain for Slice 3.
+- Copilot and Codex automatic replacement currently supports npm-owned
+  installations only; native installers must be updated manually.
 
 ## Proposed low-risk design
 
@@ -105,15 +103,15 @@ All host-facing entry points share this model: Dashboard Settings,
 them alongside cached quick-health or maintenance-refresh results, without
 skipping those checks. Unknown keys inside managed sections and invalid
 values report recovery through `config reset <key>` or directly editing
-`config.toml`. Status continues listing agents with default Host Settings
-and a warning (including JSON `warnings`), for either repository scope.
-Reset can remove an unknown key and prunes the last provider override's
-empty table.
+`config.toml`. Status continues listing agents, retaining valid Host Settings
+and recovering invalid values individually with warnings (including JSON
+`warnings`), for either repository scope.
+Reset can remove an unknown key and prunes every empty managed table.
 Unrelated top-level sections and repository registry entries are preserved
 with atomic writes under the existing config lock.
 
-Saving a preference does not enable services or execute updates. Slice 2
-adds the background update runner; Slice 3 adds Dashboard Settings and
+Saving a preference does not enable services or execute updates immediately.
+Slice 2 adds the periodic update runner; Slice 3 adds Dashboard Settings and
 first-run `init` controls and applies the relevant host preferences.
 The earlier proposed `mode`, `self_upgrade`, and `interval_hours` fields
 are not part of the Slice 1 schema. Maintenance cadence and retry eligibility
@@ -149,6 +147,32 @@ deferrals and failures. Explicit output does not require routine
 maintenance notifications when nothing changed.
 
 ## Implementation verification
+
+Slice 2 uses `cli/component_updates.py` with injected version checkers and
+command runners. This composition belongs in the CLI layer so the pure
+agent and runtime ports do not import each other.
+Periodic maintenance checks every six hours, including failure
+backoff. Busy pending updates retry from cached versions at the next tick.
+`agents-live updates [--check | --apply] [--dry-run] [--json]` provides explicit
+checks or updates. Explicit apply includes check policies but never off.
+Provider metadata is declared per host through `ProviderCli.updates` and
+`ProviderUpdate`; no provider-name branches are added to core.
+
+The runtime stages authenticated official release wheels, includes installed
+plugin dependency versions before sealing, validates the CLI and plugin
+compatibility, then invokes existing generation activation and rollback with
+an additional active-run check under the launch gate. Normal manual
+activation retains its prior behavior. A run starting during staging prevents
+activation. Provider replacement holds the launch gate through health
+verification. Native Copilot/Codex installs are never converted to npm.
+
+State writes use the single-flight component lock and atomic replacement
+under XDG state. Status and doctor read the cache without registry calls.
+Quick doctor's health refresh explicitly skips component maintenance.
+Portable tests inject all package/network effects and exercise busy runs,
+provider children, lock contention, admission races, policy inheritance,
+plugin metadata, dry runs, cached diagnostics, failure backoff, and real
+generation rollback in disposable installation roots.
 
 Implementation under [#668](https://github.com/johnshew/agents-live/issues/668)
 should add portable unit and seam tests for idle gating, concurrent run

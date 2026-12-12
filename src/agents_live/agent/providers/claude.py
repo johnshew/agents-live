@@ -8,6 +8,7 @@ from ..values import (
     Launch,
     ProviderCapabilities,
     ProviderCli,
+    ProviderUpdate,
     ProviderRuntime,
     ProviderTranscript,
     RawOutput,
@@ -31,6 +32,10 @@ class ClaudeProvider(ProviderBase):
         probe_argv=("--version",),
         install_commands=(("windows", "winget install Anthropic.ClaudeCode"),),
         minimum_version=(2, 1, 263),
+        updates=tuple((host, ProviderUpdate(
+            ("npm", "view", "@anthropic-ai/claude-code", "version", "--json"),
+            ("claude", "update"),
+        )) for host in ("linux", "wsl", "macos", "windows")),
     )
     capabilities = ProviderCapabilities(
         modes=frozenset({"plan", "write", "pipeline"}),

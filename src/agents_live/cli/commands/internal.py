@@ -23,7 +23,7 @@ from ...runtime.grammars import parse_watch, validate_watch_paths
 from ...runtime.hosts import filesystem as watchsource
 from ...runtime.watchloop import run as run_watchloop
 from ...state import registry as repos
-from .. import lifecycle
+from .. import component_updates as updates, lifecycle
 
 
 _AGENT_FAILURE_THRESHOLD = 3
@@ -51,6 +51,7 @@ def main(
     maintain = commands.add_parser("maintain")
     maintain.add_argument("--quiet", action="store_true")
     maintain.add_argument("--dry-run", action="store_true")
+    maintain.add_argument("--skip-updates", action="store_true")
     commands.add_parser("liveness")
     install_liveness = commands.add_parser("install-liveness")
     install_liveness.add_argument("--distro")
@@ -63,7 +64,8 @@ def main(
         install(args.distro)
         return 0
     if args.command == "maintain":
-        return _maintain(dry_run=args.dry_run, metadata=metadata)
+        return _maintain(dry_run=args.dry_run, metadata=metadata,
+                         update_components=not args.skip_updates)
     if args.command == "watch-observe":
         return watcher.supervise(args.session)
     if args.command == "watch-supervise":
@@ -81,6 +83,7 @@ def _maintain(
     *,
     dry_run: bool,
     metadata: runtime.artifacts.InvocationMetadata | None = None,
+    update_components: bool = True,
 ) -> int:
     if dry_run:
         return _maintain_once(dry_run=True)
@@ -109,7 +112,8 @@ def _maintain(
         for attempt in range(2):
             try:
                 code = _maintain_once(dry_run=False, outcome=end,
-                                      run_id=fields["correlation_id"])
+                                      run_id=fields["correlation_id"],
+                                      update_components=update_components)
                 break
             except lifecycle.PlanChanged:
                 end.update(
@@ -146,7 +150,7 @@ def _maintain(
 
 
 def _maintain_once(*, dry_run: bool, outcome: dict | None = None,
-                   run_id: str = "") -> int:
+                   run_id: str = "", update_components: bool = True) -> int:
     outcome = outcome if outcome is not None else {}
     try:
         if dry_run:
@@ -276,6 +280,14 @@ def _maintain_once(*, dry_run: bool, outcome: dict | None = None,
     )
     paths.atomic_write_text(
         paths.health_beacon_path(), json.dumps(payload, indent=2) + "\n")
+    if update_components:
+        try:
+            update_result = updates.maintain()
+            outcome["component_updates"] = update_result
+        except (OSError, ValueError, RuntimeError) as exc:
+            # A broken updater must not stop successful dispatch convergence.
+            outcome["component_updates"] = {"ok": False, "error": str(exc)}
+            adminlog.record("component_update", status="error", message=str(exc))
     return 0
 
 

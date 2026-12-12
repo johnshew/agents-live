@@ -216,6 +216,19 @@ class RunArtifact:
 
 
 @dataclass(frozen=True)
+class ProviderUpdate:
+    """Provider-owned argv, with an exact ``{version}`` update placeholder.
+
+    An npm package restricts updates to an existing npm-owned executable;
+    native installations are checked but never silently converted to npm.
+    """
+
+    latest_argv: tuple[str, ...]
+    upgrade_argv: tuple[str, ...] = ()
+    npm_package: str | None = None
+
+
+@dataclass(frozen=True)
 class ProviderCli:
     """How a host reaches this provider's command-line tool.
 
@@ -232,6 +245,11 @@ class ProviderCli:
     help_argvs: tuple[tuple[str, ...], ...] = (("--help",),)
     install_commands: tuple[tuple[str, str], ...] = ()
     minimum_version: tuple[int, int, int] | None = None
+    updates: tuple[tuple[str, ProviderUpdate], ...] = ()
+
+    def update_descriptor(self, host: str) -> ProviderUpdate | None:
+        return next((value for platform, value in self.updates
+                     if platform == host), None)
 
     def version_error(self, output: str) -> str | None:
         if self.minimum_version is None:

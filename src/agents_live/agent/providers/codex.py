@@ -11,6 +11,7 @@ from ..values import (
     Launch,
     ProviderCapabilities,
     ProviderCli,
+    ProviderUpdate,
     ProviderRuntime,
     ProviderTranscript,
     RawOutput,
@@ -31,6 +32,11 @@ class CodexProvider(ProviderBase):
     cli = ProviderCli(
         executable="codex",
         probe_argv=("--version",),
+        updates=tuple((host, ProviderUpdate(
+            ("npm", "view", "@openai/codex", "version", "--json"),
+            ("npm", "install", "--global", "@openai/codex@{version}"),
+            npm_package="@openai/codex",
+        )) for host in ("linux", "wsl", "macos", "windows")),
         help_argvs=(("--help",), ("exec", "--help")),
         install_commands=(
             ("linux", "curl -fsSL https://chatgpt.com/codex/install.sh | sh"),

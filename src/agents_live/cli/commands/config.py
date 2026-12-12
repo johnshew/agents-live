@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 
 from ... import preflight
 from ...state import user_config
@@ -18,11 +19,14 @@ def main(argv: list[str] | None = None) -> int:
     reset = actions.add_parser("reset", help="Restore one setting's default")
     reset.add_argument("key")
     args = parser.parse_args(argv)
+    warnings: list[str] = []
     try:
         settings = (
             user_config.change_host_setting(
-                args.key, args.value if args.action == "set" else None)
-            if args.action in {"set", "reset"} else user_config.load_host_settings()
+                args.key, args.value if args.action == "set" else None,
+                warnings=warnings)
+            if args.action in {"set", "reset"}
+            else user_config.load_host_settings(warnings=warnings)
         )
     except (OSError, ValueError) as exc:
         preflight.emit_failure("config", str(exc))
@@ -31,8 +35,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({
             "ok": True, "path": str(user_config.config_path()),
             "host_settings": settings.to_dict(),
+            "warnings": warnings,
         }))
     else:
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
         print(f"Host Settings: {user_config.config_path()}")
         for section, values in settings.to_dict().items():
             for key, value in values.items():
