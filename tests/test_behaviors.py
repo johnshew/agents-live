@@ -7897,7 +7897,8 @@ class TestInstallationGenerations(unittest.TestCase):
     def test_relative_install_roots_and_sources_survive_neutral_subprocess_cwd(self) -> None:
         version = "9.9.8"
         wheel = self._package_wheel(version)
-        with contextlib.chdir(self.temporary.name):
+        base = Path(self.temporary.name).resolve()
+        with contextlib.chdir(base):
             for explicit in (True, False):
                 root = Path("explicit" if explicit else "environment")
                 with self.subTest(explicit=explicit), mock.patch.dict(os.environ, {
@@ -7907,7 +7908,7 @@ class TestInstallationGenerations(unittest.TestCase):
                 }):
                     built = install_generation.install(
                         version, source=Path(wheel.name), root=root if explicit else None)
-                    expected = Path(self.temporary.name) / root / "versions" / version
+                    expected = base / root / "versions" / version
                     self.assertEqual(expected, built.path.resolve())
                     self.assertTrue(deploy.layout.is_sealed(expected))
                     install_generation.validate(built)
@@ -7917,7 +7918,7 @@ class TestInstallationGenerations(unittest.TestCase):
                         [sys.executable, "-c",
                          "import os; print(os.environ['AGENTS_LIVE_INSTALL_ROOT'])"],
                         step="checking inherited installation root", capture=True)
-                    self.assertEqual(str(Path(self.temporary.name) / root), inherited_root)
+                    self.assertEqual(str(base / root), inherited_root)
 
     def test_hidden_install_seam_builds_and_activates_an_exact_wheel(
             self) -> None:
