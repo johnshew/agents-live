@@ -111,11 +111,12 @@ class HostSettings:
         return asdict(self)
 
 
-def _warn(message: str, warnings: list[str] | None) -> None:
+def _warn(message: str, warnings: list[str] | None, *, edit_only: bool = False) -> None:
+    recovery = ("edit config.toml directly" if edit_only else
+                "use `agents-live config reset <key>` to remove the bad setting "
+                "or edit config.toml directly")
     message = (
-        f"Host Settings in {config_path()}: {message}; "
-        "use `agents-live config reset <key>` to remove the bad setting "
-        "or edit config.toml directly")
+        f"Host Settings in {config_path()}: {message}; {recovery}")
     if warnings is None:
         python_warnings.warn(message, stacklevel=3)
     else:
@@ -128,7 +129,7 @@ def _table(
     value = data.get(key, {})
     if not isinstance(value, dict):
         recovery = "; component updates disabled (off)" if key == "updates" else ""
-        _warn(f"{key} must be a TOML table{recovery}", warnings)
+        _warn(f"{key} must be a TOML table{recovery}", warnings, edit_only=True)
         return {}
     unknown = value.keys() - allowed
     for name in sorted(unknown):
@@ -231,8 +232,7 @@ def load_host_settings(warnings: list[str] | None = None) -> HostSettings:
     except ValueError as exc:
         raise ValueError(
             f"Host Settings in {config_path()}: {exc}; "
-            "use `agents-live config reset <key>` to remove the bad setting "
-            "or edit config.toml directly") from exc
+            "edit config.toml directly") from exc
     return _settings(data, warnings)
 
 

@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
 import json
 import os
 import re
@@ -1027,6 +1028,48 @@ def _assert_aggregate_run(port: int, directory: Path,
     _say(f"{mode}: aggregate Run kept repository-qualified evidence")
 
 
+def _assert_loopback_requests(port: int, mode: str) -> None:
+    socket_path = "/_nicegui_ws/socket.io/?EIO=4&transport="
+    for path, expected in (("/", 200), (socket_path + "polling", 200),
+                           (socket_path + "websocket", 101)):
+        valid = [
+            {"Host": f"{host}:{port}", "Origin": f"http://{host}:{port}"}
+            for host in ("127.0.0.1", "localhost", "[::1]")
+        ]
+        invalid = [
+            {"Host": "evil.example"},
+            {"Host": f"127.0.0.1:{port % 65535 + 1}"},
+            {"Host": "localhost"},
+            {"Origin": "https://evil.example"},
+            {"Origin": "null"},
+            {"Origin": f"http://127.0.0.1:{port % 65535 + 1}"},
+        ]
+        for headers, status in [({}, expected), *((item, expected) for item in valid),
+                                *((item, 403) for item in invalid)]:
+            request_headers = dict(headers)
+            if expected == 101:
+                request_headers.update({
+                    "Connection": "Upgrade", "Upgrade": "websocket",
+                    "Sec-WebSocket-Version": "13",
+                    "Sec-WebSocket-Key": "SGVsbG9Xb3JsZDEyMzQ1Ng==",
+                })
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            try:
+                connection.request("GET", path, headers=request_headers)
+                response = connection.getresponse()
+                body = response.read()
+                if response.status != status:
+                    raise ReadinessError(
+                        f"{mode}: {path} with {headers} returned {response.status}, expected {status}")
+                if status == 403 and response.getheader("Access-Control-Allow-Origin") is not None:
+                    raise ReadinessError(f"{mode}: rejected request echoed CORS origin: {headers}")
+                if status == 200 and path.endswith("polling") and not body.startswith(b'0{"sid":'):
+                    raise ReadinessError(f"{mode}: Socket.IO did not open a polling session")
+            finally:
+                connection.close()
+    _say(f"{mode}: real page, Socket.IO and WebSocket enforce loopback Host/Origin")
+
+
 def _assert_abortive_disconnect_survives(
         process: subprocess.Popen, port: int, mode: str) -> None:
     if os.name != "nt":
@@ -1176,6 +1219,7 @@ def _check(launcher: list[str], directory: Path, environment: dict[str, str],
         started = time.perf_counter()
         payload = _await_rows(process, port, mode)
         _assert_row(payload, mode, started=True)
+        _assert_loopback_requests(port, mode)
         watcher_health = _watcher_health_label(
             payload["agents"][0].get("watcher_liveness"))
         assert watcher_health is not None

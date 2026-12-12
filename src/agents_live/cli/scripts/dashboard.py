@@ -57,7 +57,7 @@ from agents_live.cli.scripts.dashboard_collection import DashboardCollector  # n
 from agents_live.obs import query as obs_query  # noqa: E402
 from agents_live.runtime.hosts import system as hostruntime  # noqa: E402
 from agents_live.state import ownership, registry as repos, user_config  # noqa: E402
-from nicegui import app, ui  # noqa: E402
+from nicegui import app, core, ui  # noqa: E402
 from nicegui import run as ng_run  # noqa: E402
 
 dashboard_settings.install(app)
@@ -3540,6 +3540,8 @@ def main() -> None:
         dashboards.record(args.port, os.getpid(), REPO_ROOT)
         atexit.register(dashboards.forget, args.port, os.getpid())
 
+    if not app.is_started:
+        core.sio.eio.cors_allowed_origins = dashboard_settings.loopback_origins(args.port)
     build_page()
     app.on_exception(lambda exc: _safe_ui(ui.notify, f"error: {exc}", type="negative"))
     previous_interrupt = signal.getsignal(signal.SIGINT)

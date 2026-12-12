@@ -13931,6 +13931,7 @@ except KeyboardInterrupt:
                 mock.patch.dict(check.__globals__, {
                     "READY_TIMEOUT_S": 5.0,
                     "POLL_INTERVAL_S": 0.05,
+                    "_assert_loopback_requests": mock.Mock(),
                 }):
             for outcome in ("serve", "fail"):
                 with self.subTest(outcome=outcome):

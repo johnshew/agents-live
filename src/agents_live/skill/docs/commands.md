@@ -266,7 +266,8 @@ that ran the agent.
   The dashboard Settings dialog includes Host Settings, provider overrides,
   cached update checks and failures, Check for updates, and Update now.
   Update now uses the same idle/admission and off-policy gates as `updates
-  --apply`; checking never installs. Invalid settings warn without preventing
+  --apply`, including retrying a previously failed version; checking never installs.
+  Invalid settings warn without preventing
   dashboard startup. Host services and scheduled tasks are not installed.
   The localhost-only `/api/host-settings` GET returns settings, cached
   components, warnings and a `csrf_token`. POST accepts
@@ -275,6 +276,10 @@ that ran the agent.
   POST `/api/host-settings/updates` accepts `{"action":"check"}` or
   `{"action":"apply"}`. Both POST endpoints require the token in
   `X-Agents-Live-CSRF`; cross-origin and nonlocal requests are rejected.
+  JSON bodies above 64 KiB return HTTP 413, including streamed bodies.
+  Every dashboard HTTP request and WebSocket upgrade, including Socket.IO,
+  requires a loopback Host on the listening port. Origin, if present, must
+  also be a loopback HTTP origin on that port; foreign and null origins are rejected.
   Host recovery and reboot wake are outside core.
   Supported dotted keys and defaults:
 
@@ -387,6 +392,10 @@ that ran the agent.
   prompt. Existing preferences are preserved; this step runs no update checks
   or upgrades and installs no services. Per-provider overrides can be changed
   later in Dashboard Host Settings or with `config set`.
+  Unreadable user config prints a warning and skips settings prompts,
+  repository enrollment, and runtime convergence, but still installs the skill
+  and exits successfully. Repair `config.toml` directly and rerun `init`.
+  Ctrl-C during settings prompts skips the remaining prompts without a traceback.
 - `upgrade` upgrades the tool or its installed skill payload. An installed
   self-managed runtime resolves and verifies the official latest stable release,
   stages it beside the active generation, and switches the `current` link;

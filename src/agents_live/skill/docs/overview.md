@@ -74,7 +74,8 @@ if activation fails. Provider updates require explicit `auto` policy or
 `agents-live updates --apply`; `updates --check` only checks, and `--dry-run`
 refreshes the check cache while installing nothing. All support `--json`.
 Failed releases are not automatically reapplied until a newer version is
-available; explicit `updates --apply` can retry them.
+available; explicit `updates --apply` or dashboard Update now retries a
+previously failed version, subject to idle and off-policy gates.
 Saving settings does not change host services. Dashboard Settings includes a
 Host Settings panel with per-provider overrides, cached versions and failures,
 Check for updates, and Update now. First-run interactive `init` shows the
@@ -82,6 +83,11 @@ shared defaults and offers configuration; `--yes`, `--non-interactive`, and
 non-TTY runs never prompt or run upgrades. Dashboard launches use the saved
 port and browser preference unless `--port`, `--open`, or `--no-open` overrides
 them. Auto-start and WSL keep-alive remain preferences, not service installers.
+Unreadable user config warns and skips optional settings, repository enrollment,
+and runtime convergence during `init`, without blocking skill installation.
+Ctrl-C during settings prompts skips the remaining prompts.
+All dashboard pages, APIs, and socket connections require loopback Host and
+Origin headers on the listening port (Origin may be absent).
 Unknown settings produce per-key
 warnings without discarding valid settings. Invalid update policies disable
 the affected updates (`off`); other invalid settings use their defaults,

@@ -10,6 +10,7 @@ from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ...agent import providers
 from ...state import user_config
@@ -17,6 +18,35 @@ from .. import component_updates
 
 _CSRF_TOKEN = secrets.token_urlsafe(32)
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_MAX_JSON_BYTES = 64 * 1024
+
+
+def loopback_origins(port: int) -> list[str]:
+    return [f"http://{host}:{port}" for host in ("localhost", "127.0.0.1", "[::1]")]
+
+
+class LoopbackGuard:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in {"http", "websocket"}:
+            headers = scope.get("headers", [])
+            hosts = [value.decode("latin-1") for key, value in headers if key == b"host"]
+            origins = [value.decode("latin-1") for key, value in headers if key == b"origin"]
+            server = scope.get("server")
+            allowed = loopback_origins(server[1]) if server is not None else []
+            authorities = {origin.removeprefix("http://") for origin in allowed}
+            if (len(hosts) != 1 or hosts[0].lower() not in authorities
+                    or (origins and (len(origins) != 1 or origins[0] not in allowed))):
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    await JSONResponse(
+                        {"ok": False, "error": "Dashboard requires a loopback Host and Origin "
+                         "on its listening port"}, status_code=403)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
 
 
 def _require_local(request: Request, *, mutation: bool = False) -> None:
@@ -86,14 +116,22 @@ def update(payload: dict) -> dict:
 
 
 def install(app) -> None:
+    if not any(item.cls is LoopbackGuard for item in app.user_middleware):
+        app.add_middleware(LoopbackGuard)
+
     async def get_settings(request: Request) -> JSONResponse:
         _require_local(request)
         return JSONResponse({**await asyncio.to_thread(snapshot), "csrf_token": _CSRF_TOKEN})
 
     async def mutate(request: Request) -> JSONResponse:
         _require_local(request, mutation=True)
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > _MAX_JSON_BYTES:
+                raise HTTPException(413, "Host Settings JSON body exceeds 64 KiB")
+            body.extend(chunk)
         try:
-            payload = await request.json()
+            payload = json.loads(body)
         except ValueError:
             return JSONResponse({"ok": False, "error": "Expected a JSON object"}, status_code=400)
         if not isinstance(payload, dict):

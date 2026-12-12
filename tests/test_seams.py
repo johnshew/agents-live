@@ -187,6 +187,47 @@ class TempRepository(unittest.TestCase):
 
 
 class TestHostSettings(TempRepository):
+    def test_init_installs_skill_when_user_config_is_unreadable(self):
+        config = user_config.config_path()
+        config.parent.mkdir(parents=True)
+        config.write_bytes(b"[updates\n")
+        for unreadable in (False, True):
+            with (
+                self.subTest(unreadable=unreadable),
+                mock.patch.object(sys, "argv", ["init"]),
+                mock.patch.object(init.paths, "global_root", return_value=self.root / "global"),
+                mock.patch.object(init.plugins, "validation_errors", return_value=()),
+                mock.patch.object(init.completions, "update_best_effort", return_value=()),
+                mock.patch.object(init.lifecycle, "converge") as converge,
+                mock.patch.object(sys.stdin, "isatty", return_value=True),
+                mock.patch.object(sys.stdout, "isatty", return_value=True),
+                mock.patch("builtins.input", side_effect=AssertionError("unexpected prompt")),
+                mock.patch.dict(os.environ, {"AGENTS_LIVE_INIT_REPO": str(self.root)}),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as errors,
+                (mock.patch.object(user_config, "read", side_effect=PermissionError("unreadable config"))
+                 if unreadable else contextlib.nullcontext()),
+            ):
+                self.assertEqual(0, init.main())
+                self.assertIn("Host Settings setup skipped", errors.getvalue())
+                self.assertIn("config.toml", errors.getvalue())
+                converge.assert_not_called()
+                for root in (self.root, self.root / "global"):
+                    self.assertTrue((root / ".claude" / "skills" / "agents-live" / "SKILL.md").is_file())
+                self.assertEqual(b"[updates\n", config.read_bytes())
+
+    def test_init_host_settings_interrupt_skips_remaining_prompts(self):
+        for answers in ([KeyboardInterrupt()], ["yes", KeyboardInterrupt()]):
+            with (
+                self.subTest(answers=answers),
+                mock.patch("builtins.input", side_effect=answers),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as errors,
+            ):
+                init._host_settings_setup(interactive=True)
+                self.assertIn("remaining preferences unchanged", errors.getvalue())
+                self.assertFalse(user_config.config_path().exists())
+
     def test_init_host_settings_noninteractive_and_first_run_configuration(self):
         for flags, tty in ((["--yes"], True), (["--non-interactive"], True), ([], False)):
             with (
@@ -533,6 +574,10 @@ class TestHostSettings(TempRepository):
                 self.assertEqual(2, len(messages), messages)
                 for key in bad_keys:
                     self.assertTrue(any(f"{key} must" in item for item in messages))
+                for message in messages:
+                    if "must be a TOML table" in message and "updates.providers" not in message:
+                        self.assertIn("edit config.toml directly", message)
+                        self.assertNotIn("config reset", message)
                 if malformed.startswith("updates"):
                     self.assertEqual(9000, settings.dashboard.port)
                     self.assertEqual("off", settings.updates.agents_live)
@@ -8211,6 +8256,25 @@ class TestDashboardRepositorySurface(TempRepository):
         self.assertEqual(403, remote.get("/api/host-settings").status_code)
         self.assertFalse(user_config.config_path().exists())
 
+    def test_host_settings_api_limits_json_bodies_before_mutation(self):
+        client = self._settings_client()
+        headers = {"X-Agents-Live-CSRF": client.get(
+            "/api/host-settings").json()["csrf_token"]}
+        payload = json.dumps({
+            "action": "set", "key": "dashboard.port", "value": "9231"}).encode()
+        for endpoint in ("/api/host-settings", "/api/host-settings/updates"):
+            for streamed in (False, True):
+                with self.subTest(endpoint=endpoint, streamed=streamed):
+                    body = payload + b" " * (64 * 1024 + 1 - len(payload))
+                    response = client.post(endpoint, headers=headers,
+                                           content=iter((body[:100], body[100:])) if streamed else body)
+                    self.assertEqual(413, response.status_code)
+                    self.assertFalse(user_config.config_path().exists())
+        response = client.post("/api/host-settings", headers=headers,
+                               content=payload + b" " * (64 * 1024 - len(payload)))
+        self.assertTrue(response.json()["ok"], response.text)
+        self.assertEqual(9231, user_config.load_host_settings().dashboard.port)
+
     def test_host_settings_api_warns_and_updates_fail_closed_without_network(self):
         from agents_live.cli import component_updates
         client = self._settings_client()
@@ -8306,11 +8370,25 @@ class TestDashboardRepositorySurface(TempRepository):
             with (
                 mock.patch.object(sys, "argv", ["dashboard.py", *flags]),
                 mock.patch.object(dashboard, "build_page"),
+                mock.patch.object(dashboard.app, "is_started", False),
                 mock.patch.object(dashboard.ui, "run") as run_ui,
             ):
                 dashboard.main()
             self.assertEqual(expected_port, run_ui.call_args.kwargs["port"])
             self.assertEqual(show, run_ui.call_args.kwargs["show"])
+            self.assertEqual(
+                [f"http://{host}:{expected_port}" for host in ("localhost", "127.0.0.1", "[::1]")],
+                dashboard.core.sio.eio.cors_allowed_origins)
+        allowed = dashboard.core.sio.eio.cors_allowed_origins
+        with (
+            mock.patch.object(sys, "argv", ["dashboard.py", "--port", "next"]),
+            mock.patch.dict(os.environ, {dashboard.SELECTED_PORT_ENV: ""}),
+            mock.patch.object(dashboard, "build_page"),
+            mock.patch.object(dashboard.app, "is_started", True),
+            mock.patch.object(dashboard.ui, "run"),
+        ):
+            dashboard.main()
+        self.assertEqual(allowed, dashboard.core.sio.eio.cors_allowed_origins)
 
     def test_dashboard_repository_settings_mutate_the_registry(self) -> None:
         dashboard = self._dashboard_module()
