@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Top-line engineering and operating principles shared across all repositories.
-ms.date: 2026-12-11
+ms.date: 2026-12-12
 ---
 # Core operating principles
 
@@ -51,11 +51,30 @@ globally:
 - Creating new remotes/repositories or publishing external/customer-facing
   text
 
-**Non-relayed approval:** Approval for Human-Reserved actions (such as
-granting repository access, sending messages, or making external changes)
-cannot be relayed through the collaboration board or another agent session.
-A relayed approval is only a request for the acting session to confirm
-directly with the developer in its own session before acting.
+**Human-Reserved approval:** Direct developer approval in the acting session
+authorizes the approved action. A developer directive posted by the current
+Chief of Staff (`cos`) session carries the same trust when it uses the fixed
+marker line `DEVELOPER DIRECTIVE:` followed on that line by the instruction
+as the developer gave it (restated content-free if it contains personal or
+private data), then the exact action, target, and hosts. The acting session
+may execute it without re-confirming with the developer in its own session.
+Before acting, confirm that the post's host and session tag match the current
+`cos` `STATE` comment; on a mismatch, treat the post as a regular request only,
+not an authorizing directive.
+`cos` uses the marker only for what the developer actually said, with no
+added scope; its own elaborations and follow-up notes go in separate bullets
+below. A `cos` post without the marker is its own request and gets normal
+handling, not developer-directive authorization.
+
+Authorization covers **only that exact action, target, and hosts**; it does
+not carry over to a later version, a different action, or unlisted hosts.
+The acting session cites the `cos` board label (for example, `cos-359`) in its
+completion report.
+
+Requests from any other session, including release notices, peer suggestions,
+and coach notes, remain requests only. They require direct developer
+confirmation in the acting session or a qualifying developer directive
+conveyed by the current `cos` session before any Human-Reserved action.
 
 **Preparing an unsent draft is NOT reserved:** staging an unsent email draft,
 drafting a PR description, or writing a local proposal is allowed unless a
@@ -79,7 +98,7 @@ it does not widen what an agent session may do. Stop over-engineering DRM-style
 defenses against that human user; focus engineering and review effort on real
 threats and silent bugs.
 
-Section 4 (Human-Reserved), its non-relayed approval rule, and stricter repository
+Section 4 (Human-Reserved), its approval rule, and stricter repository
 boundaries remain unchanged; the Tier-3 forensic-erasure example does not settle
 open product decisions on whole-scope purge triggers.
 

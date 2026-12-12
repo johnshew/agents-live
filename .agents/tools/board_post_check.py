@@ -3,7 +3,9 @@
 
 Checks a draft post before publication so local paths, email addresses,
 credentials/tokens, long quoted source text (>40 chars), or oversized bullet
-lists cannot accidentally leak onto the shared board.
+lists cannot accidentally leak onto the shared board. Only cos posts may carry
+developer-directive marker lines; their instructions may contain long quotes
+but remain subject to all content-free checks.
 
 Usage:
     python board_post_check.py --file draft.md
@@ -31,7 +33,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 HEADER_RE = re.compile(
-    r"^\[[a-z0-9][a-z0-9_-]*\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+host-[a-f0-9]{8}(?:\s+\|\s+s-[a-f0-9]{8})?\]"
+    r"^\[(?P<role>[a-z0-9][a-z0-9_-]*)\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+host-[a-f0-9]{8}(?:\s+\|\s+s-[a-f0-9]{8})?\]"
 )
 SESSION_HEADER_RE = re.compile(
     r"^\[[a-z0-9][a-z0-9_-]*\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+host-[a-f0-9]{8}\s+\|\s+s-[a-f0-9]{8}\]"
@@ -67,6 +69,12 @@ SECRET_PATTERNS = [
 ]
 DOUBLE_QUOTED_RE = re.compile(r'"([^"\n]{41,})"')
 BULLET_RE = re.compile(r"^\s*[-*]\s+\S")
+DIRECTIVE_RE = re.compile(r"^\s*(?:[-*]\s+)?DEVELOPER DIRECTIVE:[ \t]*(.*)$")
+DIRECTIVE_CANDIDATE_RE = re.compile(r"\bdeveloper directive[ \t]*:", re.IGNORECASE)
+DIRECTIVE_START_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?`*developer directive[ \t]*:", re.IGNORECASE
+)
+INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(.*?)\1(?!`)")
 
 
 def check_post(
@@ -116,7 +124,28 @@ def check_post(
                     "instead of copying a host tag from another post."
                 )
 
+    header_match = HEADER_RE.match(first_line)
+    is_cos = header_match is not None and header_match.group("role") == "cos"
     for idx, line in enumerate(lines, start=1):
+        directive = DIRECTIVE_RE.match(line)
+        if DIRECTIVE_START_RE.match(line) or (
+            DIRECTIVE_CANDIDATE_RE.search(INLINE_CODE_RE.sub("", line))
+            and (require_header or header_match)
+        ):
+            if not is_cos:
+                violations.append(
+                    f"Line {idx}: DEVELOPER DIRECTIVE: requires a valid cos header."
+                )
+            if not directive:
+                violations.append(
+                    f"Line {idx}: DEVELOPER DIRECTIVE: must start its own line "
+                    "(optionally as a bullet) using the exact DEVELOPER DIRECTIVE: marker."
+                )
+            elif not directive.group(1).strip():
+                violations.append(
+                    f"Line {idx}: DEVELOPER DIRECTIVE: requires a non-empty "
+                    "instruction on the same line."
+                )
         if WINDOWS_ABS_PATH_RE.search(line):
             violations.append(f"Line {idx}: contains Windows absolute local path.")
         if UNIX_ABS_PATH_RE.search(line):
@@ -134,7 +163,7 @@ def check_post(
                     f"({len(quoted)} chars; do not quote raw source text)."
                 )
         for match in DOUBLE_QUOTED_RE.finditer(line):
-            if len(match.group(1)) > max_quote_chars:
+            if len(match.group(1)) > max_quote_chars and not (directive and is_cos):
                 violations.append(
                     f"Line {idx}: quoted string exceeds {max_quote_chars} chars "
                     f"({len(match.group(1))} chars; do not quote raw source text)."
