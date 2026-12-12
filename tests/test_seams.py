@@ -341,6 +341,7 @@ class TestHostSettings(TempRepository):
                 ('[updates]\nagents_live = "invalid"\n', "updates.agents_live"),
             ):
                 config.write_text(original + "\n" + bad_setting, encoding="utf-8")
+                expected["updates"]["agents_live"] = "off" if key == "updates.agents_live" else "auto"
                 for arguments in (("status",), ("status", "--all-repos")):
                     with self.subTest(key=key, arguments=arguments):
                         code, result = self.invoke(*arguments)
@@ -458,9 +459,10 @@ class TestHostSettings(TempRepository):
         ):
             self.assertTrue(any(key in message for message in diagnostics), key)
         self.assertEqual("off", settings.updates.agents_live)
-        self.assertEqual("check", settings.updates.provider_default)
-        self.assertEqual({"copilot": "auto"}, settings.updates.providers)
-        self.assertEqual("check", settings.updates.provider_mode("claude"))
+        self.assertEqual("off", settings.updates.provider_default)
+        self.assertEqual({"copilot": "auto", "claude": "off", "bad/name": "off"},
+                         settings.updates.providers)
+        self.assertEqual("off", settings.updates.provider_mode("claude"))
         self.assertTrue(settings.wsl.keep_alive)
         self.assertTrue(settings.dashboard.auto_start)
         self.assertEqual(8231, settings.dashboard.port)
@@ -494,12 +496,14 @@ class TestHostSettings(TempRepository):
                     self.assertTrue(any(f"{key} must" in item for item in messages))
                 if malformed.startswith("updates"):
                     self.assertEqual(9000, settings.dashboard.port)
-                    self.assertEqual("auto", settings.updates.agents_live)
+                    self.assertEqual("off", settings.updates.agents_live)
+                    self.assertEqual("off", settings.updates.provider_default)
                     self.assertFalse(settings.wsl.keep_alive)
                 else:
                     self.assertEqual("off", settings.updates.agents_live)
                     self.assertTrue(settings.wsl.keep_alive)
                     self.assertEqual({}, settings.updates.providers)
+                    self.assertEqual("off", settings.updates.provider_default)
 
     def test_reset_prunes_empty_managed_tables_preserving_registry(self) -> None:
         repos.ensure_default(self.root)

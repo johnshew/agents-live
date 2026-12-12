@@ -141,7 +141,7 @@ observability events for updates and failures, inspectable through
 `agents-live logs`. Failed checks or updates back off for 6 to 24 hours;
 updater failures never disrupt scheduled agent dispatches.
 
-Support `--dry-run` to report intended actions without updating components,
+Support `--dry-run` to refresh the check cache while installing nothing,
 and `--json` for explicit machine-readable results, including busy
 deferrals and failures. Explicit output does not require routine
 maintenance notifications when nothing changed.
@@ -155,6 +155,10 @@ Periodic maintenance checks every six hours, including failure
 backoff. Busy pending updates retry from cached versions at the next tick.
 `agents-live updates [--check | --apply] [--dry-run] [--json]` provides explicit
 checks or updates. Explicit apply includes check policies but never off.
+Malformed update policies fail closed to `off`, including provider overrides;
+missing settings retain the documented defaults and unknown keys only warn.
+Malformed update tables disable both policies; malformed provider tables
+disable inherited provider updates. Non-update settings retain default recovery.
 Provider metadata is declared per host through `ProviderCli.updates` and
 `ProviderUpdate`; no provider-name branches are added to core.
 
@@ -165,14 +169,29 @@ an additional active-run check under the launch gate. Normal manual
 activation retains its prior behavior. A run starting during staging prevents
 activation. Provider replacement holds the launch gate through health
 verification. Native Copilot/Codex installs are never converted to npm.
+All update subprocesses use disposable neutral working directories so a
+project's `.npmrc` cannot redirect the updater. Relative installation paths
+are anchored before entering those directories. Unparseable run locks use the
+same 24-hour stale-age fallback as dispatch; live PID locks never age out.
 
 State writes use the single-flight component lock and atomic replacement
 under XDG state. Status and doctor read the cache without registry calls.
 Quick doctor's health refresh explicitly skips component maintenance.
+Future cache timestamps are immediately due after clock rollback, with future
+attempt timestamps normalized so subsequent ticks retain the cooldown. Maintenance
+quarantines corrupt cache files under its lock, preserves the original bytes,
+records a warning, and rebuilds atomic state. Read-only diagnostics never
+quarantine files. Failed or interrupted replacements record `failed_version`;
+automatic retries wait for a strictly newer release, while explicit `--apply`
+may retry the same release.
 Portable tests inject all package/network effects and exercise busy runs,
 provider children, lock contention, admission races, policy inheritance,
 plugin metadata, dry runs, cached diagnostics, failure backoff, and real
 generation rollback in disposable installation roots.
+Round 2 regressions cover malformed unattended policies, cache corruption and
+clock rollback, failed-version suppression and manual retry, corrupt-lock aging,
+neutral subprocess directories with relative install roots, and dry-run
+cache/output behavior.
 
 Implementation under [#668](https://github.com/johnshew/agents-live/issues/668)
 should add portable unit and seam tests for idle gating, concurrent run

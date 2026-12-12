@@ -127,7 +127,8 @@ def _table(
 ) -> dict:
     value = data.get(key, {})
     if not isinstance(value, dict):
-        _warn(f"{key} must be a TOML table", warnings)
+        recovery = "; component updates disabled (off)" if key == "updates" else ""
+        _warn(f"{key} must be a TOML table{recovery}", warnings)
         return {}
     unknown = value.keys() - allowed
     for name in sorted(unknown):
@@ -173,14 +174,18 @@ def _settings(data: dict, warnings: list[str] | None = None) -> HostSettings:
         try:
             return validate(value, *args)
         except ValueError as exc:
-            _warn(str(exc), warnings)
+            detail = f"{exc}; update policy disabled (off)" if validate is _mode else str(exc)
+            _warn(detail, warnings)
             return default
 
+    malformed_updates = "updates" in data and not isinstance(data["updates"], dict)
     updates = _table(
         data, "updates", {"agents_live", "provider_default", "providers"}, warnings)
     overrides = updates.get("providers", {})
-    if not isinstance(overrides, dict):
-        _warn("updates.providers must be a TOML table of CLI update modes", warnings)
+    malformed_providers = not isinstance(overrides, dict)
+    if malformed_providers:
+        _warn("updates.providers must be a TOML table of CLI update modes; "
+              "inherited provider updates disabled (off)", warnings)
         overrides = {}
     providers = {}
     for name, value in overrides.items():
@@ -188,16 +193,18 @@ def _settings(data: dict, warnings: list[str] | None = None) -> HostSettings:
             _provider_name(name)
             providers[name] = _mode(value, f"updates.providers.{name}")
         except ValueError as exc:
-            _warn(f"updates.providers.{name}: {exc}", warnings)
+            providers[name] = "off"
+            _warn(f"updates.providers.{name}: {exc}; update policy disabled (off)", warnings)
     wsl = _table(data, "wsl", {"keep_alive"}, warnings)
     dashboard = _table(
         data, "dashboard", {"auto_start", "port", "auto_open_browser"}, warnings)
     return HostSettings(
         UpdateSettings(
-            checked(_mode, updates.get("agents_live", "auto"), "auto",
+            checked(_mode, updates.get("agents_live", "off" if malformed_updates else "auto"), "off",
                     "updates.agents_live"),
-            checked(_mode, updates.get("provider_default", "check"), "check",
-                    "updates.provider_default"),
+            "off" if malformed_providers else checked(
+                _mode, updates.get("provider_default", "off" if malformed_updates else "check"),
+                "off", "updates.provider_default"),
             providers,
         ),
         WslSettings(checked(_boolean, wsl.get("keep_alive", False), False,
@@ -213,11 +220,11 @@ def _settings(data: dict, warnings: list[str] | None = None) -> HostSettings:
 
 
 def load_host_settings(warnings: list[str] | None = None) -> HostSettings:
-    """Load valid settings, defaulting only invalid keys or malformed tables.
+    """Load valid settings, disabling invalid update policies rather than defaulting.
 
     Append every unknown/invalid setting diagnostic to ``warnings`` when supplied;
     otherwise emit Python warnings. Unreadable TOML still raises ``ValueError``.
-    No settings are written or host changes applied.
+    Non-update values retain their normal defaults. No settings are written.
     """
     try:
         data = read()

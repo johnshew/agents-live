@@ -70,7 +70,7 @@ COMMANDS = (
         args=(
             Arg(("--check",), "Refresh checks only (the default)."),
             Arg(("--apply",), "Update enabled components when idle, including check policies."),
-            Arg(("--dry-run",), "Report intended updates without replacing components."),
+            Arg(("--dry-run",), "Refresh the check cache while installing nothing."),
         ),
         mutually_exclusive=(("--check", "--apply"),),
     ),

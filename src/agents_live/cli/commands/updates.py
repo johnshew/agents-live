@@ -21,10 +21,14 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, RuntimeError) as exc:
         preflight.emit_failure("updates", str(exc))
         return 1
+    if args.dry_run:
+        result["notice"] = "Dry run: refreshes the check cache when checks run; installs nothing."
     if preflight.json_mode():
         print(json.dumps(result))
     else:
         print(f"Component updates: {result['status']}")
+        if args.dry_run:
+            print(result["notice"])
         if result.get("reason"):
             print(result["reason"])
         for warning in result.get("warnings", []):

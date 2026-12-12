@@ -7,6 +7,7 @@ import hashlib
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -21,12 +22,22 @@ WATCHER_GRACE_SECONDS = 5.0
 
 
 def _run(command: list[str], *, step: str, capture: bool = False) -> str:
-    completed = subprocess.run(
-        command,
-        check=False,
-        capture_output=capture,
-        text=capture,
-    )
+    environment = None
+    configured_root = os.environ.get(deploy.layout.ENV_INSTALL_ROOT, "").strip()
+    if configured_root:
+        environment = {
+            **os.environ,
+            deploy.layout.ENV_INSTALL_ROOT: str(Path(configured_root).expanduser().resolve()),
+        }
+    with tempfile.TemporaryDirectory(prefix="agents-live-generation-") as cwd:
+        completed = subprocess.run(
+            command,
+            check=False,
+            capture_output=capture,
+            text=capture,
+            cwd=cwd,
+            env=environment,
+        )
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout).strip() if capture else ""
         suffix = f": {detail}" if detail else f" (exit {completed.returncode})"
@@ -36,7 +47,7 @@ def _run(command: list[str], *, step: str, capture: bool = False) -> str:
 
 def _interpreter(environment: Path) -> Path:
     return (
-        hostruntime.executable_dir(environment)
+        hostruntime.executable_dir(environment.resolve())
         / hostruntime.executable_filename(hostruntime.interpreter_name())
     )
 
@@ -48,6 +59,7 @@ def _populate(
     target: Path,
     plugin_requirements: tuple[str, ...] = (),
 ) -> None:
+    target = target.resolve()
     _run(
         [
             uv,
@@ -59,7 +71,7 @@ def _populate(
         ],
         step="creating the generation environment",
     )
-    requirement = str(source) if source is not None else f"agents-live=={version}"
+    requirement = str(source.resolve()) if source is not None else f"agents-live=={version}"
     _run(
         [
             uv,
@@ -281,7 +293,7 @@ def _require_idle(root: Path, *, watchers: bool = False,
 def executable(generation: deploy.generation.Generation) -> Path:
     """Return the generation-local CLI path an operator can run immediately."""
     return (
-        hostruntime.executable_dir(generation.path)
+        hostruntime.executable_dir(generation.path.resolve())
         / hostruntime.executable_filename("agents-live")
     )
 

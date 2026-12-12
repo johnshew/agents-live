@@ -72,11 +72,14 @@ six hours and applies automatic updates only between runs. Runtime updates
 stage validated side-by-side generations and restore the previous generation
 if activation fails. Provider updates require explicit `auto` policy or
 `agents-live updates --apply`; `updates --check` only checks, and `--dry-run`
-never replaces components. All support `--json`.
+refreshes the check cache while installing nothing. All support `--json`.
+Failed releases are not automatically reapplied until a newer version is
+available; explicit `updates --apply` can retry them.
 Saving settings does not change host services. Dashboard Settings controls
 and first-run setup follow separately. Unknown settings produce per-key
-warnings without discarding valid settings; invalid values use their own
-defaults rather than hiding agents. `status` and `doctor` report cached
+warnings without discarding valid settings. Invalid update policies disable
+the affected updates (`off`); other invalid settings use their defaults,
+without hiding agents. `status` and `doctor` report cached
 component checks and failures without update network calls. Recover with
 `config reset <key>` or edit `config.toml` directly.
 

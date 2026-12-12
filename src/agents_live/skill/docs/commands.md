@@ -253,7 +253,11 @@ that ran the agent.
   `--json`. The existing XDG user `agents-live/config.toml` retains its
   repository registry and unrelated sections. Unknown
   keys inside Host Settings sections warn per key, retaining known settings.
-  Invalid values recover per key or malformed section with a warning.
+  Invalid update modes recover to `off` with a warning, including individual
+  provider overrides instead of inheriting a possibly automatic policy.
+  A non-table `updates` disables both runtime and provider policies; a non-table
+  `updates.providers` disables inherited provider updates. Other invalid
+  settings recover to their normal defaults.
   Invalid `config set` input fails without rewriting the file.
   Recovery errors name `config reset <key>` or editing `config.toml` directly.
   Reset can remove an existing unknown key from a Host Settings table, and
@@ -281,16 +285,21 @@ that ran the agent.
 - `updates [--check | --apply] [--dry-run]` checks enabled components.
   With no flags it only checks, as does `--check`. Explicit `--apply`
   updates both `auto` and `check` components, never `off`; `--dry-run`
-  reports intended replacements without applying them. `--json` includes
+  refreshes the check cache while installing nothing. `--json` includes
   per-component versions, last check/attempt timestamps, results, errors,
   and busy deferrals. Explicit checks bypass the six-hour cache; periodic
-  maintenance checks and failed attempts wait six hours before retrying.
+  maintenance checks and failed attempts wait six hours before checking again.
+  A failed or interrupted replacement records `failed_version` and prevents
+  unattended retries of that release or older releases. A newer release may
+  update automatically; explicit `--apply` can retry the failed release.
   Busy pending updates retry from cached versions on the next maintenance
   tick. Check and update failures appear in `agents-live logs`.
   Runtime updates require a self-managed installation and use authenticated
   official release wheels, validated side-by-side generations, plugin
   dependency preservation, and rollback on activation failure. Run locks
   across all repository state and managed provider children prevent updates.
+  Unparseable run locks defer updates until older than 24 hours, matching
+  stale-run recovery; live-process locks always defer regardless of age.
   The shared launch gate prevents a new run during replacement.
   Built-in provider checks query npm metadata. Claude uses its native
   `claude update`; Copilot and Codex replacement currently supports npm-owned
@@ -300,8 +309,15 @@ that ran the agent.
   optional safe upgrade argv with `{version}`, and optional npm ownership
   guard. Current versions use `ProviderCli.probe_argv`. Plugins own the
   safety of their declared updater; providers without metadata remain usable.
+  Update subprocesses use disposable neutral working directories, never the
+  caller's project directory or its `.npmrc`. Relative installation paths
+  resolve against the caller's directory before launching those subprocesses.
   Atomic cached results live in the XDG state `component-updates.json`,
   separate from user configuration, under a single-flight lock.
+  Future cache timestamps trigger one immediate check after clock rollback,
+  then resume the normal checking interval.
+  Maintenance quarantines corrupt cache files with a unique `.corrupt` suffix
+  and rebuilds the cache, recording a warning. Status and doctor stay read-only.
 - `--version` reports the installed version and its `release`, `candidate`,
   `development`, or `unknown` classification. Historical development artifacts also report their commit when encoded in
   the package version.

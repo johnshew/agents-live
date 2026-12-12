@@ -7,7 +7,9 @@ import math
 import re
 import shutil
 import subprocess
+import tempfile
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime
@@ -16,6 +18,7 @@ from pathlib import Path
 from .. import __version__, deploy, paths, plugins, runtime
 from ..agent import providers
 from ..agent.values import ProviderCli, ProviderUpdate
+from ..dispatch import _LOCK_MAX_AGE_SECONDS
 from ..obs import admin
 from ..state import registry, user_config
 from ..runtime import handoff
@@ -32,6 +35,10 @@ class Busy(RuntimeError):
     """Run admission or active work prevents component replacement."""
 
 
+class CacheCorrupt(ValueError):
+    """A cache cannot be trusted; only its locked writer may quarantine it."""
+
+
 @dataclass
 class ComponentState:
     policy: str = "check"
@@ -41,6 +48,7 @@ class ComponentState:
     attempted_at: float | None = None
     result: str = "never"
     error: str | None = None
+    failed_version: str | None = None
 
 
 def state_path() -> Path:
@@ -53,24 +61,26 @@ def cached() -> dict[str, ComponentState]:
         document = json.loads(state_path().read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
+        raise CacheCorrupt(f"component update state corrupt: {exc}") from exc
+    except OSError as exc:
         raise ValueError(f"component update state unreadable: {exc}") from exc
     if not isinstance(document, dict) or document.get("format") != 1:
-        raise ValueError("invalid component update state format")
+        raise CacheCorrupt("invalid component update state format")
     components = document.get("components")
     if not isinstance(components, dict):
-        raise ValueError("invalid component update records")
+        raise CacheCorrupt("invalid component update records")
     result = {}
     allowed = {field.name for field in fields(ComponentState)}
     for name, value in components.items():
         if not isinstance(value, dict) or value.keys() - allowed:
-            raise ValueError(f"invalid component update record: {name}")
+            raise CacheCorrupt(f"invalid component update record: {name}")
         for key, item in value.items():
             valid = (item is None or (
                 type(item) in (int, float) and math.isfinite(item) and item >= 0
                 if key in {"checked_at", "attempted_at"} else isinstance(item, str)))
             if not valid:
-                raise ValueError(f"invalid component update field: {name}.{key}")
+                raise CacheCorrupt(f"invalid component update field: {name}.{key}")
         result[name] = ComponentState(**value)
     return result
 
@@ -128,7 +138,19 @@ def require_idle() -> None:
                     raise ValueError("invalid run owner")
             except FileNotFoundError:
                 continue
-            except (OSError, ValueError, KeyError, TypeError) as exc:
+            except (ValueError, KeyError, TypeError) as exc:
+                try:
+                    old = time.time() - lock.stat().st_mtime > _LOCK_MAX_AGE_SECONDS
+                except FileNotFoundError:
+                    continue
+                except OSError as stat_error:
+                    raise Busy(f"cannot inspect active run lock {lock.name}: {stat_error}") from stat_error
+                if old:
+                    admin.record("component_update_lock_stale", status="warning",
+                                 message=f"ignoring unparseable run lock older than 24 hours: {lock.name}")
+                    continue
+                raise Busy(f"cannot verify active run lock {lock.name}: {exc}") from exc
+            except OSError as exc:
                 raise Busy(f"cannot verify active run lock {lock.name}: {exc}") from exc
             if pid_exists(pid):
                 raise Busy("a managed agent run is active")
@@ -140,10 +162,11 @@ def run_command(argv: tuple[str, ...]) -> str:
     executable = shutil.which(argv[0])
     if executable is None:
         raise FileNotFoundError(f"update command not found: {argv[0]}")
-    completed = subprocess.run(
-        [executable, *argv[1:]], capture_output=True, text=True,
-        encoding="utf-8", errors="replace", timeout=COMMAND_TIMEOUT, check=False,
-    )
+    with tempfile.TemporaryDirectory(prefix="agents-live-update-") as cwd:
+        completed = subprocess.run(
+            [executable, *argv[1:]], capture_output=True, text=True, cwd=cwd,
+            encoding="utf-8", errors="replace", timeout=COMMAND_TIMEOUT, check=False,
+        )
     if completed.returncode:
         raise RuntimeError(
             f"{argv[0]} exited {completed.returncode}: "
@@ -255,8 +278,8 @@ def maintain(*, apply: bool | None = None, force: bool = False,
              upgrade_runtime: Callable[[str], None] | None = None) -> dict:
     """Check all declared components; only auto policies apply unattended.
 
-    Explicit apply includes check policies, never off. Dry runs may refresh
-    version metadata but never execute an updater.
+    Explicit apply includes check policies, never off. Dry runs refresh the
+    check cache when checks run, but install nothing.
     """
     try:
         with system.exclusive_lock(paths.state_home() / "component-updates.lock",
@@ -276,7 +299,16 @@ def _maintain(*, apply: bool | None, force: bool, dry_run: bool, now: float,
               upgrade_runtime: Callable[[str], None]) -> dict:
     settings_warnings: list[str] = []
     settings = user_config.load_host_settings(warnings=settings_warnings).updates
-    records = cached()
+    try:
+        records = cached()
+    except CacheCorrupt as exc:
+        path = state_path()
+        quarantine = path.with_name(f"{path.name}.{time.time_ns()}-{uuid.uuid4().hex}.corrupt")
+        path.replace(quarantine)
+        message = f"{exc}; quarantined as {quarantine.name}; rebuilding check cache"
+        settings_warnings.append(message)
+        admin.record("component_update_cache", status="warning", message=message)
+        records = {}
     components: list[tuple[str, str, ProviderCli | None, ProviderUpdate | None]] = [
         ("agents-live", settings.agents_live, None, None)]
     for name in providers.names():
@@ -294,7 +326,10 @@ def _maintain(*, apply: bool | None, force: bool, dry_run: bool, now: float,
             continue
         interval = FAILURE_INTERVAL if record.error or record.result == "updating" else CHECK_INTERVAL
         last = max(record.checked_at or 0, record.attempted_at or 0)
-        check_due = force or not last or now - last >= interval
+        check_due = force or not last or last > now or now - last >= interval
+        if record.attempted_at is not None and record.attempted_at > now:
+            # Retire the future attempt's influence after the immediate recovery check.
+            record.attempted_at = now
         can_apply = apply is not False and (apply is True or policy == "auto")
         cached_pending = (
             record.available is not None and record.installed is not None
@@ -303,6 +338,7 @@ def _maintain(*, apply: bool | None, force: bool, dry_run: bool, now: float,
             results[name] = "cooldown"
             continue
         previous_error = record.error
+        previous_failed_version = record.failed_version
         try:
             if check_due:
                 record.installed = __version__ if cli is None else version(
@@ -316,12 +352,16 @@ def _maintain(*, apply: bool | None, force: bool, dry_run: bool, now: float,
                 raise ValueError("component version metadata is incomplete")
             pending = _newer(record.available, record.installed)
             record.result = "available" if pending else "current"
-            if pending and can_apply:
+            if (pending and can_apply and apply is None and record.failed_version
+                    and not _newer(record.available, record.failed_version)):
+                record.result = "blocked"
+            elif pending and can_apply:
                 with handoff.gate(operation="component-update"):
                     require_idle()
                     if not dry_run:
                         record.attempted_at = now
                         record.result = "updating"
+                        record.failed_version = record.available
                         _save(records)
                         if cli is not None and descriptor is not None:
                             _upgrade_provider(cli, descriptor, record.available, runner)
@@ -335,6 +375,7 @@ def _maintain(*, apply: bool | None, force: bool, dry_run: bool, now: float,
                     record.installed = record.available
                     record.result = "updated"
                     record.error = None
+                    record.failed_version = None
                     admin.record("component_update", component=name, status="ok",
                                  version=record.available)
             elif not pending:
@@ -343,6 +384,7 @@ def _maintain(*, apply: bool | None, force: bool, dry_run: bool, now: float,
         except (Busy, system.LockBusy) as exc:
             record.result = "deferred"
             record.error = previous_error
+            record.failed_version = previous_failed_version
             # Retry a busy update on the next tick, without querying again.
             results[name] = "deferred"
             results[f"{name}:reason"] = str(exc)
