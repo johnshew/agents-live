@@ -16,7 +16,7 @@ from ...agent import providers
 from ...agent.values import ProviderCli
 from ...runtime.hosts import system as hostruntime
 from ...state import ownership, registry as repos, user_config
-from .. import agent_view, lifecycle, update_check
+from .. import agent_view, component_updates as updates, lifecycle, update_check
 from . import internal
 
 
@@ -31,11 +31,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--quick", action="store_true")
     args = parser.parse_args(argv)
     settings_check = _host_settings_check()
+    component_check = _component_updates_check()
     if args.quick:
         checks = [] if settings_check["ok"] else [settings_check]
         checks.append(_quick())
+        if not component_check["ok"] or component_check.get("component_updates"):
+            checks.append(component_check)
         return _finish(checks, json_mode=True)
-    checks: list[dict[str, object]] = [settings_check]
+    checks: list[dict[str, object]] = [settings_check, component_check]
     try:
         registry = repos.load()
     except ValueError as exc:
@@ -192,14 +195,33 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _host_settings_check() -> dict[str, object]:
+    warnings: list[str] = []
     try:
-        settings = user_config.load_host_settings()
+        settings = user_config.load_host_settings(warnings=warnings)
     except ValueError as exc:
         return {"check": "Host Settings", "ok": False, "detail": str(exc)}
     return {
-        "check": "Host Settings", "ok": True,
-        "detail": "valid user config (defaults apply to absent settings)",
+        "check": "Host Settings", "ok": not warnings,
+        "detail": "; ".join(warnings) if warnings else
+                  "valid user config (defaults apply to absent settings)",
         "host_settings": settings.to_dict(),
+    }
+
+
+def _component_updates_check() -> dict[str, object]:
+    try:
+        components = updates.snapshot()
+    except ValueError as exc:
+        return {"check": "component updates", "ok": False, "detail": str(exc)}
+    failures = [f"{name}: {value['error'] or 'last update did not finish'}"
+                for name, value in components.items()
+                if value["error"] or value["result"] == "updating"]
+    return {
+        "check": "component updates", "ok": not failures,
+        "detail": "; ".join(updates.describe(name, value)
+                            for name, value in components.items()) if components else
+                  "cached checks only; use agents-live updates --check to refresh",
+        "component_updates": components,
     }
 
 
@@ -365,7 +387,7 @@ def _quick() -> dict[str, object]:
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            internal.main(["maintain", "--quiet"])
+            internal.main(["maintain", "--quiet", "--skip-updates"])
     except (OSError, RuntimeError, ValueError):
         return _quick_result(
             False,

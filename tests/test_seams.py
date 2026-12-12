@@ -298,8 +298,12 @@ class TestHostSettings(TempRepository):
                 self.assertFalse(check["ok"])
                 self.assertIn(detail, check["detail"])
                 code, result = self.invoke("config", "show")
-                self.assertEqual(1, code, result)
-                self.assertIn(detail, result["error"]["detail"])
+                if text == '[broken\n':
+                    self.assertEqual(1, code, result)
+                    self.assertIn(detail, result["error"]["detail"])
+                else:
+                    self.assertEqual(0, code, result)
+                    self.assertIn(detail, result["warnings"][0])
         config.write_text('[updates]\nagents_live = "invalid"\n', encoding="utf-8")
         self.assertEqual(0, self.invoke("config", "reset", "updates.agents_live")[0])
 
@@ -327,12 +331,17 @@ class TestHostSettings(TempRepository):
                 self.root / "Agents", other / "Agents")
             repos._add(str(other))
             config = user_config.config_path()
-            original = config.read_text(encoding="utf-8")
+            original = (
+                config.read_text(encoding="utf-8")
+                + '\n[dashboard]\nport = 9000\nauto_start = true\n')
+            expected = user_config.HostSettings().to_dict()
+            expected["dashboard"].update(port=9000, auto_start=True)
             for bad_setting, key in (
                 ('[wsl]\nkeep_alve = true\n', "wsl.keep_alve"),
                 ('[updates]\nagents_live = "invalid"\n', "updates.agents_live"),
             ):
                 config.write_text(original + "\n" + bad_setting, encoding="utf-8")
+                expected["updates"]["agents_live"] = "off" if key == "updates.agents_live" else "auto"
                 for arguments in (("status",), ("status", "--all-repos")):
                     with self.subTest(key=key, arguments=arguments):
                         code, result = self.invoke(*arguments)
@@ -342,8 +351,7 @@ class TestHostSettings(TempRepository):
                             2 if "--all-repos" in arguments else 1,
                             len(result["agents"]))
                         self.assertEqual("settings-status", result["agents"][0]["name"])
-                        self.assertEqual(
-                            user_config.HostSettings().to_dict(), result["host_settings"])
+                        self.assertEqual(expected, result["host_settings"])
                         self.assertIn(key, result["warnings"][0])
                         output, error = io.StringIO(), io.StringIO()
                         with (
@@ -394,7 +402,7 @@ class TestHostSettings(TempRepository):
                 if source == "cached":
                     maintain.assert_not_called()
                 else:
-                    maintain.assert_called_once_with(["maintain", "--quiet"])
+                    maintain.assert_called_once_with(["maintain", "--quiet", "--skip-updates"])
                 if source == "refresh-failed":
                     self.assertEqual("maintenance_failed", maintenance["category"])
 
@@ -404,14 +412,14 @@ class TestHostSettings(TempRepository):
         with config.open("a", encoding="utf-8") as stream:
             stream.write('[wsl]\nkeep_alve = true\n')
         code, result = self.invoke("config", "show")
-        self.assertEqual(1, code, result)
-        hint = result["error"]["detail"]
+        self.assertEqual(0, code, result)
+        hint = result["warnings"][0]
         self.assertIn("config reset <key>", hint)
         self.assertIn("config.toml", hint)
         self.assertNotIn("config show", hint)
         code, result = self.invoke("config", "reset", "wsl.keep_alve")
         self.assertEqual(0, code, result)
-        self.assertNotIn("keep_alve", user_config.read()["wsl"])
+        self.assertNotIn("wsl", user_config.read())
         self.assertEqual({self.root.name: str(self.root)}, repos.load()["repos"])
         self.assertEqual(
             0, self.invoke("config", "set", "updates.providers.plugin.cli", "auto")[0])
@@ -420,6 +428,128 @@ class TestHostSettings(TempRepository):
         self.assertNotIn("providers", user_config.read().get("updates", {}))
         self.assertNotIn(
             "[updates.providers]", config.read_text(encoding="utf-8"))
+        self.assertNotIn("updates", user_config.read())
+
+    def test_partial_settings_recover_and_report_every_bad_key(self) -> None:
+        import warnings
+
+        config = user_config.config_path()
+        config.parent.mkdir(parents=True)
+        original = (
+            '[updates]\nagents_live = "off"\nprovider_default = true\n'
+            'typo_one = "auto"\ntypo_two = "off"\n'
+            '[updates.providers]\ncopilot = "auto"\nclaude = false\n'
+            '"bad/name" = "off"\n'
+            '[wsl]\nkeep_alive = true\nkeep_alve = false\n'
+            '[dashboard]\nport = true\nauto_start = true\n'
+            'auto_open_browser = 1\n')
+        config.write_text(original, encoding="utf-8")
+        messages = ["existing diagnostic"]
+        with warnings.catch_warnings(record=True) as emitted:
+            warnings.simplefilter("always")
+            settings = user_config.load_host_settings(warnings=messages)
+        self.assertEqual([], emitted)
+        self.assertEqual("existing diagnostic", messages[0])
+        diagnostics = messages[1:]
+        self.assertEqual(8, len(diagnostics), diagnostics)
+        for key in (
+            "updates.typo_one", "updates.typo_two", "updates.provider_default",
+            "updates.providers.claude", "updates.providers.bad/name",
+            "wsl.keep_alve", "dashboard.port", "dashboard.auto_open_browser",
+        ):
+            self.assertTrue(any(key in message for message in diagnostics), key)
+        self.assertEqual("off", settings.updates.agents_live)
+        self.assertEqual("off", settings.updates.provider_default)
+        self.assertEqual({"copilot": "auto", "claude": "off", "bad/name": "off"},
+                         settings.updates.providers)
+        self.assertEqual("off", settings.updates.provider_mode("claude"))
+        self.assertTrue(settings.wsl.keep_alive)
+        self.assertTrue(settings.dashboard.auto_start)
+        self.assertEqual(8231, settings.dashboard.port)
+        self.assertFalse(settings.dashboard.auto_open_browser)
+        with warnings.catch_warnings(record=True) as emitted:
+            warnings.simplefilter("always")
+            self.assertEqual(settings, user_config.load_host_settings())
+        self.assertEqual(diagnostics, [str(item.message) for item in emitted])
+        code, result = self.invoke("config", "show")
+        self.assertEqual(0, code, result)
+        self.assertEqual(diagnostics, result["warnings"])
+        self.assertEqual(settings.to_dict(), result["host_settings"])
+        self.assertEqual(original, config.read_text(encoding="utf-8"))
+
+    def test_invalid_tables_recover_without_losing_other_sections(self) -> None:
+        config = user_config.config_path()
+        config.parent.mkdir(parents=True)
+        for malformed, valid, bad_keys in (
+            ('updates = false\nwsl = []\n',
+             '[dashboard]\nport = 9000\n', ("updates", "wsl")),
+            ('dashboard = "invalid"\n',
+             '[updates]\nagents_live = "off"\nproviders = "auto"\n'
+             '[wsl]\nkeep_alive = true\n', ("dashboard", "updates.providers")),
+        ):
+            with self.subTest(malformed=malformed):
+                config.write_text(malformed + valid, encoding="utf-8")
+                messages: list[str] = []
+                settings = user_config.load_host_settings(warnings=messages)
+                self.assertEqual(2, len(messages), messages)
+                for key in bad_keys:
+                    self.assertTrue(any(f"{key} must" in item for item in messages))
+                if malformed.startswith("updates"):
+                    self.assertEqual(9000, settings.dashboard.port)
+                    self.assertEqual("off", settings.updates.agents_live)
+                    self.assertEqual("off", settings.updates.provider_default)
+                    self.assertFalse(settings.wsl.keep_alive)
+                else:
+                    self.assertEqual("off", settings.updates.agents_live)
+                    self.assertTrue(settings.wsl.keep_alive)
+                    self.assertEqual({}, settings.updates.providers)
+                    self.assertEqual("off", settings.updates.provider_default)
+
+    def test_reset_prunes_empty_managed_tables_preserving_registry(self) -> None:
+        repos.ensure_default(self.root)
+        config = user_config.config_path()
+        original = config.read_text(encoding="utf-8")
+        with config.open("a", encoding="utf-8") as stream:
+            stream.write(
+                '\n# Keep unrelated values\n[extension]\nlabels = ["local"]\n'
+                '[updates.providers]\n[wsl]\n[dashboard]\nport = 9000\n')
+        registry = user_config.read()
+        code, result = self.invoke("config", "reset", "dashboard.port")
+        self.assertEqual(0, code, result)
+        data = user_config.read()
+        for name in ("updates", "wsl", "dashboard"):
+            self.assertNotIn(name, data)
+        self.assertEqual(registry["repos"], data["repos"])
+        self.assertEqual(registry["default_repo"], data["default_repo"])
+        self.assertEqual({"labels": ["local"]}, data["extension"])
+        self.assertIn("# Keep unrelated values", config.read_text(encoding="utf-8"))
+        self.assertIn(original.strip(), config.read_text(encoding="utf-8"))
+        with config.open("a", encoding="utf-8") as stream:
+            stream.write(
+                '\n[updates]\nagents_live = "off"\n[updates.providers]\n'
+                '[wsl]\nkeep_alive = true\n[dashboard]\n')
+        code, result = self.invoke("config", "reset", "wsl.keep_alive")
+        self.assertEqual(0, code, result)
+        data = user_config.read()
+        self.assertEqual({"agents_live": "off"}, data["updates"])
+        self.assertNotIn("wsl", data)
+        self.assertNotIn("dashboard", data)
+
+    def test_set_remains_strict_with_existing_invalid_settings(self) -> None:
+        config = user_config.config_path()
+        config.parent.mkdir(parents=True)
+        config.write_text(
+            '[updates]\nprovider_default = "off"\nproviders = true\n'
+            '[wsl]\nkeep_alve = true\n', encoding="utf-8")
+        before = config.read_bytes()
+        code, result = self.invoke("config", "set", "dashboard.port", "true")
+        self.assertEqual(1, code, result)
+        self.assertEqual(before, config.read_bytes())
+        code, result = self.invoke("config", "set", "dashboard.port", "9000")
+        self.assertEqual(0, code, result)
+        self.assertEqual(2, len(result["warnings"]))
+        self.assertEqual(9000, result["host_settings"]["dashboard"]["port"])
+        self.assertEqual("off", result["host_settings"]["updates"]["provider_default"])
 
     def test_failed_atomic_write_leaves_registry_and_settings_untouched(self) -> None:
         repos.ensure_default(self.root)
@@ -1252,7 +1382,7 @@ class TestDoctor(unittest.TestCase):
                 code = doctor.main(["--quick"])
 
         self.assertEqual(0, code)
-        maintain.assert_called_once_with(["maintain", "--quiet"])
+        maintain.assert_called_once_with(["maintain", "--quiet", "--skip-updates"])
         self.assertEqual("refreshed", json.loads(
             stdout.getvalue())["checks"][0]["source"])
 
@@ -1352,7 +1482,7 @@ class TestDoctor(unittest.TestCase):
                 code = doctor.main(["--quick"])
 
         self.assertEqual(1, code)
-        maintain.assert_called_once_with(["maintain", "--quiet"])
+        maintain.assert_called_once_with(["maintain", "--quiet", "--skip-updates"])
         self.assertEqual({
             "ok": False,
             "checks": [{

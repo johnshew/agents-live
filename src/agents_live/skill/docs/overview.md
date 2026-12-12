@@ -67,11 +67,20 @@ registry. Use `agents-live config show`, `config set KEY VALUE`, or
 `config reset KEY` (all support `--json`); `status` reports effective settings
 and `doctor` validates them. Self-update policy defaults to `auto`, provider
 CLI policy to `check`, and optional WSL keep-alive and dashboard auto-start/
-browser auto-open to off. These are saved preferences only: the update runner,
-Dashboard Settings controls, and first-run setup are not implemented yet.
-Saving settings does not change host services or enable updates.
-Bad settings produce warnings and defaults in `status` rather than hiding
-agents; quick `doctor` still checks runtime health. Recover with
+browser auto-open to off. Periodic maintenance checks component versions every
+six hours and applies automatic updates only between runs. Runtime updates
+stage validated side-by-side generations and restore the previous generation
+if activation fails. Provider updates require explicit `auto` policy or
+`agents-live updates --apply`; `updates --check` only checks, and `--dry-run`
+refreshes the check cache while installing nothing. All support `--json`.
+Failed releases are not automatically reapplied until a newer version is
+available; explicit `updates --apply` can retry them.
+Saving settings does not change host services. Dashboard Settings controls
+and first-run setup follow separately. Unknown settings produce per-key
+warnings without discarding valid settings. Invalid update policies disable
+the affected updates (`off`); other invalid settings use their defaults,
+without hiding agents. `status` and `doctor` report cached
+component checks and failures without update network calls. Recover with
 `config reset <key>` or edit `config.toml` directly.
 
 ## Safety model

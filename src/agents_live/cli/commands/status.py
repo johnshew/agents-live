@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ... import __version__, agent, obs, paths, runtime, state
 from ...state import ownership, registry as repos, user_config
-from .. import agent_view, identity, resolve
+from .. import agent_view, component_updates as updates, identity, resolve
 
 
 def _policy(spec: agent.AgentSpec,
@@ -197,10 +197,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     warnings: list[str] = []
     try:
-        host_settings = user_config.load_host_settings()
+        host_settings = user_config.load_host_settings(warnings=warnings)
     except ValueError as exc:
         host_settings = user_config.HostSettings()
         warnings.append(f"{exc}; using default Host Settings")
+    try:
+        component_updates = updates.snapshot()
+    except ValueError as exc:
+        component_updates = {}
+        warnings.append(str(exc))
     try:
         if args.all_repos:
             registry = repos.load()
@@ -218,6 +223,7 @@ def main(argv: list[str] | None = None) -> int:
             "ok": True,
             "runtime": identity.details(__version__),
             "host_settings": host_settings.to_dict(),
+            "component_updates": component_updates,
             "agents": rows,
         }
         if warnings:
@@ -227,6 +233,8 @@ def main(argv: list[str] | None = None) -> int:
         for warning in warnings:
             print(f"warning: {warning}", file=sys.stderr)
         print(identity.label(__version__))
+        for name, update in component_updates.items():
+            print(f"Updates {updates.describe(name, update)}")
         print(
             f"Host Settings: updates agents-live={host_settings.updates.agents_live}, "
             f"providers={host_settings.updates.provider_default}, "

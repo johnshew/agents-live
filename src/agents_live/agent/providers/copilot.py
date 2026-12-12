@@ -10,6 +10,7 @@ from ..values import (
     Launch,
     ProviderCapabilities,
     ProviderCli,
+    ProviderUpdate,
     ProviderRuntime,
     ProviderTranscript,
     RawOutput,
@@ -33,6 +34,11 @@ class CopilotProvider(ProviderBase):
         executable="copilot",
         probe_argv=("--version",),
         install_commands=(("windows", "winget install GitHub.Copilot"),),
+        updates=tuple((host, ProviderUpdate(
+            ("npm", "view", "@github/copilot", "version", "--json"),
+            ("npm", "install", "--global", "@github/copilot@{version}"),
+            npm_package="@github/copilot",
+        )) for host in ("linux", "wsl", "macos", "windows")),
     )
     capabilities = ProviderCapabilities(
         modes=frozenset({"plan", "write", "pipeline"}),

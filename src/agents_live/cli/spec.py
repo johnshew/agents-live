@@ -64,6 +64,17 @@ POST_COMMAND_ARGS = (GLOBAL_ARGS[0], HELP_ARG)
 
 COMMANDS = (
     Cmd(
+        "updates", "Check or apply idle-only component updates.",
+        "cli.commands.updates", "in-process", root="none", json=True,
+        update_notice=False,
+        args=(
+            Arg(("--check",), "Refresh checks only (the default)."),
+            Arg(("--apply",), "Update enabled components when idle, including check policies."),
+            Arg(("--dry-run",), "Refresh the check cache while installing nothing."),
+        ),
+        mutually_exclusive=(("--check", "--apply"),),
+    ),
+    Cmd(
         "config", "Inspect or edit shared user Host Settings.",
         "cli.commands.config", "in-process", root="none", json=True,
         update_notice=False,
@@ -176,6 +187,7 @@ COMMANDS = (
                 args=(
                     Arg(("--quiet",), "Suppress progress output."),
                     Arg(("--dry-run",), "Preview without mutating.", hidden=True),
+                    Arg(("--skip-updates",), "Refresh health without component checks.", hidden=True),
                     Arg(("--metadata",), "Runtime subscription metadata.",
                         kind="value", hidden=True),
                 ),
@@ -212,7 +224,7 @@ COMMANDS = (
     Cmd(
         "status", "List agents and whether each is started; --json also reports the "
         "resolved runtime version, channel and commit.", "cli.commands.status", "in-process",
-        root="registry", json=True, all_repos=True,
+        root="registry", json=True, all_repos=True, update_notice=False,
         args=(
             Arg(("name",), "Optional agent name.", kind="positional"),
             Arg(("--all-repos",), "Read every registered repository."),

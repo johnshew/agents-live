@@ -40,6 +40,7 @@ from unittest import mock
 from agents_live import agent, deploy, obs, paths, plugins, runtime, state
 from agents_live.agent import port, providers
 from agents_live.cli import lifecycle, resolve
+from agents_live.cli.component_updates import _upgrade_runtime, run_command as component_command
 from agents_live.cli.commands import (
     doctor,
     install_generation,
@@ -280,6 +281,480 @@ class TempRepository(unittest.TestCase):
             "",
         ]), encoding="utf-8")
         return directory
+
+
+class TestComponentUpdates(TempRepository):
+    """Component maintenance never replaces active work or loses rollback."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        from agents_live.cli import component_updates as updates
+        from agents_live.state import user_config
+        self.updates = updates
+        self.config = user_config
+        _, self.host = self.enterContext(isolated_host(self.root))
+        self.enterContext(mock.patch.object(updates, "__version__", "1.0.0"))
+        self.enterContext(mock.patch.dict(providers._providers, {}, clear=True))
+        self.checker = mock.Mock(return_value="2.0.0")
+        self.upgrader = mock.Mock()
+        self.runner = mock.Mock(return_value="2.0.0")
+
+    def maintain(self, **kwargs):
+        return self.updates.maintain(
+            now=kwargs.pop("now", 100000), latest_runtime=self.checker,
+            upgrade_runtime=self.upgrader, runner=self.runner, **kwargs)
+
+    def settings(self, **values):
+        self.config.write_sections({"updates": values})
+
+    def plugin(self):
+        from agents_live.agent.values import ProviderUpdate
+
+        class CustomProvider(providers.ProviderBase):
+            name = "custom-provider"
+            capabilities = agent.ProviderCapabilities(frozenset({"plan"}))
+            cli = agent.ProviderCli(
+                executable="custom-cli", probe_argv=("--version",),
+                updates=((hostruntime.id(), ProviderUpdate(
+                    ("custom-registry", "latest"),
+                    ("custom-updater", "{version}"),
+                )),),
+            )
+        providers.register(CustomProvider())
+
+    def test_auto_check_off_policies_and_cooldown(self):
+        for policy, checks, upgrades in (
+                ("auto", 1, 1), ("check", 1, 0), ("off", 0, 0)):
+            with self.subTest(policy=policy):
+                self.updates.state_path().unlink(missing_ok=True)
+                self.checker.reset_mock()
+                self.upgrader.reset_mock()
+                self.settings(agents_live=policy)
+                result = self.maintain()
+                self.assertTrue(result["ok"])
+                self.assertEqual(checks, self.checker.call_count)
+                self.assertEqual(upgrades, self.upgrader.call_count)
+                self.maintain()
+                self.assertEqual(checks, self.checker.call_count)
+                self.assertEqual(upgrades, self.upgrader.call_count)
+
+    def test_busy_run_across_unregistered_repos_defers_then_retries_cached(self):
+        lock = paths.repo_state_dir(self.root / "other") / "locks" / "active.lock"
+        lock.parent.mkdir(parents=True)
+        lock.write_text(json.dumps({"pid": os.getpid()}), encoding="ascii")
+        first = self.maintain()
+        self.assertEqual("deferred", first["results"]["agents-live"])
+        self.upgrader.assert_not_called()
+        lock.unlink()
+        second = self.maintain()
+        self.assertEqual("updated", second["results"]["agents-live"])
+        self.upgrader.assert_called_once_with("2.0.0")
+        self.checker.assert_called_once()
+
+    def test_unreadable_lock_and_provider_child_defer_without_replacement(self):
+        lock = paths.repo_state_dir(self.root) / "locks" / "active.lock"
+        lock.parent.mkdir(parents=True)
+        lock.write_text("partial", encoding="ascii")
+        self.assertEqual("deferred", self.maintain()["status"])
+        lock.unlink()
+        self.host.supervisor.spawn_detached(("provider",), role="provider-child")
+        self.assertEqual("deferred", self.maintain()["status"])
+        self.upgrader.assert_not_called()
+
+    def test_update_lock_prevents_even_checking(self):
+        with hostruntime.exclusive_lock(paths.state_home() / "component-updates.lock"):
+            result = self.maintain(force=True)
+        self.assertEqual("deferred", result["status"])
+        self.checker.assert_not_called()
+        self.upgrader.assert_not_called()
+
+    def test_plugin_override_auto_is_idle_and_blocks_new_run_admission(self):
+        self.plugin()
+        self.settings(agents_live="off", provider_default="off",
+                      providers={"custom-cli": "auto"})
+        installed = ["1.0.0"]
+
+        def run(argv):
+            if argv[0] == "custom-updater":
+                with self.assertRaises(hostruntime.LockBusy), handoff.gate():
+                    pass
+                result = dispatch(Firing(str(self.root), "not-yet-loaded", "manual"))
+                self.assertEqual("skipped", result.status)
+                self.assertEqual("runtime-activation", result.message)
+                installed[0] = argv[1]
+                return ""
+            return installed[0] if argv[0] == "custom-cli" else "2.0.0"
+
+        from agents_live.runtime import handoff
+        self.runner.side_effect = run
+        result = self.maintain()
+        self.assertEqual("updated", result["results"]["custom-cli"])
+        self.assertEqual("2.0.0", self.updates.cached()["custom-cli"].installed)
+        self.checker.assert_not_called()
+
+    def test_plugin_defaults_check_explicit_apply_and_dry_run(self):
+        self.plugin()
+        self.settings(agents_live="off")
+        current = ["1.0.0"]
+
+        def run(argv):
+            if argv[0] == "custom-updater":
+                current[0] = argv[1]
+                return ""
+            return current[0] if argv[0] == "custom-cli" else "2.0.0"
+
+        self.runner.side_effect = run
+        self.assertEqual("available", self.maintain()["results"]["custom-cli"])
+        self.assertEqual("1.0.0", current[0])
+        self.assertEqual("would-update",
+                         self.maintain(apply=True, dry_run=True)["results"]["custom-cli"])
+        self.assertEqual("1.0.0", current[0])
+        self.assertEqual("updated",
+                         self.maintain(apply=True)["results"]["custom-cli"])
+        self.assertEqual("2.0.0", current[0])
+
+    def test_failure_is_persisted_and_backed_off(self):
+        self.upgrader.side_effect = RuntimeError("staged health verification failed")
+        self.assertFalse(self.maintain()["ok"])
+        state = self.updates.cached()["agents-live"]
+        self.assertEqual(100000, state.attempted_at)
+        self.assertEqual("failed", state.result)
+        self.assertIn("health verification failed", state.error)
+        self.assertEqual("1.0.0", state.installed)
+        self.maintain()
+        self.upgrader.assert_called_once()
+        self.checker.assert_called_once()
+
+    def test_failed_runtime_activation_restores_previous_generation(self):
+        old, new = [
+            deploy.generation.build(
+                version, populate=lambda target: target.mkdir(parents=True),
+                validate=lambda target: None)
+            for version in ("1.0.0", "2.0.0")]
+        deploy.generation.activate(old)
+        self.upgrader.side_effect = lambda _: install_generation.activate_generation(
+            new, idle_only=True)
+        with (
+            mock.patch.object(hostruntime, "process_command_lines",
+                              return_value=[(os.getpid(), "test")]),
+            mock.patch.object(install_generation, "_maintain",
+                              side_effect=[RuntimeError("new runtime unhealthy"), None]),
+        ):
+            result = self.maintain()
+        selected, _, _ = deploy.pointer.status(deploy.layout.current_path())
+        self.assertEqual("1.0.0", selected.generation)
+        self.assertFalse(result["ok"])
+        self.assertIn("new runtime unhealthy", self.updates.cached()["agents-live"].error)
+
+    def test_run_starting_during_staging_prevents_atomic_activation(self):
+        old, new = [
+            deploy.generation.build(
+                version, populate=lambda target: target.mkdir(parents=True),
+                validate=lambda target: None)
+            for version in ("1.0.0", "2.0.0")]
+        deploy.generation.activate(old)
+
+        def stage(_):
+            lock = paths.repo_state_dir(self.root) / "locks" / "new.lock"
+            lock.parent.mkdir(parents=True)
+            lock.write_text(json.dumps({"pid": os.getpid()}), encoding="ascii")
+            install_generation.activate_generation(new, idle_only=True)
+
+        self.upgrader.side_effect = stage
+        result = self.maintain()
+        self.assertTrue(result["ok"])
+        self.assertEqual("deferred", result["status"])
+        self.assertIsNone(self.updates.cached()["agents-live"].error)
+        selected, _, _ = deploy.pointer.status(deploy.layout.current_path())
+        self.assertEqual("1.0.0", selected.generation)
+
+    def test_status_and_quick_doctor_read_only_cached_results(self):
+        from agents_live.cli.commands import status
+        self.upgrader.side_effect = RuntimeError("retained failure")
+        self.maintain()
+        self.checker.reset_mock()
+        self.runner.reset_mock()
+        with (
+            mock.patch.dict(os.environ, {"AGENTS_LIVE_JSON": "1"}),
+            mock.patch.object(doctor, "_quick", return_value={"check": "health", "ok": True}),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(0, status.main([]))
+            payload = json.loads(output.getvalue())
+            self.assertIn("retained failure", payload["component_updates"]["agents-live"]["error"])
+            output.seek(0)
+            output.truncate()
+            self.assertNotEqual(0, doctor.main(["--quick"]))
+            self.assertIn("retained failure", output.getvalue())
+            checks = json.loads(output.getvalue())["checks"]
+            detail = next(item["detail"] for item in checks
+                          if item["check"] == "component updates")
+            self.assertIn("last check=", detail)
+            self.assertIn("available=2.0.0", detail)
+        self.checker.assert_not_called()
+        self.runner.assert_not_called()
+
+    def test_manual_cli_json_and_policy_off(self):
+        command = importlib.import_module("agents_live.cli.main")
+        self.settings(agents_live="off", provider_default="off")
+        with mock.patch.dict(os.environ, {"AGENTS_LIVE_JSON": "1"}), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(0, command.main(["updates", "--apply", "--dry-run", "--json"]))
+        payload = json.loads(output.getvalue())
+        self.assertEqual("off", payload["results"]["agents-live"])
+        self.assertIsNone(self.updates.cached()["agents-live"].attempted_at)
+
+    def test_windows_npm_shim_is_updated_but_native_install_is_not_converted(self):
+        from agents_live.agent.values import ProviderUpdate
+        self.plugin()
+        provider = providers.get("custom-provider")
+        provider.cli = replace(provider.cli, updates=((hostruntime.WINDOWS, ProviderUpdate(
+            ("custom-registry", "latest"),
+            ("custom-updater", "{version}"),
+            npm_package="@example/custom",
+        )),))
+        self.settings(agents_live="off", providers={"custom-cli": "auto"})
+        npm = self.root / "npm"
+        npm.mkdir()
+        shim = npm / "custom-cli.cmd"
+        shim.write_text('@echo off\nnode "%~dp0\\node_modules\\@example\\custom\\cli.js" %*\n',
+                        encoding="utf-8")
+        native = self.root / "native" / "custom-cli.exe"
+        native.parent.mkdir()
+        native.write_bytes(b"native fixture")
+        for executable, expected in ((shim, "updated"), (native, "failed")):
+            with self.subTest(executable=executable.name):
+                self.updates.state_path().unlink(missing_ok=True)
+                current = ["1.0.0"]
+                updates = []
+
+                def run(argv):
+                    if argv == ("npm", "root", "--global"):
+                        return str(npm / "node_modules")
+                    if argv[0] == "custom-updater":
+                        updates.append(argv)
+                        current[0] = argv[1]
+                        return ""
+                    return current[0] if argv[0] == "custom-cli" else "2.0.0"
+
+                self.runner.side_effect = run
+                with (
+                    mock.patch.object(hostruntime, "id", return_value=hostruntime.WINDOWS),
+                    mock.patch.object(shutil, "which", return_value=str(executable)),
+                ):
+                    result = self.maintain()
+                self.assertEqual(expected, result["results"]["custom-cli"])
+                self.assertEqual(expected == "updated", bool(updates))
+
+    def test_missing_provider_is_not_installed_and_check_failure_backs_off(self):
+        self.plugin()
+        self.settings(agents_live="off")
+        self.runner.side_effect = FileNotFoundError("missing custom-cli")
+        result = self.maintain()
+        self.assertTrue(result["ok"])
+        self.assertEqual("not-installed", result["results"]["custom-cli"])
+        self.upgrader.assert_not_called()
+        self.runner.assert_called_once()
+        self.maintain()
+        self.runner.assert_called_once()
+        self.updates.state_path().unlink()
+        self.runner.reset_mock()
+        self.runner.side_effect = TimeoutError("registry unavailable")
+        self.assertFalse(self.maintain()["ok"])
+        self.maintain()
+        self.runner.assert_called_once()
+        self.assertIn("registry unavailable", self.updates.cached()["custom-cli"].error)
+
+    def test_runtime_staging_preserves_plugin_dependencies_without_pinning_old_runtime(self):
+        from types import SimpleNamespace
+        wheel = self.root / "agents_live-2.0.0-py3-none-any.whl"
+        built = deploy.generation.Generation("2.0.0", self.root / "generation", "verified")
+        artifact = SimpleNamespace(
+            name=wheel.name, sha256="a" * 64, version="2.0.0")
+        plugin = SimpleNamespace(entry_file=self.root / "plugin.py")
+        with (
+            mock.patch.object(deploy.ownership, "describe", return_value=SimpleNamespace(
+                self_managed=True, contested=False)),
+            mock.patch.object(upgrade, "_compatibility_errors", return_value=()),
+            mock.patch.object(plugins, "union", return_value={"custom": plugin}),
+            mock.patch.object(plugins, "requirements",
+                              return_value=("agents-live", "example-dependency")),
+            mock.patch.object(self.updates.importlib.metadata, "version",
+                              return_value="3.2.1") as installed_version,
+            mock.patch.object(deploy.release_artifact, "resolve", return_value=artifact),
+            mock.patch.object(deploy.release_artifact, "verified_download",
+                              return_value=contextlib.nullcontext(wheel)),
+            mock.patch.object(deploy.generation, "load",
+                              side_effect=deploy.generation.GenerationError("not built")),
+            mock.patch.object(install_generation, "install", return_value=built) as install,
+            mock.patch.object(install_generation, "validate") as validate,
+            mock.patch.object(install_generation, "activate_generation") as activate,
+            mock.patch.object(self.updates, "run_command", return_value="") as runner,
+        ):
+            _upgrade_runtime("2.0.0")
+        self.assertEqual(("example-dependency==3.2.1",),
+                         install.call_args.kwargs["plugin_requirements"])
+        installed_version.assert_called_once_with("example-dependency")
+        validate.assert_called_once_with(built)
+        activate.assert_called_once_with(built, idle_only=True)
+        self.assertEqual(("-I", "-c"), runner.call_args.args[0][1:3])
+
+    def test_malformed_update_policies_disable_unattended_checks_and_apply(self):
+        self.plugin()
+        config = self.config.config_path()
+        config.parent.mkdir(parents=True, exist_ok=True)
+        for content in (
+            '[updates]\nagents_live = "of"\nprovider_default = "off"\n',
+            'updates = "off"\n',
+            '[updates]\nagents_live = "off"\nprovider_default = "auto"\n'
+            '[updates.providers]\ncustom-cli = "atuo"\n',
+            '[updates]\nagents_live = "off"\nprovider_default = "atuo"\n',
+            '[updates]\nagents_live = "off"\nprovider_default = "auto"\n'
+            'providers = "off"\n',
+        ):
+            with self.subTest(config=content):
+                self.updates.state_path().unlink(missing_ok=True)
+                config.write_text(content, encoding="utf-8")
+                self.checker.reset_mock()
+                self.runner.reset_mock()
+                self.upgrader.reset_mock()
+                result = self.maintain()
+                self.assertTrue(result["warnings"])
+                self.checker.assert_not_called()
+                self.runner.assert_not_called()
+                self.upgrader.assert_not_called()
+                self.assertTrue(all(value == "off" for value in result["results"].values()))
+
+    def test_future_cache_timestamps_do_not_suppress_checks_after_clock_rollback(self):
+        for field in ("checked_at", "attempted_at"):
+            with self.subTest(field=field):
+                self.updates.state_path().unlink(missing_ok=True)
+                self.maintain(apply=False)
+                document = json.loads(self.updates.state_path().read_text(encoding="utf-8"))
+                document["components"]["agents-live"][field] = 100001
+                self.updates.state_path().write_text(json.dumps(document), encoding="utf-8")
+                self.checker.reset_mock()
+                self.maintain(apply=False, now=99999)
+                self.checker.assert_called_once()
+                self.assertEqual(99999, self.updates.cached()["agents-live"].checked_at)
+                self.maintain(apply=False, now=100000)
+                self.checker.assert_called_once()
+
+    def test_corrupt_cache_is_quarantined_once_and_maintenance_recovers(self):
+        self.settings(agents_live="check")
+        for content in ("{", '{"format":1,"components":[]}'):
+            with self.subTest(content=content):
+                path = self.updates.state_path()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+                previous = set(path.parent.glob(path.name + ".*.corrupt"))
+                with self.assertRaises(ValueError):
+                    self.updates.snapshot()
+                self.checker.reset_mock()
+                result = self.maintain()
+                self.assertTrue(result["ok"])
+                self.assertTrue(any("quarantined" in warning for warning in result["warnings"]))
+                quarantined, = set(path.parent.glob(path.name + ".*.corrupt")) - previous
+                self.assertEqual(content, quarantined.read_text(encoding="utf-8"))
+                self.assertEqual("available", self.updates.cached()["agents-live"].result)
+                self.maintain()
+                self.checker.assert_called_once()
+                self.upgrader.assert_not_called()
+
+    def test_unreadable_cache_is_reported_without_quarantining_it(self):
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")), \
+                mock.patch.object(Path, "replace") as quarantine:
+            with self.assertRaisesRegex(ValueError, "state unreadable"):
+                self.maintain()
+        quarantine.assert_not_called()
+        self.checker.assert_not_called()
+        self.upgrader.assert_not_called()
+
+    def test_failed_release_is_not_reapplied_until_newer_or_explicit_manual_retry(self):
+        def fail_update(version):
+            in_flight = self.updates.cached()["agents-live"]
+            self.assertEqual("updating", in_flight.result)
+            self.assertEqual(version, in_flight.failed_version)
+            raise RuntimeError("unhealthy release")
+
+        for recovery in ("newer", "manual"):
+            with self.subTest(recovery=recovery):
+                self.updates.state_path().unlink(missing_ok=True)
+                self.checker.return_value = "2.0.0"
+                self.upgrader.reset_mock()
+                self.upgrader.side_effect = fail_update
+                self.assertFalse(self.maintain()["ok"])
+                self.assertEqual("2.0.0", self.updates.cached()["agents-live"].failed_version)
+                later = 100000 + self.updates.FAILURE_INTERVAL + 1
+                result = self.maintain(now=later)
+                self.assertEqual("blocked", result["results"]["agents-live"])
+                self.assertIn("unhealthy release", result["components"]["agents-live"]["error"])
+                self.upgrader.assert_called_once_with("2.0.0")
+                self.upgrader.side_effect = None
+                if recovery == "newer":
+                    self.checker.return_value = "3.0.0"
+                    result = self.maintain(now=later + self.updates.CHECK_INTERVAL + 1)
+                else:
+                    result = self.maintain(now=later + 1, apply=True, force=True)
+                self.assertEqual("updated", result["results"]["agents-live"])
+                self.assertEqual(2, self.upgrader.call_count)
+                self.assertIsNone(self.updates.cached()["agents-live"].failed_version)
+
+    def test_only_old_unparseable_locks_age_out_never_live_run_locks(self):
+        from agents_live.dispatch import _LOCK_MAX_AGE_SECONDS
+        lock = paths.repo_state_dir(self.root) / "locks" / "active.lock"
+        lock.parent.mkdir(parents=True)
+        now = int(time.time())
+        for content, age, expected in (
+            ("partial", 0, "deferred"),
+            ("partial", -1, "deferred"),
+            ("partial", _LOCK_MAX_AGE_SECONDS, "deferred"),
+            ("partial", _LOCK_MAX_AGE_SECONDS + 1, "updated"),
+            (json.dumps({"pid": os.getpid()}), _LOCK_MAX_AGE_SECONDS + 1, "deferred"),
+        ):
+            with self.subTest(content=content, age=age):
+                self.updates.state_path().unlink(missing_ok=True)
+                self.upgrader.reset_mock()
+                lock.write_text(content, encoding="ascii")
+                os.utime(lock, (now - age, now - age))
+                with mock.patch.object(self.updates.time, "time", return_value=now):
+                    result = self.maintain()
+                self.assertEqual(expected, result["results"]["agents-live"])
+                self.assertEqual(expected == "updated", bool(self.upgrader.call_count))
+                self.assertTrue(lock.is_file())
+
+    def test_update_command_runners_never_inherit_project_cwd_or_npmrc(self):
+        (self.root / ".npmrc").write_text("update-notifier=false\n", encoding="utf-8")
+        script = (
+            "import json,os; from pathlib import Path; "
+            "print(json.dumps({'cwd':os.getcwd(),'npmrc':Path('.npmrc').exists()}))")
+        with contextlib.chdir(self.root), mock.patch.object(
+                self.updates.shutil, "which", return_value=sys.executable):
+            outputs = (
+                component_command(("interpreter", "-c", script)),
+                install_generation._run(
+                    [sys.executable, "-c", script], step="test cwd isolation", capture=True),
+            )
+        for output in outputs:
+            result = json.loads(output)
+            self.assertNotEqual(self.root, Path(result["cwd"]))
+            self.assertFalse(result["npmrc"])
+            self.assertFalse(Path(result["cwd"]).exists())
+
+    def test_dry_run_refreshes_cache_without_installing_and_says_so(self):
+        command = importlib.import_module("agents_live.cli.main")
+        with mock.patch.object(self.updates, "_runtime_latest", return_value="2.0.0"), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(0, command.main(["updates", "--apply", "--dry-run", "--json"]))
+        result = json.loads(output.getvalue())
+        self.assertIn("cache", result["notice"])
+        self.assertIn("nothing", result["notice"])
+        self.assertEqual("would-update", result["results"]["agents-live"])
+        state = self.updates.cached()["agents-live"]
+        self.assertEqual("2.0.0", state.available)
+        self.assertIsNotNone(state.checked_at)
+        self.assertIsNone(state.attempted_at)
+        self.upgrader.assert_not_called()
 
 
 class TestOwnershipEnforcement(TempRepository):
@@ -5375,7 +5850,7 @@ class TestActivationHandoff(TempRepository):
             self.assertEqual(expected, state.load(project).agents)
 
     def maintain(self, command, **kwargs):
-        self.assertEqual(["internal", "maintain"], command[1:])
+        self.assertEqual(["internal", "maintain", "--skip-updates"], command[1:])
         selected = deploy.generation.load(deploy.pointer.read().generation)
         self.assertEqual(str(install_generation.executable(selected)), command[0])
         self.assertFalse(lifecycle.converge().failed)
@@ -7031,7 +7506,7 @@ class TestInstallationGenerations(unittest.TestCase):
                 "uv", Path("candidate.whl"), "9.7.6", Path("generation"))
 
         install = run.call_args_list[1].args[0]
-        self.assertEqual("candidate.whl", install[-1])
+        self.assertEqual(str(Path("candidate.whl").resolve()), install[-1])
         self.assertNotIn("--with", install)
 
     def setUp(self) -> None:
@@ -7418,6 +7893,32 @@ class TestInstallationGenerations(unittest.TestCase):
             deploy.generation.activate(built)
         self.assertIn("points outside versions", str(refused.exception))
         self.assertTrue(deploy.layout.current_path().is_dir())
+
+    def test_relative_install_roots_and_sources_survive_neutral_subprocess_cwd(self) -> None:
+        version = "9.9.8"
+        wheel = self._package_wheel(version)
+        base = Path(self.temporary.name).resolve()
+        with contextlib.chdir(base):
+            for explicit in (True, False):
+                root = Path("explicit" if explicit else "environment")
+                with self.subTest(explicit=explicit), mock.patch.dict(os.environ, {
+                    deploy.layout.ENV_INSTALL_ROOT: str(root),
+                    "UV_OFFLINE": "1",
+                    "UV_PYTHON_DOWNLOADS": "never",
+                }):
+                    built = install_generation.install(
+                        version, source=Path(wheel.name), root=root if explicit else None)
+                    expected = base / root / "versions" / version
+                    self.assertEqual(expected, built.path.resolve())
+                    self.assertTrue(deploy.layout.is_sealed(expected))
+                    install_generation.validate(built)
+                    self.assertTrue(install_generation.executable(built).is_absolute())
+                    install_generation._maintain(built)
+                    inherited_root = install_generation._run(
+                        [sys.executable, "-c",
+                         "import os; print(os.environ['AGENTS_LIVE_INSTALL_ROOT'])"],
+                        step="checking inherited installation root", capture=True)
+                    self.assertEqual(str(base / root), inherited_root)
 
     def test_hidden_install_seam_builds_and_activates_an_exact_wheel(
             self) -> None:

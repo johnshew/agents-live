@@ -4,7 +4,8 @@ from __future__ import annotations
 import os
 import re
 import tomllib
-from collections.abc import MutableMapping
+import warnings as python_warnings
+from collections.abc import Callable, MutableMapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -110,15 +111,30 @@ class HostSettings:
         return asdict(self)
 
 
-def _table(data: dict, key: str, allowed: set[str]) -> dict:
+def _warn(message: str, warnings: list[str] | None) -> None:
+    message = (
+        f"Host Settings in {config_path()}: {message}; "
+        "use `agents-live config reset <key>` to remove the bad setting "
+        "or edit config.toml directly")
+    if warnings is None:
+        python_warnings.warn(message, stacklevel=3)
+    else:
+        warnings.append(message)
+
+
+def _table(
+    data: dict, key: str, allowed: set[str], warnings: list[str] | None,
+) -> dict:
     value = data.get(key, {})
     if not isinstance(value, dict):
-        raise ValueError(f"{key} must be a TOML table")
+        recovery = "; component updates disabled (off)" if key == "updates" else ""
+        _warn(f"{key} must be a TOML table{recovery}", warnings)
+        return {}
     unknown = value.keys() - allowed
-    if unknown:
-        raise ValueError(
-            f"unknown Host Setting {key}.{sorted(unknown)[0]}; "
-            f"allowed keys: {', '.join(sorted(allowed))}")
+    for name in sorted(unknown):
+        _warn(
+            f"unknown Host Setting {key}.{name}; "
+            f"allowed keys: {', '.join(sorted(allowed))}", warnings)
     return value
 
 
@@ -151,45 +167,82 @@ def _provider_name(name: str) -> None:
             "only letters, numbers, '.', '_', or '-'")
 
 
-def _settings(data: dict) -> HostSettings:
-    updates = _table(data, "updates", {"agents_live", "provider_default", "providers"})
+def _settings(data: dict, warnings: list[str] | None = None) -> HostSettings:
+    def checked[T](
+        validate: Callable[..., T], value: object, default: T, *args: str,
+    ) -> T:
+        try:
+            return validate(value, *args)
+        except ValueError as exc:
+            detail = f"{exc}; update policy disabled (off)" if validate is _mode else str(exc)
+            _warn(detail, warnings)
+            return default
+
+    malformed_updates = "updates" in data and not isinstance(data["updates"], dict)
+    updates = _table(
+        data, "updates", {"agents_live", "provider_default", "providers"}, warnings)
     overrides = updates.get("providers", {})
-    if not isinstance(overrides, dict):
-        raise ValueError("updates.providers must be a TOML table of CLI update modes")
+    malformed_providers = not isinstance(overrides, dict)
+    if malformed_providers:
+        _warn("updates.providers must be a TOML table of CLI update modes; "
+              "inherited provider updates disabled (off)", warnings)
+        overrides = {}
     providers = {}
     for name, value in overrides.items():
-        _provider_name(name)
-        providers[name] = _mode(value, f"updates.providers.{name}")
-    wsl = _table(data, "wsl", {"keep_alive"})
-    dashboard = _table(data, "dashboard", {"auto_start", "port", "auto_open_browser"})
+        try:
+            _provider_name(name)
+            providers[name] = _mode(value, f"updates.providers.{name}")
+        except ValueError as exc:
+            providers[name] = "off"
+            _warn(f"updates.providers.{name}: {exc}; update policy disabled (off)", warnings)
+    wsl = _table(data, "wsl", {"keep_alive"}, warnings)
+    dashboard = _table(
+        data, "dashboard", {"auto_start", "port", "auto_open_browser"}, warnings)
     return HostSettings(
         UpdateSettings(
-            _mode(updates.get("agents_live", "auto"), "updates.agents_live"),
-            _mode(updates.get("provider_default", "check"), "updates.provider_default"),
+            checked(_mode, updates.get("agents_live", "off" if malformed_updates else "auto"), "off",
+                    "updates.agents_live"),
+            "off" if malformed_providers else checked(
+                _mode, updates.get("provider_default", "off" if malformed_updates else "check"),
+                "off", "updates.provider_default"),
             providers,
         ),
-        WslSettings(_boolean(wsl.get("keep_alive", False), "wsl.keep_alive")),
+        WslSettings(checked(_boolean, wsl.get("keep_alive", False), False,
+                            "wsl.keep_alive")),
         DashboardSettings(
-            _boolean(dashboard.get("auto_start", False), "dashboard.auto_start"),
-            _port(dashboard.get("port", 8231)),
-            _boolean(dashboard.get("auto_open_browser", False),
-                     "dashboard.auto_open_browser"),
+            checked(_boolean, dashboard.get("auto_start", False), False,
+                    "dashboard.auto_start"),
+            checked(_port, dashboard.get("port", 8231), 8231),
+            checked(_boolean, dashboard.get("auto_open_browser", False), False,
+                    "dashboard.auto_open_browser"),
         ),
     )
 
 
-def load_host_settings() -> HostSettings:
+def load_host_settings(warnings: list[str] | None = None) -> HostSettings:
+    """Load valid settings, disabling invalid update policies rather than defaulting.
+
+    Append every unknown/invalid setting diagnostic to ``warnings`` when supplied;
+    otherwise emit Python warnings. Unreadable TOML still raises ``ValueError``.
+    Non-update values retain their normal defaults. No settings are written.
+    """
     try:
-        return _settings(read())
+        data = read()
     except ValueError as exc:
         raise ValueError(
             f"Host Settings in {config_path()}: {exc}; "
             "use `agents-live config reset <key>` to remove the bad setting "
             "or edit config.toml directly") from exc
+    return _settings(data, warnings)
 
 
-def change_host_setting(key: str, value: str | None) -> HostSettings:
-    """Set one override, or remove it to restore its effective default."""
+def change_host_setting(
+    key: str, value: str | None, warnings: list[str] | None = None,
+) -> HostSettings:
+    """Strictly validate one override, or remove it to restore its default.
+
+    Other invalid settings recover with the same warning policy as loading.
+    """
     parts = key.split(".", 2)
     defaults = HostSettings().to_dict()
     provider = (len(parts) == 3 and parts[:2] == ["updates", "providers"]
@@ -235,6 +288,16 @@ def change_host_setting(key: str, value: str | None) -> HostSettings:
                 section.pop("providers", None)
         else:
             target[leaf] = parsed
-        settings = _settings(data)
-        write_sections({parts[0]: section})
+        settings = _settings(data, warnings)
+        sections = {parts[0]: section}
+        if value is None:
+            for name in defaults:
+                table = data.get(name)
+                if isinstance(table, dict):
+                    if name == "updates" and table.get("providers") == {}:
+                        table.pop("providers")
+                        sections[name] = table
+                    if not table:
+                        sections[name] = None
+        write_sections(sections)
     return settings

@@ -115,7 +115,15 @@ def native_guard():
     with _lock:
         _guards += 1
     try:
-        yield
+        with (
+            mock.patch("agents_live.cli.component_updates._runtime_latest",
+                       return_value="0.0.0"),
+            mock.patch("agents_live.cli.component_updates.run_command",
+                       side_effect=FileNotFoundError("live component commands disabled in portable tests")),
+            mock.patch("agents_live.cli.component_updates._upgrade_runtime",
+                       side_effect=RuntimeError("live runtime upgrades disabled in portable tests")),
+        ):
+            yield
     finally:
         with _lock:
             _guards -= 1

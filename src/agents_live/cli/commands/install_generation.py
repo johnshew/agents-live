@@ -7,6 +7,7 @@ import hashlib
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -21,12 +22,22 @@ WATCHER_GRACE_SECONDS = 5.0
 
 
 def _run(command: list[str], *, step: str, capture: bool = False) -> str:
-    completed = subprocess.run(
-        command,
-        check=False,
-        capture_output=capture,
-        text=capture,
-    )
+    environment = None
+    configured_root = os.environ.get(deploy.layout.ENV_INSTALL_ROOT, "").strip()
+    if configured_root:
+        environment = {
+            **os.environ,
+            deploy.layout.ENV_INSTALL_ROOT: str(Path(configured_root).expanduser().resolve()),
+        }
+    with tempfile.TemporaryDirectory(prefix="agents-live-generation-") as cwd:
+        completed = subprocess.run(
+            command,
+            check=False,
+            capture_output=capture,
+            text=capture,
+            cwd=cwd,
+            env=environment,
+        )
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout).strip() if capture else ""
         suffix = f": {detail}" if detail else f" (exit {completed.returncode})"
@@ -36,7 +47,7 @@ def _run(command: list[str], *, step: str, capture: bool = False) -> str:
 
 def _interpreter(environment: Path) -> Path:
     return (
-        hostruntime.executable_dir(environment)
+        hostruntime.executable_dir(environment.resolve())
         / hostruntime.executable_filename(hostruntime.interpreter_name())
     )
 
@@ -46,7 +57,9 @@ def _populate(
     source: Path | None,
     version: str,
     target: Path,
+    plugin_requirements: tuple[str, ...] = (),
 ) -> None:
+    target = target.resolve()
     _run(
         [
             uv,
@@ -58,7 +71,7 @@ def _populate(
         ],
         step="creating the generation environment",
     )
-    requirement = str(source) if source is not None else f"agents-live=={version}"
+    requirement = str(source.resolve()) if source is not None else f"agents-live=={version}"
     _run(
         [
             uv,
@@ -69,6 +82,7 @@ def _populate(
             "--reinstall-package",
             "agents-live",
             requirement,
+            *plugin_requirements,
         ],
         step="installing agents-live",
     )
@@ -106,6 +120,7 @@ def install(
     root: Path | None = None,
     activate: bool = False,
     provenance: deploy.generation.Provenance | None = None,
+    plugin_requirements: tuple[str, ...] = (),
 ) -> deploy.generation.Generation:
     """Build an exact generation through the shared uv-backed seam."""
     uv = find_uv()
@@ -113,7 +128,7 @@ def install(
         version,
         root=root,
         populate=lambda target: _populate(
-            uv, source, version, target),
+            uv, source, version, target, plugin_requirements),
         validate=lambda target: _validate(version, target),
         provenance=provenance,
     )
@@ -126,8 +141,11 @@ def activate_generation(
     generation: deploy.generation.Generation,
     *,
     root: Path | None = None,
+    idle_only: bool = False,
 ) -> None:
     """Quiesce started intent, select a version, and restart through it."""
+    from ..component_updates import Busy, require_idle
+
     install_root = root or deploy.layout.installation_root()
     previous = None
     disturbed = False
@@ -136,6 +154,8 @@ def activate_generation(
         with handoff.operation():
             try:
                 with handoff.gate(operation="activation"), handoff.commit(), contextlib.ExitStack() as stopping:
+                    if idle_only:
+                        require_idle()
                     installed = deploy.generation.load(generation.name, root=install_root)
                     if installed != generation:
                         raise deploy.generation.GenerationError(
@@ -163,6 +183,8 @@ def activate_generation(
                     disturbed = True
                     deploy.generation.activate(generation, root=install_root)
                 _maintain(generation)
+            except Busy:
+                raise
             except Exception as exc:
                 if disturbed:
                     try:
@@ -191,13 +213,15 @@ def activate_generation(
                             "after resolving the failure") from exc
                 raise deploy.generation.GenerationError(str(exc)) from exc
     except hostruntime.LockBusy as exc:
+        if idle_only:
+            raise Busy("runtime activation or convergence is in progress") from exc
         raise deploy.generation.GenerationError(
             "runtime activation or convergence is in progress; retry shortly") from exc
 
 
 def _maintain(generation: deploy.generation.Generation) -> None:
     _run(
-        [str(executable(generation)), "internal", "maintain"],
+        [str(executable(generation)), "internal", "maintain", "--skip-updates"],
         step=f"converging generation {generation.name}",
     )
 
@@ -269,7 +293,7 @@ def _require_idle(root: Path, *, watchers: bool = False,
 def executable(generation: deploy.generation.Generation) -> Path:
     """Return the generation-local CLI path an operator can run immediately."""
     return (
-        hostruntime.executable_dir(generation.path)
+        hostruntime.executable_dir(generation.path.resolve())
         / hostruntime.executable_filename("agents-live")
     )
 
