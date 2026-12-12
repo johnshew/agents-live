@@ -22,10 +22,7 @@ the tool does; this Tier 2 file routes how to work on it.
    - [.agents/common/decisions.md](.agents/common/decisions.md)
    - [.agents/common/board.md](.agents/common/board.md)
    **Precedence:** `.agents/common/` wins on overlapping general rules; stricter
-   `agents-live` boundary rules (such as reserving PR merges for explicit
-   developer or Chief of Staff (`cos`) approval as defined below, and reserving
-   shared-history rewrites and releases for explicit developer approval) always
-   win.
+   `agents-live` merge-approval and Human-Reserved boundaries below always win.
 3. **Before changing code:** check `gh issue list` and refresh
    `.reports/release-report.md` (`git fetch origin --prune && uv run --script tools/release-report.py`)
    to confirm active release cycles and target branches.
@@ -86,22 +83,22 @@ uv run --script tools/release.py --publish --attempt <final-attempt> --yes
   when clean and on the target branch; otherwise create a worktree from the
   target, verify ancestry before committing or pushing, and remove it when done.
   Never `git checkout`, `git reset`, or `git stash` tracked files.
-- **Explicit approval for merges and releases.** Open PRs for review; PR merges
-  require passing CI checks and explicit approval from the developer or Chief
-  of Staff (`cos`). A valid `cos` approval is a collaboration-board post on
-  `johnshew/life#419` from the current active `cos` session explicitly naming
-  the PR number and full head commit SHA; `cos` cannot approve a PR that `cos`
-  itself authored or directed (those require explicit developer approval).
-  Exception: routine vendored shared-pack sync PRs limited to `.agents/common/`
-  and `.agents/tools/`, pinned to a named `johnshew/agent-standards` version,
-  with `sync_common.py --audit-only` exiting 0 and passing CI, may be approved
-  for merge by `cos` or `coach`, even when `cos` authored or directed the pack.
-  Approval is a `johnshew/life#419` post from the current active `cos` or `coach`
-  session naming the PR number and full 40-character head SHA. `coach` must read
-  the diff and green CI and never merges. Other `cos`-authored/directed changes
-  require explicit developer approval. Never rewrite shared history or publish
-  a release without explicit developer approval. See [.agents/release.md](.agents/release.md)
-  for numbered RC routing, cycle history, and approval rules.
+- **Merge approval (Decision 25A).** PRs require developer or Chief of Staff (`cos`)
+  approval and green CI. Acting on the developer's behalf, `cos` has the same merge
+  and routine repository authority, including authored/directed PRs, after independent
+  `coach` GO at the full 40-character head SHA. Relaying specifications, fixes or review is no disqualification.
+  Record `cos`/`coach` approval on `johnshew/life#419` from the current active session,
+  naming PR and full 40-character head SHA. With prior approval and `coach` GO, `cos`
+  carries approval to clean `origin/main` merges solely for strict branch protection:
+  record identical feature diff with matching SHA-256 diff hashes, refreshed head and green CI;
+  no developer re-escalation, feature changes or protection bypass. See
+  [.agents/development.md](.agents/development.md#clean-originmain-refresh-carry-over).
+  Routine shared-pack syncs limited to `.agents/common/` and `.agents/tools/`, pinned
+  to a named `johnshew/agent-standards` version, may also receive `coach` approval after
+  diff review, `sync_common.py --audit-only` exit 0 and green CI; `coach` never merges.
+- **Human-Reserved boundaries remain.** External messages/sends, financial/legal actions,
+  destructive Git operations/shared-history rewrites, production releases and host installations
+  require specific explicit developer approval, not routine authority. See [.agents/release.md](.agents/release.md).
 - **Use the `origin` owner's GitHub account for writes.** Clear `GITHUB_TOKEN`;
   bind `GH_TOKEN` per process via `gh auth token --user <origin-owner>`.
   Verify `gh api user --jq .login` there; never switch global `gh` sign-in on a shared host.
