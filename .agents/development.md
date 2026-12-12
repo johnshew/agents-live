@@ -292,7 +292,8 @@ Refresh `origin` at meaningful checkpoints: before branching, after a long
 implementation or test phase, and before publication. Rebase unshared work
 onto the latest intended target, then inspect overlapping imports, call sites,
 and tests even when Git reports no conflict. Do not rebase a published branch
-without approval, and do not add synchronization merge commits. Fast-forward a
+without approval, and do not add synchronization merge commits except for the
+[strict-protection refresh](#clean-originmain-refresh-carry-over). Fast-forward a
 clean primary checkout after verifying the merged commit is reachable from
 `origin/main`.
 
@@ -402,9 +403,13 @@ The standard loop for any change that lands as commits:
    clean tree), then fast-forward `main` and delete the remote head branch if
    not already deleted. A valid `cos` approval is a board post on
    `johnshew/life#419` from the current active `cos` session explicitly naming
-   the PR number and full head commit SHA; `cos` cannot approve a PR that `cos`
-   itself authored or directed (those require explicit developer approval),
-   except for routine vendored shared-pack sync PRs limited to
+   the PR number and full 40-character head commit SHA. Under Decision 25A,
+   `cos` acting on the developer's behalf has the same approval authority as
+   the developer for PR merges and routine repository decisions. Authorship,
+   relaying specifications, directing fixes or coordinating review does not
+   disqualify `cos` from approving after independent `coach` GO (or passing
+   review) and green CI.
+   Routine vendored shared-pack sync PRs limited to
    `.agents/common/` and `.agents/tools/`, pinned to a named
    `johnshew/agent-standards` version, with
    `uv run --script .agents/tools/sync_common.py --audit-only` exiting 0 and
@@ -412,8 +417,29 @@ The standard loop for any change that lands as commits:
    including when `cos` authored or directed the pack. Approval is a post on
    `johnshew/life#419` from the current active `cos` or `coach` session naming
    the PR number and full 40-character head SHA. `coach` must read the diff and
-   green CI and never merges; other `cos`-authored/directed PRs require explicit
-   developer approval.
+   green CI and never merges.
+
+### Clean origin/main refresh carry-over
+
+For an already-approved PR with independent `coach` GO, `cos` may carry approval
+to a refreshed full 40-character head SHA without re-escalating to the developer
+only when merging `origin/main` is required solely by strict branch protection.
+Before recording carried approval on `johnshew/life#419`, verify and record:
+
+- The prior approved SHA and `coach` GO, the merged `origin/main` SHA and the
+  refreshed PR head SHA.
+- A clean merge with no manual conflict resolutions or extra edits, and an
+  identical feature diff: compare the prior base-to-approved-head diff with
+  the refreshed base-to-current-head diff.
+- Green CI checks on that current head, with branch protection still enforced.
+
+Feature changes or a nonidentical diff require fresh review and approval;
+never carry approval across them or bypass protection. This exception permits
+only the strict-protection merge, not routine synchronization merges.
+External messages/sends, destructive Git operations/shared-history rewrites,
+production releases and host installations still require explicit developer
+approval for the specific action; routine `cos` authority does not waive these
+Human-Reserved boundaries.
 
 Additional repository rules:
 
@@ -440,7 +466,8 @@ Additional repository rules:
   into the commit they correct. Do not rewrite shared branches without explicit
   developer approval, never rewrite `main` or released tags, and do not merge
   `origin/main` into a feature branch merely to synchronize it (rebase local
-  unshared branches instead).
+  unshared branches instead). The sole synchronization-merge exception is the
+  [strict-protection refresh](#clean-originmain-refresh-carry-over) above.
 - **Memory pointers:** Keep agent memory to pointers to canonical repo docs and
   GitHub issues. Machine-specific facts (personal paths, hostnames, deployment
   details) belong only in local memory because the repo and issues must stay
