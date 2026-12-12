@@ -397,23 +397,24 @@ The standard loop for any change that lands as commits:
    [testing.md](testing.md).
 5. Commit, push, and open a pull request. Reference an existing issue only when
    one already covers the work.
-6. After explicit developer or Chief of Staff (`cos`) approval and passing
-   checks, merge with `gh pr merge <n> --merge` (`--delete-branch` only with a
-   clean tree), then fast-forward `main` and delete the remote head branch if
-   not already deleted. A valid `cos` approval is a board post on
-   `johnshew/life#419` from the current active `cos` session explicitly naming
-   the PR number and full head commit SHA; `cos` cannot approve a PR that `cos`
-   itself authored or directed (those require explicit developer approval),
-   except for routine vendored shared-pack sync PRs limited to
-   `.agents/common/` and `.agents/tools/`, pinned to a named
-   `johnshew/agent-standards` version, with
+6. After independent review (or `coach` `GO`), passing CI checks, and explicit
+   developer or Chief of Staff (`cos`) approval, merge with
+   `gh pr merge <n> --merge` (`--delete-branch` only with a clean tree), then
+   fast-forward `main` and delete the remote head branch if not already
+   deleted. Acting on the developer's behalf, the current active `cos` session
+   carries the same merge approval authority as the developer; directing work
+   or relaying review fixes does not disqualify `cos`. A valid `cos` approval
+   is a board post on `johnshew/life#419` from the current active `cos` session
+   naming the PR number and full 40-character head SHA. When an
+   already-approved PR merges `origin/main` solely for strict branch protection
+   with an identical feature diff and green CI, approval carries forward under
+   `cos` without re-escalating to the developer. Routine vendored shared-pack
+   sync PRs limited to `.agents/common/` and `.agents/tools/`, pinned to a
+   named `johnshew/agent-standards` version, with
    `uv run --script .agents/tools/sync_common.py --audit-only` exiting 0 and
-   passing CI. Either `cos` or `coach` may approve those syncs for merge,
-   including when `cos` authored or directed the pack. Approval is a post on
-   `johnshew/life#419` from the current active `cos` or `coach` session naming
-   the PR number and full 40-character head SHA. `coach` must read the diff and
-   green CI and never merges; other `cos`-authored/directed PRs require explicit
-   developer approval.
+   passing CI, may also be approved by `coach` after reading the diff and green
+   CI (`coach` never merges). Hard Human-Reserved boundaries (shared-history
+   rewrites, releases) still require explicit developer approval.
 
 Additional repository rules:
 

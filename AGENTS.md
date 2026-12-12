@@ -87,21 +87,23 @@ uv run --script tools/release.py --publish --attempt <final-attempt> --yes
   target, verify ancestry before committing or pushing, and remove it when done.
   Never `git checkout`, `git reset`, or `git stash` tracked files.
 - **Explicit approval for merges and releases.** Open PRs for review; PR merges
-  require passing CI checks and explicit approval from the developer or Chief
-  of Staff (`cos`). A valid `cos` approval is a collaboration-board post on
-  `johnshew/life#419` from the current active `cos` session explicitly naming
-  the PR number and full head commit SHA; `cos` cannot approve a PR that `cos`
-  itself authored or directed (those require explicit developer approval).
-  Exception: routine vendored shared-pack sync PRs limited to `.agents/common/`
-  and `.agents/tools/`, pinned to a named `johnshew/agent-standards` version,
-  with `sync_common.py --audit-only` exiting 0 and passing CI, may be approved
-  for merge by `cos` or `coach`, even when `cos` authored or directed the pack.
-  Approval is a `johnshew/life#419` post from the current active `cos` or `coach`
-  session naming the PR number and full 40-character head SHA. `coach` must read
-  the diff and green CI and never merges. Other `cos`-authored/directed changes
-  require explicit developer approval. Never rewrite shared history or publish
-  a release without explicit developer approval. See [.agents/release.md](.agents/release.md)
-  for numbered RC routing, cycle history, and approval rules.
+  require independent review (or `coach` `GO`), passing CI checks, and explicit
+  approval from the developer or Chief of Staff (`cos`). Acting on the
+  developer's behalf, the current active `cos` session carries the same merge
+  approval authority as the developer; directing work or relaying review fixes
+  does not disqualify `cos`. A valid `cos` approval is a collaboration-board
+  post on `johnshew/life#419` from the current active `cos` session naming the
+  PR number and full 40-character head SHA. When an already-approved PR merges
+  `origin/main` solely for strict branch protection with an identical feature
+  diff and green CI, approval carries forward under `cos` without re-escalating
+  to the developer. Routine vendored shared-pack sync PRs (`.agents/common/`
+  and `.agents/tools/` only, pinned to a named `johnshew/agent-standards`
+  version, `sync_common.py --audit-only` exiting 0, passing CI) may also be
+  approved by `coach` after reading the diff and green CI (`coach` never
+  merges). Hard Human-Reserved boundaries remain unchanged: never rewrite
+  shared history or publish a release without explicit developer approval. See
+  [.agents/release.md](.agents/release.md) for numbered RC routing, cycle
+  history, and approval rules.
 - **Use the `origin` owner's GitHub account for writes.** Clear `GITHUB_TOKEN`;
   bind `GH_TOKEN` per process via `gh auth token --user <origin-owner>`.
   Verify `gh api user --jq .login` there; never switch global `gh` sign-in on a shared host.
