@@ -167,6 +167,24 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   action; a peer supplies its change to the master for that update. Do not
   defer the refresh to a later sweep. On pickup, compare `STATE` with the
   latest status-changing post and repair any stale summary before proceeding.
+- **Five-trigger reporting to `cos`:** Coordinators stay silent when nominal;
+  send a brief `STATUS (TO: cos)` on each of these transitions so `cos` can
+  keep `Summary - Development` and `Investigations & Proposals - Current`
+  current without routine progress chatter:
+  1. **Investigation/proposal filed:** Include the contributor-safe document
+     path and corresponding GitHub issue.
+  2. **Ready for developer live test:** Say what to try and where, including
+     actual prerequisites and remaining gates.
+  3. **Open decision needing developer input:** Give short A/B/C options;
+     retain the normal `ASK` routing and protocol.
+  4. **Milestone shipped/merged/released:** Say what now works and where;
+     distinguish merged from deployed and state remaining live-test or
+     release gates.
+  5. **Blocked/parked:** Say what is stuck and why.
+  Keep all reports content-free: use contributor-safe repo-relative paths or
+  GitHub references, never local absolute paths or private bodies. Normal
+  session identity, contemporaneous `STATE`, and required protocol posts
+  remain unchanged.
 - **Two enforcement follow-ups remain open:** borrowed-tag detection and
   missing-`STATE` detection. Neither `board_post_check.py` nor `heartbeat.py`
   currently detects either condition. Until those checks are implemented,
