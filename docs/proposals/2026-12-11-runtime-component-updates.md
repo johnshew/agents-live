@@ -14,7 +14,8 @@ recorded on 2026-12-11 and refined by developer directive `cos-379` on
 2026-12-12. Slice 1 implements the shared Host Settings model and CLI
 inspection/editing. Slice 2 implements idle-only runtime maintenance,
 provider update descriptors, explicit `updates` CLI, and cached diagnostics.
-Slice 3 Dashboard Settings and first-run controls remain separate work.
+Slice 3 implements Dashboard Host Settings, local read/write and on-demand
+update APIs, first-run controls, and dashboard launch preferences.
 
 The goal is to keep Agents Live and built-in or plugin-registered provider
 CLIs current between runs without interrupting agent execution or scheduled
@@ -37,7 +38,8 @@ dispatch.
 
 ## Gaps
 
-- Dashboard Settings and first-run controls remain for Slice 3.
+- Host auto-start and WSL keep-alive are preferences only; service/task
+  installation remains an explicit user operation outside this feature.
 - Copilot and Codex automatic replacement currently supports npm-owned
   installations only; native installers must be updated manually.
 
@@ -111,8 +113,9 @@ Unrelated top-level sections and repository registry entries are preserved
 with atomic writes under the existing config lock.
 
 Saving a preference does not enable services or execute updates immediately.
-Slice 2 adds the periodic update runner; Slice 3 adds Dashboard Settings and
-first-run `init` controls and applies the relevant host preferences.
+Slice 2 adds the periodic update runner; Slice 3 implements Dashboard Settings
+and first-run `init` controls. Dashboard port and browser defaults apply on the
+next launch, with explicit flags taking precedence.
 The earlier proposed `mode`, `self_upgrade`, and `interval_hours` fields
 are not part of the Slice 1 schema. Maintenance cadence and retry eligibility
 belong to Slice 2, with check times cached in XDG state.
@@ -201,3 +204,12 @@ Slice 1 tests cover defaults, provider overrides, config editing and resets,
 registry preservation in both directions, invalid input, and status/doctor
 reporting. It does not claim updater, Dashboard Settings, or first-run wizard
 verification.
+
+Slice 3 uses the same locked configuration writer and admission-gated update
+engine, with worker-thread API actions so checks and replacements do not block
+the dashboard event loop. Host Settings APIs require a local peer and Host
+header, reject foreign origins, and require a per-process CSRF token for writes.
+GET reads cached versions only. The settings panel surfaces validation warnings,
+failed versions and update results without installing host services.
+Interactive first-run setup offers to edit shared defaults. Non-TTY, `--yes`,
+and `--non-interactive` paths never prompt or run network upgrades.

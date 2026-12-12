@@ -75,8 +75,14 @@ if activation fails. Provider updates require explicit `auto` policy or
 refreshes the check cache while installing nothing. All support `--json`.
 Failed releases are not automatically reapplied until a newer version is
 available; explicit `updates --apply` can retry them.
-Saving settings does not change host services. Dashboard Settings controls
-and first-run setup follow separately. Unknown settings produce per-key
+Saving settings does not change host services. Dashboard Settings includes a
+Host Settings panel with per-provider overrides, cached versions and failures,
+Check for updates, and Update now. First-run interactive `init` shows the
+shared defaults and offers configuration; `--yes`, `--non-interactive`, and
+non-TTY runs never prompt or run upgrades. Dashboard launches use the saved
+port and browser preference unless `--port`, `--open`, or `--no-open` overrides
+them. Auto-start and WSL keep-alive remain preferences, not service installers.
+Unknown settings produce per-key
 warnings without discarding valid settings. Invalid update policies disable
 the affected updates (`off`); other invalid settings use their defaults,
 without hiding agents. `status` and `doctor` report cached

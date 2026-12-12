@@ -187,6 +187,45 @@ class TempRepository(unittest.TestCase):
 
 
 class TestHostSettings(TempRepository):
+    def test_init_host_settings_noninteractive_and_first_run_configuration(self):
+        for flags, tty in ((["--yes"], True), (["--non-interactive"], True), ([], False)):
+            with (
+                self.subTest(flags=flags, tty=tty),
+                mock.patch.object(sys, "argv", ["init", *flags]),
+                mock.patch.object(init.paths, "global_root", return_value=self.root / "global"),
+                mock.patch.object(init.plugins, "validation_errors", return_value=()),
+                mock.patch.object(init, "initialize", return_value=True),
+                mock.patch.object(init, "install_skill"),
+                mock.patch.object(init.completions, "update_best_effort", return_value=()),
+                mock.patch.object(init.lifecycle, "converge", return_value=mock.Mock(failed=())),
+                mock.patch.object(sys.stdin, "isatty", return_value=tty),
+                mock.patch.object(sys.stdout, "isatty", return_value=tty),
+                mock.patch("builtins.input", side_effect=AssertionError("unexpected prompt")),
+                contextlib.redirect_stdout(io.StringIO()) as output,
+                mock.patch.dict(os.environ, {"AGENTS_LIVE_INIT_REPO": ""}),
+            ):
+                self.assertEqual(0, init.main())
+                self.assertIn("Host Settings", output.getvalue())
+        self.assertFalse(user_config.config_path().exists())
+        with (
+            mock.patch("builtins.input", side_effect=[
+                "yes", "off", "check", "true", "false", "0", "9231", "true"]),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as errors,
+        ):
+            init._host_settings_setup(interactive=True)
+        settings = user_config.load_host_settings()
+        self.assertEqual("off", settings.updates.agents_live)
+        self.assertTrue(settings.wsl.keep_alive)
+        self.assertEqual(9231, settings.dashboard.port)
+        self.assertTrue(settings.dashboard.auto_open_browser)
+        self.assertIn("Invalid setting", errors.getvalue())
+        before = user_config.config_path().read_bytes()
+        with mock.patch("builtins.input", return_value="no"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            init._host_settings_setup(interactive=True)
+        self.assertEqual(before, user_config.config_path().read_bytes())
+
     def invoke(self, *arguments: str) -> tuple[int, dict]:
         output = io.StringIO()
         with (
@@ -8115,6 +8154,163 @@ class TestDashboardRepositorySurface(TempRepository):
         with mock.patch.dict(sys.modules, {"nicegui": nicegui}):
             module = importlib.import_module("agents_live.cli.scripts.dashboard")
             return importlib.reload(module)
+
+    def _settings_client(self, *, peer="127.0.0.1"):
+        from starlette.applications import Starlette
+        from starlette.testclient import TestClient
+        from agents_live.cli.scripts import dashboard_settings
+        application = Starlette()
+        dashboard_settings.install(application)
+        client = self.enterContext(TestClient(
+            application, base_url="http://127.0.0.1:8231", client=(peer, 12345)))
+        return client
+
+    def test_host_settings_api_preserves_registry_and_validates_reset(self):
+        client = self._settings_client()
+        repos._add(str(self.root))
+        with user_config.locked("fixture"):
+            user_config.write_sections({"other": {"untouched": True}})
+        before = repos.load()
+        result = client.get("/api/host-settings").json()
+        self.assertEqual("auto", result["host_settings"]["updates"]["agents_live"])
+        headers = {"X-Agents-Live-CSRF": result["csrf_token"],
+                   "Origin": "http://127.0.0.1:8231"}
+        for key, value in (("dashboard.port", "9231"),
+                           ("updates.providers.plugin-cli", "auto")):
+            response = client.post("/api/host-settings", headers=headers, json={
+                "action": "set", "key": key, "value": value}).json()
+            self.assertTrue(response["ok"], response)
+        saved = user_config.config_path().read_bytes()
+        for value in ("0", "65536", "true"):
+            response = client.post("/api/host-settings", headers=headers, json={
+                "action": "set", "key": "dashboard.port", "value": value}).json()
+            self.assertFalse(response["ok"])
+            self.assertEqual(saved, user_config.config_path().read_bytes())
+        response = client.post("/api/host-settings", headers=headers, json={
+            "action": "reset", "key": "dashboard.port"}).json()
+        self.assertEqual(8231, response["host_settings"]["dashboard"]["port"])
+        self.assertEqual(before, repos.load())
+        self.assertEqual({"untouched": True}, user_config.read()["other"])
+        self.assertEqual(400, client.post(
+            "/api/host-settings", headers=headers, json=[]).status_code)
+
+    def test_host_settings_api_rejects_cross_origin_csrf_and_nonlocal(self):
+        client = self._settings_client()
+        token = client.get("/api/host-settings").json()["csrf_token"]
+        payload = {"action": "set", "key": "dashboard.port", "value": "9231"}
+        for endpoint in ("/api/host-settings", "/api/host-settings/updates"):
+            for headers in ({}, {"X-Agents-Live-CSRF": "wrong"},
+                            {"X-Agents-Live-CSRF": token, "Origin": "https://example.invalid"},
+                            {"X-Agents-Live-CSRF": token, "Host": "example.invalid"},
+                            {"X-Agents-Live-CSRF": token, "Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual(403, client.post(
+                    endpoint, headers=headers, json=payload).status_code)
+        self.assertEqual(403, client.get(
+            "/api/host-settings", headers={"Origin": "null"}).status_code)
+        remote = self._settings_client(peer="192.0.2.1")
+        self.assertEqual(403, remote.get("/api/host-settings").status_code)
+        self.assertFalse(user_config.config_path().exists())
+
+    def test_host_settings_api_warns_and_updates_fail_closed_without_network(self):
+        from agents_live.cli import component_updates
+        client = self._settings_client()
+        with user_config.locked("fixture"):
+            user_config.write_sections({
+                "updates": {"agents_live": "typo", "provider_default": "off"},
+                "dashboard": {"port": "bad", "unknown": True}})
+        result = client.get("/api/host-settings").json()
+        self.assertTrue(result["ok"])
+        self.assertEqual("off", result["host_settings"]["updates"]["agents_live"])
+        self.assertEqual(8231, result["host_settings"]["dashboard"]["port"])
+        self.assertGreaterEqual(len(result["warnings"]), 3)
+        headers = {"X-Agents-Live-CSRF": result["csrf_token"]}
+        with mock.patch.object(component_updates, "_runtime_latest") as latest, \
+                mock.patch.object(component_updates, "run_command") as runner:
+            response = client.post("/api/host-settings/updates", headers=headers,
+                                   json={"action": "apply"}).json()
+        self.assertTrue(response["ok"], response)
+        self.assertEqual("off", response["results"]["agents-live"])
+        latest.assert_not_called()
+        runner.assert_not_called()
+        response = client.post("/api/host-settings", headers=headers, json={
+            "action": "reset", "key": "dashboard.unknown"}).json()
+        self.assertNotIn("unknown", user_config.read()["dashboard"])
+        self.assertTrue(response["ok"])
+
+    def test_host_settings_update_actions_check_then_defer_busy_then_apply(self):
+        from agents_live.cli import component_updates
+        self.enterContext(isolated_host(self.root))
+        client = self._settings_client()
+        headers = {"X-Agents-Live-CSRF": client.get(
+            "/api/host-settings").json()["csrf_token"]}
+        with user_config.locked("fixture"):
+            user_config.write_sections({"updates": {
+                "agents_live": "check", "provider_default": "off"}})
+        with (
+            mock.patch.object(component_updates, "__version__", "1.0.0"),
+            mock.patch.object(component_updates, "_runtime_latest", return_value="2.0.0"),
+            mock.patch.object(component_updates, "_upgrade_runtime") as upgrade_runtime,
+            mock.patch.object(providers, "names", return_value=[]),
+        ):
+            checked = client.post("/api/host-settings/updates", headers=headers,
+                                  json={"action": "check"}).json()
+            self.assertEqual("available", checked["results"]["agents-live"])
+            upgrade_runtime.assert_not_called()
+            lock = paths.repo_state_dir(self.root) / "locks" / "active.lock"
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.write_text(json.dumps({"pid": os.getpid()}), encoding="ascii")
+            busy = client.post("/api/host-settings/updates", headers=headers,
+                               json={"action": "apply"}).json()
+            self.assertEqual("deferred", busy["status"])
+            upgrade_runtime.assert_not_called()
+            lock.unlink()
+            applied = client.post("/api/host-settings/updates", headers=headers,
+                                  json={"action": "apply"}).json()
+            self.assertEqual("updated", applied["results"]["agents-live"])
+            upgrade_runtime.assert_called_once_with("2.0.0")
+            upgrade_runtime.side_effect = RuntimeError("update fixture failed")
+            failed = client.post("/api/host-settings/updates", headers=headers,
+                                 json={"action": "apply"}).json()
+            self.assertFalse(failed["ok"])
+            self.assertIn("update fixture failed", failed["components"]["agents-live"]["error"])
+
+    def test_host_settings_updates_do_not_block_other_requests(self):
+        from agents_live.cli.scripts import dashboard_settings
+        client = self._settings_client()
+        headers = {"X-Agents-Live-CSRF": client.get(
+            "/api/host-settings").json()["csrf_token"]}
+        entered, release = threading.Event(), threading.Event()
+        def delayed(_payload):
+            entered.set()
+            release.wait(5)
+            return {"ok": True}
+        with mock.patch.object(dashboard_settings, "update", side_effect=delayed):
+            worker = threading.Thread(target=lambda: client.post(
+                "/api/host-settings/updates", headers=headers, json={"action": "check"}))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(client.get("/api/host-settings").json()["ok"])
+            finally:
+                release.set()
+                worker.join(5)
+            self.assertFalse(worker.is_alive())
+
+    def test_dashboard_host_preferences_and_explicit_flags_win(self):
+        dashboard = self._dashboard_module()
+        user_config.change_host_setting("dashboard.port", "9231")
+        user_config.change_host_setting("dashboard.auto_open_browser", "true")
+        for flags, expected_port, show in (([], 9231, True),
+                                  (["--port", "9232", "--no-open"], 9232, False),
+                                  (["--open"], 9231, True)):
+            with (
+                mock.patch.object(sys, "argv", ["dashboard.py", *flags]),
+                mock.patch.object(dashboard, "build_page"),
+                mock.patch.object(dashboard.ui, "run") as run_ui,
+            ):
+                dashboard.main()
+            self.assertEqual(expected_port, run_ui.call_args.kwargs["port"])
+            self.assertEqual(show, run_ui.call_args.kwargs["show"])
 
     def test_dashboard_repository_settings_mutate_the_registry(self) -> None:
         dashboard = self._dashboard_module()
