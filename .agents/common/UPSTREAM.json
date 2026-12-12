@@ -1,7 +1,7 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "1eb995bc3b1b4b70acf330f57f9a709ef6dc727c",
-  "synced_at_utc": "2026-12-12T15:16:38Z",
+  "synced_sha": "04bf6fee1be2bb40da8803e52ef8d0440e43e803",
+  "synced_at_utc": "2026-12-12T18:49:08Z",
   "wave": 1,
   "files": {
     "common/README.md": {
@@ -10,15 +10,15 @@
     },
     "common/core-principles.md": {
       "local_path": ".agents/common/core-principles.md",
-      "sha256": "943e9d850c5f540673ba3bb99c08a29b4b8abb4338d62760e43ad612b7def405"
+      "sha256": "e81afc360fa96c5b7a188be5a3dbc76cf07a0febb16fd46a0a2118919fc13254"
     },
     "common/decisions.md": {
       "local_path": ".agents/common/decisions.md",
-      "sha256": "dc0eefc0ce07bd8a2f28974f01be3cc5114b2fef76e253e500fa4a49e67858b3"
+      "sha256": "4ddb53080ee97fcae6004c4609fe7ce8a61ec7db40c2c780e03f72089f7f419f"
     },
     "common/board.md": {
       "local_path": ".agents/common/board.md",
-      "sha256": "bfddf6bca66a18568c462601f80d9cedfec5d5a0709c8d6bec3449e00815d650"
+      "sha256": "1273ac32177a8039ca44e717547f9eeed114fa1d0bbaaaa9749d39c5e316299f"
     },
     "common/delegation-and-slices.md": {
       "local_path": ".agents/common/delegation-and-slices.md",
@@ -42,7 +42,7 @@
     },
     "common/sources.md": {
       "local_path": ".agents/common/sources.md",
-      "sha256": "56b8c72b03d667c45a2a10723118fa1de181c0231805ba15bded912ce934c215"
+      "sha256": "afc1f4e43da2499ed438a7cec02573374312db83581fe3cf8389e0821e93fddf"
     },
     "common/watchers.md": {
       "local_path": ".agents/common/watchers.md",

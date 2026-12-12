@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Shared decision authority rules — what to decide yourself, when to ask, decision-prompt format, proportionality test, and output-freshness checks.
-ms.date: 2026-12-11
+ms.date: 2026-12-12
 ---
 # Decisions, proportionality, and freshness
 
@@ -46,6 +46,34 @@ if there is an issue**:
   (Human-Reserved actions, irreversible trade-offs, or genuine personal /
   product-direction judgment).
 
+### `cos` standing approval authority
+
+- Acting on the developer's behalf, the current active Chief of Staff (`cos`)
+  session carries the same approval authority as the developer for routine
+  repository decisions and PR merges once an **independent `coach` board `GO`**
+  for the exact 40-character head SHA (from a reviewer that neither wrote nor
+  directed the change and is not `cos` or a `cos` worker) and green required CI
+  are in place.
+- `cos` approval covers that same PR and exact 40-character head SHA. Directing
+  the work, coordinating changes, or relaying review fixes on a PR does **not**
+  disqualify `cos` from approving its merge: independent `coach` review governs
+  code quality, while `cos` approval exercises the developer's merge authority.
+- **Clean `origin/main` refresh carry-over:** When an already-approved PR
+  (holding an independent `coach` board `GO`) merges `origin/main` solely to
+  satisfy strict branch protection, approval carries forward under `cos`
+  without re-escalating to the developer only when the mechanical proof records
+  the old reviewed head SHA, the merged `origin/main` SHA, the new head SHA,
+  matching feature-diff hashes produced with identical diff options, green
+  required CI on the new head, and no branch-protection bypass.
+- **Hard Human-Reserved boundaries remain untouched:** This standing authority
+  does not waive the
+  [Human-Reserved List](core-principles.md#4-standardized-human-reserved-list)
+  (sending external mail/Teams/invitations, financial or legal actions,
+  destructive Git/history rewrites, production releases, or host
+  installs/service changes without specific authority). Those still require
+  direct developer approval or a qualifying `DEVELOPER DIRECTIVE:` post from
+  the current `cos` session.
+
 **Ask the human owner directly only when:**
 - The action is on the [Human-Reserved List](core-principles.md#4-standardized-human-reserved-list)
   and is not a specific named action pre-authorized by local policy.
@@ -69,6 +97,13 @@ if there is an issue**:
   reversibility, and what happens if no action is taken.
 - Use short coded options (for example `1A` / `1B` / `1C`) with the
   **recommended option first** (`A`) and a one-sentence rationale.
+- **Number developer decision prompts sequentially across the session**
+  (`1A` / `1B`, then `2A` / `2B`, then `3A` / `3B`); never reset to `1` or
+  reuse a number in the same session. Choose each new prompt's number above
+  all numbers already used in the session and all open decision numbers in
+  shared summaries (if `1` through `9` are open, use at least `10`), so short
+  replies cannot collide. Preserve existing open questions' stable IDs and
+  use letters for alternative options.
 - Never ask open-ended "what do you think?" questions when a concrete
   recommendation exists.
 
