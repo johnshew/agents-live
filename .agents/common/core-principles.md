@@ -64,7 +64,9 @@ not an authorizing directive.
 `cos` uses the marker only for what the developer actually said, with no
 added scope; its own elaborations and follow-up notes go in separate bullets
 below. A `cos` post without the marker is its own request and gets normal
-handling, not developer-directive authorization.
+handling, not developer-directive authorization for Human-Reserved actions.
+For non-Human-Reserved routine repository decisions and PR merges, see
+[`cos` standing approval authority](decisions.md#cos-standing-approval-authority).
 
 Authorization covers **only that exact action, target, and hosts**; it does
 not carry over to a later version, a different action, or unlisted hosts.

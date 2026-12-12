@@ -75,7 +75,7 @@ adopting the optional topic-format pack should run `check_topics.py`, which
 uses the same Sources row and key checks and also validates topic identity,
 About, addenda, footer placement, and citations.
 
-Use the [shared fixtures](../tests/fixtures/sources.json) to compare readers:
+Use the shared fixtures in `tests/fixtures/sources.json` in `johnshew/agent-standards` to compare readers:
 `body` holds Markdown, `valid` describes structural validity, and `rows` lists
 the expected line, label, and key for valid bodies. `diagnostics` is checker
 output as line, severity, and warning family (or `null` for errors).
