@@ -318,6 +318,109 @@ class TestHostSettings(TempRepository):
             self.assertTrue(check["ok"], result)
             self.assertEqual(expected, check["host_settings"])
 
+    def test_bad_settings_warn_without_hiding_status_in_any_scope(self) -> None:
+        with isolated_host(self.root):
+            self.skill("settings-status", ['agents-live.selector: "claude"'])
+            repos.ensure_default(self.root)
+            other = self.root / "other"
+            shutil.copytree(
+                self.root / "Agents", other / "Agents")
+            repos._add(str(other))
+            config = user_config.config_path()
+            original = config.read_text(encoding="utf-8")
+            for bad_setting, key in (
+                ('[wsl]\nkeep_alve = true\n', "wsl.keep_alve"),
+                ('[updates]\nagents_live = "invalid"\n', "updates.agents_live"),
+            ):
+                config.write_text(original + "\n" + bad_setting, encoding="utf-8")
+                for arguments in (("status",), ("status", "--all-repos")):
+                    with self.subTest(key=key, arguments=arguments):
+                        code, result = self.invoke(*arguments)
+                        self.assertEqual(0, code, result)
+                        self.assertTrue(result["ok"])
+                        self.assertEqual(
+                            2 if "--all-repos" in arguments else 1,
+                            len(result["agents"]))
+                        self.assertEqual("settings-status", result["agents"][0]["name"])
+                        self.assertEqual(
+                            user_config.HostSettings().to_dict(), result["host_settings"])
+                        self.assertIn(key, result["warnings"][0])
+                        output, error = io.StringIO(), io.StringIO()
+                        with (
+                            mock.patch.dict(os.environ, {"AGENTS_LIVE_JSON": ""}),
+                            mock.patch.object(sys, "argv", ["agents-live"]),
+                            mock.patch.object(
+                                doctor.update_check, "interactive", return_value=False),
+                            contextlib.redirect_stdout(output),
+                            contextlib.redirect_stderr(error),
+                        ):
+                            self.assertEqual(0, cli_main(list(arguments)))
+                        self.assertIn("settings-status", output.getvalue())
+                        self.assertIn("warning:", error.getvalue())
+                        self.assertIn(key, error.getvalue())
+                        self.assertEqual(
+                            original + "\n" + bad_setting,
+                            config.read_text(encoding="utf-8"))
+
+    def test_bad_settings_do_not_short_circuit_other_quick_checks(self) -> None:
+        config = user_config.config_path()
+        config.parent.mkdir(parents=True)
+        config.write_text('[wsl]\nkeep_alve = true\n', encoding="utf-8")
+        beacon = paths.health_beacon_path()
+        beacon.parent.mkdir(parents=True, exist_ok=True)
+        healthy = {"status": "healthy", "smoketest": {"status": "pass"}}
+        for source in ("cached", "refreshed", "refresh-failed"):
+            with self.subTest(source=source):
+                beacon.unlink(missing_ok=True)
+                if source == "cached":
+                    beacon.write_text(json.dumps(healthy), encoding="utf-8")
+
+                def refresh(_argv):
+                    if source == "refresh-failed":
+                        raise OSError("maintenance unavailable")
+                    beacon.write_text(json.dumps(healthy), encoding="utf-8")
+                    return 0
+
+                with mock.patch.object(
+                        doctor.internal, "main", side_effect=refresh) as maintain:
+                    code, result = self.invoke("doctor", "--quick")
+                self.assertEqual(1, code, result)
+                checks = {item["check"]: item for item in result["checks"]}
+                self.assertFalse(checks["Host Settings"]["ok"])
+                self.assertIn("wsl.keep_alve", checks["Host Settings"]["detail"])
+                maintenance = checks["automatic maintenance"]
+                self.assertEqual(source, maintenance["source"])
+                self.assertEqual(source != "refresh-failed", maintenance["ok"])
+                if source == "cached":
+                    maintain.assert_not_called()
+                else:
+                    maintain.assert_called_once_with(["maintain", "--quiet"])
+                if source == "refresh-failed":
+                    self.assertEqual("maintenance_failed", maintenance["category"])
+
+    def test_reset_recovers_unknown_settings_and_prunes_last_provider(self) -> None:
+        repos.ensure_default(self.root)
+        config = user_config.config_path()
+        with config.open("a", encoding="utf-8") as stream:
+            stream.write('[wsl]\nkeep_alve = true\n')
+        code, result = self.invoke("config", "show")
+        self.assertEqual(1, code, result)
+        hint = result["error"]["detail"]
+        self.assertIn("config reset <key>", hint)
+        self.assertIn("config.toml", hint)
+        self.assertNotIn("config show", hint)
+        code, result = self.invoke("config", "reset", "wsl.keep_alve")
+        self.assertEqual(0, code, result)
+        self.assertNotIn("keep_alve", user_config.read()["wsl"])
+        self.assertEqual({self.root.name: str(self.root)}, repos.load()["repos"])
+        self.assertEqual(
+            0, self.invoke("config", "set", "updates.providers.plugin.cli", "auto")[0])
+        self.assertEqual(
+            0, self.invoke("config", "reset", "updates.providers.plugin.cli")[0])
+        self.assertNotIn("providers", user_config.read().get("updates", {}))
+        self.assertNotIn(
+            "[updates.providers]", config.read_text(encoding="utf-8"))
+
     def test_failed_atomic_write_leaves_registry_and_settings_untouched(self) -> None:
         repos.ensure_default(self.root)
         before = user_config.config_path().read_bytes()

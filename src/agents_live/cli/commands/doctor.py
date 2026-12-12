@@ -32,9 +32,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     settings_check = _host_settings_check()
     if args.quick:
-        if not settings_check["ok"]:
-            return _finish([settings_check])
-        return _quick()
+        checks = [] if settings_check["ok"] else [settings_check]
+        checks.append(_quick())
+        return _finish(checks, json_mode=True)
     checks: list[dict[str, object]] = [settings_check]
     try:
         registry = repos.load()
@@ -355,7 +355,7 @@ def _probe_check(
     }
 
 
-def _quick() -> int:
+def _quick() -> dict[str, object]:
     beacon = paths.health_beacon_path()
     payload = _health_payload(beacon)
     if payload is not None:
@@ -386,7 +386,7 @@ def _quick() -> int:
     )
 
 
-def _quick_payload(payload: dict, source: str) -> int:
+def _quick_payload(payload: dict, source: str) -> dict[str, object]:
     verdict = agent_view.health_verdict(payload)
     if verdict.healthy:
         return _quick_result(True, "fresh", source)
@@ -444,8 +444,8 @@ def _quick_result(
     *,
     category: str | None = None,
     remedy: str | None = None,
-) -> int:
-    check = {
+) -> dict[str, object]:
+    check: dict[str, object] = {
         "check": "automatic maintenance",
         "ok": ok,
         "detail": detail,
@@ -455,16 +455,12 @@ def _quick_result(
         check["category"] = category
     if remedy is not None:
         check["remedy"] = remedy
-    print(json.dumps({
-        "ok": ok,
-        "checks": [check],
-    }))
-    return 0 if ok else 1
+    return check
 
 
-def _finish(checks: list[dict[str, object]]) -> int:
+def _finish(checks: list[dict[str, object]], *, json_mode: bool = False) -> int:
     ok = all(bool(item["ok"]) for item in checks)
-    if os.environ.get("AGENTS_LIVE_JSON") == "1":
+    if json_mode or os.environ.get("AGENTS_LIVE_JSON") == "1":
         print(json.dumps({"ok": ok, "checks": checks}))
     else:
         for item in checks:

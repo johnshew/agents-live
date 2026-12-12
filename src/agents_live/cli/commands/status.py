@@ -195,8 +195,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("name", nargs="?")
     parser.add_argument("--all-repos", action="store_true")
     args = parser.parse_args(argv)
+    warnings: list[str] = []
     try:
         host_settings = user_config.load_host_settings()
+    except ValueError as exc:
+        host_settings = user_config.HostSettings()
+        warnings.append(f"{exc}; using default Host Settings")
+    try:
         if args.all_repos:
             registry = repos.load()
             roots = [Path(value) for value in registry["repos"].values()]
@@ -209,13 +214,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.name and not rows and not args.all_repos:
         rows = _elsewhere(args.name, roots[0])
     if os.environ.get("AGENTS_LIVE_JSON") == "1":
-        print(json.dumps({
+        payload: dict[str, object] = {
             "ok": True,
             "runtime": identity.details(__version__),
             "host_settings": host_settings.to_dict(),
             "agents": rows,
-        }))
+        }
+        if warnings:
+            payload["warnings"] = warnings
+        print(json.dumps(payload))
     else:
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
         print(identity.label(__version__))
         print(
             f"Host Settings: updates agents-live={host_settings.updates.agents_live}, "

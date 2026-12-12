@@ -102,8 +102,13 @@ All host-facing entry points share this model: Dashboard Settings,
 `agents-live config`/`status`/`doctor`, and first-run `init`. Slice 1 provides
 `config [show]`, `config set KEY VALUE`, and `config reset KEY`, including
 `--json`; `status` reports effective preferences and `doctor` validates
-them, including before using cached quick-health results. Unknown keys
-inside managed sections and invalid values report actionable errors.
+them alongside cached quick-health or maintenance-refresh results, without
+skipping those checks. Unknown keys inside managed sections and invalid
+values report recovery through `config reset <key>` or directly editing
+`config.toml`. Status continues listing agents with default Host Settings
+and a warning (including JSON `warnings`), for either repository scope.
+Reset can remove an unknown key and prunes the last provider override's
+empty table.
 Unrelated top-level sections and repository registry entries are preserved
 with atomic writes under the existing config lock.
 

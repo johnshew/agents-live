@@ -253,6 +253,9 @@ that ran the agent.
   `--json`. The existing XDG user `agents-live/config.toml` retains its
   repository registry and unrelated sections. Invalid values and unknown
   keys inside Host Settings sections fail without rewriting the file.
+  Recovery errors name `config reset <key>` or editing `config.toml` directly.
+  Reset can remove an existing unknown key from a Host Settings table, and
+  removing the last provider override also removes its empty table.
   Settings are preferences only in this slice: no updater runs, no WSL task
   changes, and no dashboard auto-start or browser policy is applied yet.
   Dashboard Settings and first-run `init` controls follow separately.
@@ -283,15 +286,18 @@ that ran the agent.
   with missing schedule or watcher registrations are flagged on their status
   line and in `trigger_liveness`. Its JSON envelope includes the runtime
   identity in the additive `runtime` object and effective Host Settings in
-  `host_settings`, also summarized in readable output.
+  `host_settings`, also summarized in readable output. Bad Host Settings
+  never hide agent status: both repository scopes use defaults and report a
+  warning on stderr or in the additive JSON `warnings` array.
 - `doctor [--all-repos] [--repair] [--dry-run]` reports runtime health. A
   normal invocation checks and repairs only the selected repository; pass
   `--all-repos` to inspect every registered repository. It fails when a started
   definition has a missing schedule registration or active watcher. `--repair`
   invokes the same convergence path as lifecycle changes within that scope.
   The Host Settings check validates user config and reports invalid values
-  without a traceback. `doctor --quick` also validates these settings before
-  trusting cached health.
+  without a traceback. `doctor --quick` reports a failed settings check
+  alongside its normal cached-health or maintenance-refresh checks; bad
+  settings never short-circuit those checks.
 - `doctor --quick` is the fast agent-facing automatic-maintenance check. It
   always emits JSON. A cached host health record younger than 70 minutes
   returns immediately, including an actionable category and remedy when the

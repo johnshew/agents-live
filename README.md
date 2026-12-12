@@ -202,6 +202,9 @@ CLI policy to `check`, and optional WSL keep-alive and dashboard auto-start/
 browser auto-open to off. These are saved preferences only: the update runner,
 Dashboard Settings controls, and first-run setup are not implemented yet.
 Saving settings does not change host services or enable updates.
+Bad settings produce warnings and defaults in `status` rather than hiding
+agents; quick `doctor` still checks runtime health. Recover with
+`config reset <key>` or edit `config.toml` directly.
 
 See the [command reference](src/agents_live/skill/docs/commands.md) for
 repository workflows, health checks and repair, upgrades, dashboards, shell

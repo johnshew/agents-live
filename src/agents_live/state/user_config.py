@@ -184,21 +184,26 @@ def load_host_settings() -> HostSettings:
     except ValueError as exc:
         raise ValueError(
             f"Host Settings in {config_path()}: {exc}; "
-            "use `agents-live config show` for settings or edit config.toml") from exc
+            "use `agents-live config reset <key>` to remove the bad setting "
+            "or edit config.toml directly") from exc
 
 
 def change_host_setting(key: str, value: str | None) -> HostSettings:
     """Set one override, or remove it to restore its effective default."""
     parts = key.split(".", 2)
     defaults = HostSettings().to_dict()
-    provider = len(parts) == 3 and parts[:2] == ["updates", "providers"]
+    provider = (len(parts) == 3 and parts[:2] == ["updates", "providers"]
+                and bool(parts[2]))
+    setting = len(parts) == 2 and parts[0] in defaults and bool(parts[1])
+    known = (setting and parts[1] in defaults[parts[0]]
+             and parts[1] != "providers")
     if provider:
-        _provider_name(parts[2])
-    elif (len(parts) != 2 or parts[0] not in defaults
-          or parts[1] not in defaults[parts[0]] or parts[1] == "providers"):
+        if value is not None:
+            _provider_name(parts[2])
+    elif not setting or (value is not None and not known):
         raise ValueError(
-            f"unknown Host Setting {key!r}; use `agents-live config show` "
-            "or updates.providers.<cli-name>")
+            f"unknown Host Setting {key!r}; use a supported section.key "
+            "or updates.providers.<cli-name>; reset can remove existing unknown keys")
     parsed: object = value
     if value is not None:
         if provider or parts[0] == "updates":
@@ -222,7 +227,12 @@ def change_host_setting(key: str, value: str | None) -> HostSettings:
             raise ValueError("updates.providers must be a TOML table; edit config.toml")
         leaf = parts[2] if provider else parts[1]
         if value is None:
+            if not provider and not known and leaf not in target:
+                raise ValueError(
+                    f"unknown Host Setting {key!r} is not present in config.toml")
             target.pop(leaf, None)
+            if provider and not target:
+                section.pop("providers", None)
         else:
             target[leaf] = parsed
         settings = _settings(data)
