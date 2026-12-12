@@ -1,7 +1,7 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "93a9d83dd08a6d8774951ed6049f1ac9ba55abca",
-  "synced_at_utc": "2026-12-11T18:29:44Z",
+  "synced_sha": "1eb995bc3b1b4b70acf330f57f9a709ef6dc727c",
+  "synced_at_utc": "2026-12-12T15:16:38Z",
   "wave": 1,
   "files": {
     "common/README.md": {
@@ -10,7 +10,7 @@
     },
     "common/core-principles.md": {
       "local_path": ".agents/common/core-principles.md",
-      "sha256": "3b4de4352f84e54bcc33e95203bbbe42c4a8b415b6023da5516dd82c42b96883"
+      "sha256": "943e9d850c5f540673ba3bb99c08a29b4b8abb4338d62760e43ad612b7def405"
     },
     "common/decisions.md": {
       "local_path": ".agents/common/decisions.md",
@@ -18,7 +18,7 @@
     },
     "common/board.md": {
       "local_path": ".agents/common/board.md",
-      "sha256": "9e6cc77a84234819e5e46c3d819c4225c329a0caa86393113331658a148839d0"
+      "sha256": "bfddf6bca66a18568c462601f80d9cedfec5d5a0709c8d6bec3449e00815d650"
     },
     "common/delegation-and-slices.md": {
       "local_path": ".agents/common/delegation-and-slices.md",
@@ -26,7 +26,7 @@
     },
     "common/instructions-structure.md": {
       "local_path": ".agents/common/instructions-structure.md",
-      "sha256": "e32865a25a3825871aa0d392d0219ad446d0a3bebbf795733664b2304d5bf43a"
+      "sha256": "f27ceb850bf9aeb9ee39fb49043a7103f76b441b5318cacc555f2c7702acccaf"
     },
     "common/metrics-and-loops.md": {
       "local_path": ".agents/common/metrics-and-loops.md",
@@ -34,11 +34,11 @@
     },
     "common/harness-copilot.md": {
       "local_path": ".agents/common/harness-copilot.md",
-      "sha256": "ee041c00c9c158ced6bfc1bdfe3dd4b7733f464b1018c88fb52640e838179155"
+      "sha256": "bdfcc9a64436d024dee3ce5dd520e62d69df26b77f2a29ac4e0673241d6fdb28"
     },
     "common/harness-claude-code.md": {
       "local_path": ".agents/common/harness-claude-code.md",
-      "sha256": "8fcc533226a4db7bbc7add123ea07b38eaaa96f086f59735ef3817a82c595bd3"
+      "sha256": "a9996e3f5b83b58f17daf9d80f6e50b19b2f55529c562ff6e9feb6897c57e868"
     },
     "common/sources.md": {
       "local_path": ".agents/common/sources.md",
@@ -46,7 +46,7 @@
     },
     "common/watchers.md": {
       "local_path": ".agents/common/watchers.md",
-      "sha256": "d66e0dbd674655169234a72117fccb23bc326f8e0117a73bf5402d397fe3afad"
+      "sha256": "a2c7920c7992b59dd673ee417c834895a5b5e9b48b3a93c95bb39a61461c07d6"
     },
     "tools/board_watch.py": {
       "local_path": ".agents/tools/board_watch.py",
@@ -54,7 +54,7 @@
     },
     "tools/board_post_check.py": {
       "local_path": ".agents/tools/board_post_check.py",
-      "sha256": "5d32a9e390b482dce4e0288d9f1503c42be8183a864926d60cab47cc3b7aee67"
+      "sha256": "cb134c335fbdea69913c04a82b6a826d0c6eee34db33b10059f4917fe8a85e02"
     },
     "tools/sync_common.py": {
       "local_path": ".agents/tools/sync_common.py",
@@ -70,7 +70,7 @@
     },
     "tools/test_board_post_check.py": {
       "local_path": ".agents/tools/test_board_post_check.py",
-      "sha256": "ece50d3bbe80b9f813681325837bdd2b9faaccd969d7a83282a2c8cf649e4fc2"
+      "sha256": "c83d3e242fb7d499aaf7abfe98d2cee585645829a3185b9c8e846219e44533c9"
     },
     "tools/test_sync_common.py": {
       "local_path": ".agents/tools/test_sync_common.py",
@@ -95,6 +95,14 @@
     "common/lean-ci-runbook.md": {
       "local_path": ".agents/common/lean-ci-runbook.md",
       "sha256": "4afa81ee40ecbc1b76a73f6c24d36c913aac5e9b5da1039463343a7dd2dcd647"
+    },
+    "tools/test_watcher_self_heal.py": {
+      "local_path": ".agents/tools/test_watcher_self_heal.py",
+      "sha256": "3901ef516d69e54ea70919920de8d553f7c7fda31c75e4e5faa03553fd14cdf9"
+    },
+    "tools/watcher_self_heal.py": {
+      "local_path": ".agents/tools/watcher_self_heal.py",
+      "sha256": "9590fd99f2ae07dcc4a35fc2585d1fd617ebabb71e2782f8c9a7bf4221bf71ce"
     }
   }
 }

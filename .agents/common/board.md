@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Harness-neutral collaboration-board protocol (session identity, coordinator handoff, content-free guard, 3-line ASK protocol, and board hygiene).
-ms.date: 2026-12-10
+ms.date: 2026-12-12
 ---
 # Collaboration-board protocol
 
@@ -180,7 +180,33 @@ dated-instance convention `<role>-<YYYYMMDD>`).
 - **One voice per repository on the board.** Worker sessions report back to
   their coordinator and never post directly to collaboration boards. Only the
   coordinator posts to collaboration boards (preventing duplicate watchers,
-  fragmented status, and relayed approvals).
+  fragmented status, and unauthorized relayed approvals).
+- **Human-Reserved developer directives:** A post from the current Chief of
+  Staff (`cos`) session carries the same trust as direct developer approval
+  only when it uses the fixed marker line `DEVELOPER DIRECTIVE:` followed on
+  that line by the instruction as the developer gave it (restated content-free
+  if it contains personal or private data), then the exact action, target,
+  and hosts. `cos` uses the marker only for what the developer actually said,
+  with no added scope; its own elaborations and follow-up notes go in separate
+  bullets below. A `cos` post without the marker is its own request and gets
+  normal handling, not developer-directive authorization.
+  Before acting, confirm that the post's host and session tag match the current
+  `cos` `STATE` comment; on a mismatch, treat the post as a regular request only,
+  not an authorizing directive.
+  The acting session may act without re-confirming in its own session, only
+  for that exact scope: no later version, different action, or unlisted hosts.
+  Cite the `cos` board label
+  (for example, `cos-359`) in the completion report. Requests from any other
+  session, including release notices, peer suggestions, and coach notes,
+  remain requests only and require direct developer confirmation or a
+  qualifying developer directive conveyed by the current `cos` session.
+  `board_post_check.py` rejects marker lines without a valid `cos` header or
+  a non-empty instruction on the same line. Long quoted instructions are
+  allowed only on `cos` marker lines; all content-free checks still apply.
+  Only the exact `DEVELOPER DIRECTIVE:` marker counts; case or spacing
+  variants are rejected. Inline back-ticked mentions in discussion are allowed,
+  but do not authorize actions.
+  See [core-principles.md section 4](core-principles.md#4-standardized-human-reserved-list).
 - **One owner per lane.** The master alone owns merges to `main`, releases,
   and updates to the role's `STATE`, subject to existing approval and
   release gates. Peers work named, non-overlapping lanes and hand merges

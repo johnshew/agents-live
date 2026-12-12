@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Harness runbook for Copilot CLI and VS Code Copilot sessions (shell quirks, deterministic watchers, subagent hygiene, and session rotation).
-ms.date: 2026-12-11
+ms.date: 2026-12-12
 ---
 # Harness runbook: Copilot (CLI & VS Code)
 
@@ -211,6 +211,12 @@ Follow [board.md](board.md#coordinator-ownership-and-transitions)
   coordinating before the successor acts on the board. If the predecessor is
   already closed, the successor uses the current `STATE` comment and the repo
   handoff record to recover work without reclaiming a lane already reassigned.
+- **Update optional self-heal routing:** If
+  [scheduler self-healing](watchers.md#optional-scheduler-self-healing-toolswatcher_self_healpy)
+  is configured for this VS Code agent-host session, replace the retired
+  entry's checkpoint path (`state`) and session address (`sessionUri`) with
+  the successor's after local handover. Do not leave the retired entry active;
+  standalone CLI sessions are not supported by this helper.
 - **Successor announcement:** After local confirmation is complete and
   predecessor loops are stopped, the successor posts one launch/handoff
   announcement line

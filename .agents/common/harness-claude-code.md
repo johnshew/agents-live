@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Harness runbook for Claude Code sessions (thin CLAUDE.md, avoiding @-import bloat, board watcher and rotation runbooks, and board hygiene).
-ms.date: 2026-12-11
+ms.date: 2026-12-12
 ---
 # Harness runbook: Claude Code
 
@@ -53,7 +53,10 @@ for manual lookups; never fix shared-host sign-in by running `gh auth switch`.
    while ($true) { python .agents/tools/board_watch.py --state .local/board-watch-state.json --session s-<8hex> --interval 60 --max-seconds 7200; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Start-Sleep 5 }
    ```
 
-   When it exits `1`, handle the posts, then start it again in the same turn.
+   **Restart the primary watcher only in the turn that handles its exit,**
+   except when a liveness check proves the primary dead and no exit
+   notification is pending: start it once in that recovery turn.
+   When it exits `1`, handle the posts, then start it again in that same turn.
    Exit `2` means lookup or TLS failure, an unreadable checkpoint, a lock or
    owner-record error, or a live old-session owner: follow the reported reason
    and the recovery steps below, then restart.
@@ -71,8 +74,13 @@ for manual lookups; never fix shared-host sign-in by running `gh auth switch`.
    while ($true) { python .agents/tools/board_watch.py --check-liveness --state .local/board-watch-state.json --session s-<8hex> --max-age 900 --sleep 600; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
    ```
 
-   When it exits, check whether the primary is running, restart it if not,
-   then restart the watchdog. The watchdog never restarts the primary.
+   When it exits, check whether the primary is running and handle any pending
+   primary-exit notification in its exit-handling turn, then restart the
+   watchdog. The primary's exit-handling turn owns its single restart.
+   Only if a liveness check proves the primary dead and no exit notification
+   is pending may the coordinator start it once from a watchdog or
+   health-check turn. A stale tick alone is not proof of death.
+   The watchdog itself never restarts the primary.
 4. **Workers.** Background subagents notify the parent on completion; do not
    poll them.
 
@@ -134,6 +142,12 @@ the successor asks the developer to close the retired tab rather than
 trying to close it itself. Verify closure when possible; until the developer
 closes the tab, mark it retired in the handoff so it is not mistaken for the
 current coordinator. Only one coordinator per repo/host remains active.
+
+If optional [scheduler self-healing](watchers.md#optional-scheduler-self-healing-toolswatcher_self_healpy)
+is configured for a supported VS Code agent-host session, update its config
+to the successor's checkpoint path (`state`) and session address (`sessionUri`)
+after local handover, removing the retired entry. Claude Code extension-panel
+and standalone CLI sessions are not supported by this helper.
 
 ### Conditions
 
