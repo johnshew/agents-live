@@ -263,7 +263,23 @@ that ran the agent.
   Reset can remove an existing unknown key from a Host Settings table, and
   removing the last override also removes its empty managed section.
   Saving settings never changes WSL tasks or dashboard services.
-  Dashboard Settings and first-run `init` controls follow separately.
+  The dashboard Settings dialog includes Host Settings, provider overrides,
+  cached update checks and failures, Check for updates, and Update now.
+  Update now uses the same idle/admission and off-policy gates as `updates
+  --apply`, including retrying a previously failed version; checking never installs.
+  Invalid settings warn without preventing
+  dashboard startup. Host services and scheduled tasks are not installed.
+  The localhost-only `/api/host-settings` GET returns settings, cached
+  components, warnings and a `csrf_token`. POST accepts
+  `{"action":"set","key":"dashboard.port","value":"8231"}` or
+  `{"action":"reset","key":"dashboard.port"}`.
+  POST `/api/host-settings/updates` accepts `{"action":"check"}` or
+  `{"action":"apply"}`. Both POST endpoints require the token in
+  `X-Agents-Live-CSRF`; cross-origin and nonlocal requests are rejected.
+  JSON bodies above 64 KiB return HTTP 413, including streamed bodies.
+  Every dashboard HTTP request and WebSocket upgrade, including Socket.IO,
+  requires a loopback Host on the listening port. Origin, if present, must
+  also be a loopback HTTP origin on that port; foreign and null origins are rejected.
   Host recovery and reboot wake are outside core.
   Supported dotted keys and defaults:
 
@@ -370,7 +386,16 @@ that ran the agent.
   Successful acquisitions and releases are queryable with operation and run
   identity; processor invocations inherit their parent agent run identity.
 - `smoketest` exercises an end-to-end provider path.
-- `init [--repo PATH]` initializes or registers a workspace.
+- `init [--repo PATH] [--yes | --non-interactive]` initializes or registers a
+  workspace. First-run interactive setup shows Host Settings and offers to
+  configure them. Non-TTY input/output, `--yes`, and `--non-interactive` never
+  prompt. Existing preferences are preserved; this step runs no update checks
+  or upgrades and installs no services. Per-provider overrides can be changed
+  later in Dashboard Host Settings or with `config set`.
+  Unreadable user config prints a warning and skips settings prompts,
+  repository enrollment, and runtime convergence, but still installs the skill
+  and exits successfully. Repair `config.toml` directly and rerun `init`.
+  Ctrl-C during settings prompts skips the remaining prompts without a traceback.
 - `upgrade` upgrades the tool or its installed skill payload. An installed
   self-managed runtime resolves and verifies the official latest stable release,
   stages it beside the active generation, and switches the `current` link;
@@ -405,10 +430,13 @@ that ran the agent.
 - `repos list|add|default|remove` manages the repository registry.
 - `completions bash|zsh|powershell|--update` emits shell completions.
 - `dashboard` opens the local operational UI and prints its clickable loopback
-  URL before serving. The default remains port 8231 and reports a conflict
+  URL before serving. The default port comes from Host Settings (8231 when
+  unset) and reports a conflict
   rather than silently moving. Pass `--port next` to select the first available
   port at or above 8231. `dashboard list` includes each recorded dashboard's
   URL; an explicit numeric `--port` keeps selecting that exact port.
+  Browser auto-open follows `dashboard.auto_open_browser`; `--open` and
+  `--no-open` explicitly override it. Auto-start is a saved preference only.
 
 `init` and skill upgrades install a directory-local `.gitignore` under
 `.claude/skills/agents-live/`. The managed payload stays out of repository
@@ -456,7 +484,7 @@ timeline_args ::= [ FILTER ] [ "--all" ] [ "--since" VALUE ] [ "--last" VALUE ] 
 smoketest    ::= "smoketest" [ "--runtime" VALUE ] [ "--model" VALUE ]
 doctor       ::= "doctor" [ "--all-repos" ] [ "--repair" ] [ "--dry-run" ] [ "--quick" ]
 lock         ::= "lock" PATH COMMAND [ "--timeout" VALUE ]
-init         ::= "init" [ "--repo" VALUE ]
+init         ::= "init" [ "--repo" VALUE ] [ ( "--yes" | "-y" ) ] [ "--non-interactive" ]
 upgrade      ::= "upgrade" [ "--from" VALUE ] [ "--candidate" ]
 versions     ::= "versions" ( "list" | "classify" VERSION ( "candidate" | "rejected" | "released" ) | "activate" VERSION | "remove" VERSION | "collect" [ "--retain" VALUE ] )
 migrate      ::= "migrate" [ PATHS ] [ "--dry-run" ] [ "--bundle" ]
@@ -465,7 +493,7 @@ repos        ::= "repos" ( "list" | "add" PATH | "default" [ REPO ] [ "--clear" 
 ownership    ::= "ownership" ( "status" | "enable" )
 completions  ::= "completions" ( "bash" | "zsh" | "powershell" | "--update" )
 dashboard    ::= "dashboard" ( dashboard_query | "list" | "stop" stop_args )
-dashboard_query ::= [ PROJECT ] [ "--native" ] [ "--open" ] [ "--dev" ] [ "--port" VALUE ] [ "--all-repos" ]
+dashboard_query ::= [ PROJECT ] [ "--native" ] [ "--open" ] [ "--no-open" ] [ "--dev" ] [ "--port" VALUE ] [ "--all-repos" ]
 stop_args ::= [ "--port" VALUE ] [ "--all" ]
 ```
 
@@ -489,7 +517,7 @@ stop_args ::= [ "--port" VALUE ] [ "--all" ]
 | smoketest | in-process | required | schedule, watch | yes |  |  | --runtime, --model | Run end-to-end validation. |
 | doctor | in-process | markerless |  | yes | yes |  | --all-repos, --repair, --dry-run, --quick | Check environment and installation readiness. |
 | lock | in-process | none |  |  |  |  | --timeout | Run a command while holding a cross-platform file lock. |
-| init | in-process | none |  | yes |  |  | --repo | Initialize the global or repository workspace. |
+| init | in-process | none |  | yes |  |  | --repo, --yes, -y, --non-interactive | Initialize the global or repository workspace. |
 | upgrade | in-process | none |  | yes |  |  | --from, --candidate | Upgrade runtime and project skill payloads. |
 | versions | in-process | none |  | yes |  |  |  | Manage installed runtime versions. |
 | versions list | in-process | none |  |  |  |  |  | List installed versions. |
@@ -508,7 +536,7 @@ stop_args ::= [ "--port" VALUE ] [ "--all" ]
 | ownership status | in-process | required |  | yes |  |  |  | Report local, registry enabled, or unavailable state. |
 | ownership enable | in-process | required |  | yes |  |  |  | Explicitly enable registry ownership for this project. |
 | completions | in-process | none |  |  |  |  | --update | Generate shell completion scripts. |
-| dashboard | subprocess | registry |  |  | yes |  | --native, --open, --dev, --port, --all-repos | Open the interactive control panel. |
+| dashboard | subprocess | registry |  |  | yes |  | --native, --open, --no-open, --dev, --port, --all-repos | Open the interactive control panel. |
 | dashboard list | subprocess | none |  |  |  |  |  | List dashboards this host is running. |
 | dashboard stop | subprocess | none |  |  |  |  | --port, --all | Stop a dashboard this host is running. |
 <!-- END GENERATED CLI -->

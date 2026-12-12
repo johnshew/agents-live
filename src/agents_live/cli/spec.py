@@ -337,6 +337,8 @@ COMMANDS = (
         args=(
             Arg(("--repo",), "Initialize and enroll a repository.",
                 kind="value"),
+            Arg(("--yes", "-y"), "Keep Host Settings without prompting."),
+            Arg(("--non-interactive",), "Never prompt for Host Settings."),
         ),
     ),
     Cmd(
@@ -537,10 +539,11 @@ boundary and never edits shell startup files.""",
                 kind="positional"),
             Arg(("--native",), "Open a desktop window."),
             Arg(("--open",), "Open a browser."),
+            Arg(("--no-open",), "Do not open a browser, overriding Host Settings."),
             Arg(("--dev",), "Enable development mode."),
             Arg(
                 ("--port",), "Server port, or 'next' for the first available.",
-                kind="value", default=8231,
+                kind="value",
             ),
             Arg(("--all-repos",), "Show every registered repository."),
         ),

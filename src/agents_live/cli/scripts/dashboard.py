@@ -52,13 +52,15 @@ from agents_live import __version__ as AGENTS_LIVE_VERSION  # noqa: E402
 from agents_live import agent, obs, paths, plugins, preflight, runtime, state  # noqa: E402
 from agents_live.cli import agent_view, identity, lifecycle  # noqa: E402
 from agents_live.cli.commands import repos as repo_commands  # noqa: E402
-from agents_live.cli.scripts import dashboards  # noqa: E402
+from agents_live.cli.scripts import dashboards, dashboard_settings  # noqa: E402
 from agents_live.cli.scripts.dashboard_collection import DashboardCollector  # noqa: E402
 from agents_live.obs import query as obs_query  # noqa: E402
 from agents_live.runtime.hosts import system as hostruntime  # noqa: E402
-from agents_live.state import ownership, registry as repos  # noqa: E402
-from nicegui import app, ui  # noqa: E402
+from agents_live.state import ownership, registry as repos, user_config  # noqa: E402
+from nicegui import app, core, ui  # noqa: E402
 from nicegui import run as ng_run  # noqa: E402
+
+dashboard_settings.install(app)
 
 try:
     # Read-only, and useless without a project: the dashboard is the
@@ -2807,6 +2809,7 @@ def _build_operational_page(page_state: dict | None = None) -> None:
                         icon="close", on_click=settings_dialog.close
                     ).props("flat round dense autofocus aria-label=Close-settings")
                 host_service_panel(_LOADING_SERVICE)
+                dashboard_settings.panel(ui)
                 repository_settings_panel(
                     _repository_rows_from_groups(
                         snapshot["repository_groups"]),
@@ -3476,12 +3479,21 @@ def _request_dashboard_shutdown(_signum, _frame) -> None:
 
 
 def main() -> None:
+    settings_warnings: list[str] = []
+    try:
+        preferences = user_config.load_host_settings(warnings=settings_warnings).dashboard
+    except (OSError, ValueError) as exc:
+        preferences = user_config.DashboardSettings()
+        settings_warnings.append(str(exc))
+    for warning in settings_warnings:
+        print(f"warning: {warning}", file=sys.stderr)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", action="store_true", help="Open a desktop window")
     parser.add_argument(
         "--open",
         dest="open_browser",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=preferences.auto_open_browser,
         help="Auto-open a local browser (skip on WSL - open the URL manually)",
     )
     parser.add_argument(
@@ -3490,7 +3502,7 @@ def main() -> None:
         help="Auto-restart when dashboard.py changes",
     )
     parser.add_argument(
-        "--port", type=_port, default=DEFAULT_PORT,
+        "--port", type=_port, default=preferences.port,
         help="Port number, or 'next' for the first available port from 8231",
     )
     parser.add_argument(
@@ -3528,6 +3540,8 @@ def main() -> None:
         dashboards.record(args.port, os.getpid(), REPO_ROOT)
         atexit.register(dashboards.forget, args.port, os.getpid())
 
+    if not app.is_started:
+        core.sio.eio.cors_allowed_origins = dashboard_settings.loopback_origins(args.port)
     build_page()
     app.on_exception(lambda exc: _safe_ui(ui.notify, f"error: {exc}", type="negative"))
     previous_interrupt = signal.getsignal(signal.SIGINT)

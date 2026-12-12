@@ -42,7 +42,7 @@ from pathlib import Path
 
 from ... import paths, plugins, preflight
 from ...obs import admin as adminlog
-from ...state import registry as repos
+from ...state import registry as repos, user_config
 from .. import lifecycle
 from . import completions
 
@@ -278,18 +278,66 @@ def _toml_value(key: str, value: object) -> str:
         f"tool does not serialize ({type(value).__name__})")
 
 
+def _host_settings_setup(*, interactive: bool) -> None:
+    warnings: list[str] = []
+    settings = user_config.load_host_settings(warnings=warnings)
+    print("\nHost Settings (shared across repositories):")
+    print(json.dumps(settings.to_dict(), indent=2))
+    print("Preferences only; no host services, scheduled tasks, or updates "
+          "are installed by this settings step. Edit later with "
+          "`agents-live config` or Dashboard Host Settings.")
+    for warning in warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    if not interactive:
+        return
+    try:
+        answer = input("Configure Host Settings now? [y/N]: ").strip().lower()
+        if answer not in {"y", "yes"}:
+            return
+        for section, values in settings.to_dict().items():
+            for key, value in values.items():
+                if isinstance(value, dict):
+                    continue
+                name = f"{section}.{key}"
+                default = str(value).lower() if isinstance(value, bool) else str(value)
+                while True:
+                    replacement = input(f"{name} [{default}]: ").strip()
+                    if not replacement:
+                        break
+                    try:
+                        messages: list[str] = []
+                        user_config.change_host_setting(name, replacement, warnings=messages)
+                    except ValueError as exc:
+                        print(f"Invalid setting: {exc}", file=sys.stderr)
+                        continue
+                    for message in messages:
+                        print(f"warning: {message}", file=sys.stderr)
+                    break
+    except (EOFError, KeyboardInterrupt):
+        print("\nHost Settings input ended; remaining preferences unchanged.",
+              file=sys.stderr)
+
+
 def main() -> int:
-    # No flags, by decision (2026-07-12): init initializes the standard
-    # layout, installs the skill payload, and closes with a doctor run
-    # (§3.4 steps 1-6). The project root comes from the CLI-global
-    # --repo/AGENTS_LIVE_REPO or the current directory.
     parser = argparse.ArgumentParser(
         description="Initialize the agents-live project layout")
-    parser.parse_args()
+    parser.add_argument("--yes", "-y", action="store_true",
+                        help="Keep Host Settings without prompting")
+    parser.add_argument("--non-interactive", action="store_true",
+                        help="Never prompt for Host Settings")
+    args = parser.parse_args()
 
     selected_repo = os.environ.get("AGENTS_LIVE_INIT_REPO", "").strip()
     global_root = paths.global_root()
     target = Path(selected_repo).resolve() if selected_repo else None
+    config_readable = True
+    try:
+        user_config.read()
+    except (OSError, ValueError) as exc:
+        config_readable = False
+        print(f"warning: Host Settings setup skipped: {exc}; edit config.toml "
+              "directly. Repository enrollment and runtime convergence are "
+              "also skipped; existing config is unchanged.", file=sys.stderr)
 
     # Plugin convergence is the failure-prone step and needs no project
     # state, so it runs before anything is registered: a failure here has
@@ -299,8 +347,9 @@ def main() -> int:
         plugin_roots = [global_root]
         if target is not None:
             plugin_roots.append(target)
-        plugin_roots.extend(
-            Path(value) for _, value, error in repos.entries() if error is None)
+        if config_readable:
+            plugin_roots.extend(
+                Path(value) for _, value, error in repos.entries() if error is None)
         # Source plugins load at runtime, so there is nothing to install
         # here. Reporting a declaration that cannot load is still worth
         # doing while the operator is looking at the command that made it.
@@ -316,7 +365,8 @@ def main() -> int:
         if target is not None:
             root = target
             created = initialize(root)
-            repos.ensure_default(root)
+            if config_readable:
+                repos.ensure_default(root)
         else:
             root = global_root
             created = global_created
@@ -328,6 +378,13 @@ def main() -> int:
         print(f"Initialized {paths.CONFIG_DOTFILE} (project root: {root})")
     else:
         print(f"{paths.config_source(root)} already up to date")
+    if config_readable:
+        try:
+            _host_settings_setup(interactive=(
+                global_created and not args.yes and not args.non_interactive
+                and sys.stdin.isatty() and sys.stdout.isatty()))
+        except (OSError, ValueError) as exc:
+            print(f"warning: Host Settings setup skipped: {exc}", file=sys.stderr)
     adminlog.record("init", root=str(root), created=created,
                     global_created=global_created)
     global_skill_status = install_skill(global_root)
@@ -347,15 +404,16 @@ def main() -> int:
             "Add this line to $PROFILE, then open a new PowerShell session:\n"
             f"  . '{quoted}'"
         )
-    try:
-        convergence = lifecycle.converge()
-    except lifecycle.CollectionUnavailable as exc:
-        preflight.emit_failure("init", str(exc))
-        return 1
-    if convergence.failed:
-        for operation, detail in convergence.failed:
-            print(f"{operation.key}: {detail}", file=sys.stderr)
-        return 1
+    if config_readable:
+        try:
+            convergence = lifecycle.converge()
+        except lifecycle.CollectionUnavailable as exc:
+            preflight.emit_failure("init", str(exc))
+            return 1
+        if convergence.failed:
+            for operation, detail in convergence.failed:
+                print(f"{operation.key}: {detail}", file=sys.stderr)
+            return 1
     print(
         "\nNext steps:\n"
         "  - create Agents/<agent-name>/SKILL.md\n"
