@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["PyYAML", "mcp[cli]", "jsonschema"]
+# dependencies = ["PyYAML", "mcp[cli]", "jsonschema", "tomlkit>=0.13,<1"]
 # ///
 # The dependency list is the UNION of every in-process subcommand's PEP 723
 # set (run.py needs mcp[cli] for pipeline mode; smoketest.py needs mcp +
@@ -487,9 +487,9 @@ def main(argv: list[str] | None = None) -> int:
             _emit_failure("agent_invalid", cmd, str(exc), json_mode=json_mode)
             return 1
 
-    plugin_conflicts = _load_declared_plugins()
+    plugin_conflicts = () if command.name == "config" else _load_declared_plugins()
     if plugin_conflicts and command.name not in {
-            "doctor", "repos", "upgrade", "init"}:
+            "doctor", "repos", "upgrade", "init", "config"}:
         _emit_failure(
             "plugin_conflict", cmd, "; ".join(plugin_conflicts),
             json_mode=json_mode)

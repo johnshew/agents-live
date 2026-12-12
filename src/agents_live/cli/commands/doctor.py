@@ -15,7 +15,7 @@ from ... import agent, deploy, paths, plugins, runtime, state
 from ...agent import providers
 from ...agent.values import ProviderCli
 from ...runtime.hosts import system as hostruntime
-from ...state import ownership, registry as repos
+from ...state import ownership, registry as repos, user_config
 from .. import agent_view, lifecycle, update_check
 from . import internal
 
@@ -30,9 +30,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--quick", action="store_true")
     args = parser.parse_args(argv)
+    settings_check = _host_settings_check()
     if args.quick:
-        return _quick()
-    checks: list[dict[str, object]] = []
+        checks = [] if settings_check["ok"] else [settings_check]
+        checks.append(_quick())
+        return _finish(checks, json_mode=True)
+    checks: list[dict[str, object]] = [settings_check]
     try:
         registry = repos.load()
     except ValueError as exc:
@@ -188,6 +191,18 @@ def main(argv: list[str] | None = None) -> int:
     return _finish(checks)
 
 
+def _host_settings_check() -> dict[str, object]:
+    try:
+        settings = user_config.load_host_settings()
+    except ValueError as exc:
+        return {"check": "Host Settings", "ok": False, "detail": str(exc)}
+    return {
+        "check": "Host Settings", "ok": True,
+        "detail": "valid user config (defaults apply to absent settings)",
+        "host_settings": settings.to_dict(),
+    }
+
+
 def _schedule_trigger_checks(
     subscriptions: Iterable[runtime.Subscription],
 ) -> list[dict[str, object]]:
@@ -340,7 +355,7 @@ def _probe_check(
     }
 
 
-def _quick() -> int:
+def _quick() -> dict[str, object]:
     beacon = paths.health_beacon_path()
     payload = _health_payload(beacon)
     if payload is not None:
@@ -371,7 +386,7 @@ def _quick() -> int:
     )
 
 
-def _quick_payload(payload: dict, source: str) -> int:
+def _quick_payload(payload: dict, source: str) -> dict[str, object]:
     verdict = agent_view.health_verdict(payload)
     if verdict.healthy:
         return _quick_result(True, "fresh", source)
@@ -429,8 +444,8 @@ def _quick_result(
     *,
     category: str | None = None,
     remedy: str | None = None,
-) -> int:
-    check = {
+) -> dict[str, object]:
+    check: dict[str, object] = {
         "check": "automatic maintenance",
         "ok": ok,
         "detail": detail,
@@ -440,16 +455,12 @@ def _quick_result(
         check["category"] = category
     if remedy is not None:
         check["remedy"] = remedy
-    print(json.dumps({
-        "ok": ok,
-        "checks": [check],
-    }))
-    return 0 if ok else 1
+    return check
 
 
-def _finish(checks: list[dict[str, object]]) -> int:
+def _finish(checks: list[dict[str, object]], *, json_mode: bool = False) -> int:
     ok = all(bool(item["ok"]) for item in checks)
-    if os.environ.get("AGENTS_LIVE_JSON") == "1":
+    if json_mode or os.environ.get("AGENTS_LIVE_JSON") == "1":
         print(json.dumps({"ok": ok, "checks": checks}))
     else:
         for item in checks:

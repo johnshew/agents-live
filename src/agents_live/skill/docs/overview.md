@@ -1,7 +1,7 @@
 ---
 title: Agents Live overview
 description: Safe local automation for standard Agent Skill definitions
-ms.date: 2026-12-06
+ms.date: 2026-12-12
 ms.topic: overview
 ---
 
@@ -61,6 +61,18 @@ Cross-machine assignment is optional. Repository registration and ownership
 backend installation leave a project local-only. Run
 `agents-live ownership enable` to validate the backend and owners document
 before enabling transfers; `agents-live ownership status` reports the mode.
+
+Host Settings share the user XDG `agents-live/config.toml` with the repository
+registry. Use `agents-live config show`, `config set KEY VALUE`, or
+`config reset KEY` (all support `--json`); `status` reports effective settings
+and `doctor` validates them. Self-update policy defaults to `auto`, provider
+CLI policy to `check`, and optional WSL keep-alive and dashboard auto-start/
+browser auto-open to off. These are saved preferences only: the update runner,
+Dashboard Settings controls, and first-run setup are not implemented yet.
+Saving settings does not change host services or enable updates.
+Bad settings produce warnings and defaults in `status` rather than hiding
+agents; quick `doctor` still checks runtime health. Recover with
+`config reset <key>` or edit `config.toml` directly.
 
 ## Safety model
 

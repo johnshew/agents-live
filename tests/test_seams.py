@@ -43,7 +43,7 @@ from agents_live.cli.commands import (
     uninstall,
     upgrade,
 )
-from agents_live.state import registry as repos
+from agents_live.state import registry as repos, user_config
 from agents_live.cli.spec import COMMANDS
 from agents_live.legacy import migrate, triggers
 from agents_live.agent import providers
@@ -184,6 +184,251 @@ class TempRepository(unittest.TestCase):
         ])
         (directory / "SKILL.md").write_text(text, encoding="utf-8")
         return directory
+
+
+class TestHostSettings(TempRepository):
+    def invoke(self, *arguments: str) -> tuple[int, dict]:
+        output = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"AGENTS_LIVE_JSON": "1"}),
+            mock.patch.object(sys, "argv", ["agents-live"]),
+            contextlib.redirect_stdout(output),
+        ):
+            code = cli_main(["--json", *arguments])
+        return code, json.loads(output.getvalue())
+
+    def test_absent_settings_are_effective_without_creating_config(self) -> None:
+        code, result = self.invoke("config")
+        self.assertEqual(0, code, result)
+        settings = result["host_settings"]
+        self.assertEqual("auto", settings["updates"]["agents_live"])
+        self.assertEqual("check", settings["updates"]["provider_default"])
+        self.assertEqual({}, settings["updates"]["providers"])
+        self.assertFalse(settings["wsl"]["keep_alive"])
+        self.assertEqual(
+            {"auto_start": False, "port": 8231, "auto_open_browser": False},
+            settings["dashboard"])
+        self.assertFalse(user_config.config_path().exists())
+        self.assertEqual(0, self.invoke("config", "show")[0])
+
+    def test_registry_and_host_mutations_preserve_each_others_keys(self) -> None:
+        repos.ensure_default(self.root)
+        config = user_config.config_path()
+        with config.open("a", encoding="utf-8") as stream:
+            stream.write('\n# Preserve extension data\n[extension]\nlabels = ["local"]\n')
+        for key, value in (
+            ("updates.agents_live", "off"),
+            ("updates.providers.copilot", "auto"),
+            ("updates.providers.claude", "off"),
+            ("updates.providers.codex", "check"),
+            ("updates.providers.plugin.cli", "auto"),
+            ("wsl.keep_alive", "true"),
+            ("dashboard.port", "9000"),
+            ("dashboard.auto_start", "true"),
+            ("dashboard.auto_open_browser", "true"),
+        ):
+            code, result = self.invoke("config", "set", key, value)
+            self.assertEqual(0, code, result)
+        other = self.root / "other"
+        other.mkdir()
+        repos._add(str(other))
+        repos._clear_default()
+        repos._remove("other")
+        self.assertEqual({self.root.name: str(self.root)}, repos.load()["repos"])
+        data = user_config.read()
+        self.assertEqual({"labels": ["local"]}, data["extension"])
+        self.assertIn("# Preserve extension data", config.read_text(encoding="utf-8"))
+        settings = user_config.load_host_settings()
+        self.assertEqual("auto", settings.updates.provider_mode("plugin.cli"))
+        self.assertEqual("check", settings.updates.provider_mode("unconfigured"))
+        self.assertEqual(9000, settings.dashboard.port)
+        self.assertTrue(settings.wsl.keep_alive)
+        self.assertEqual(
+            0, self.invoke("config", "reset", "updates.providers.plugin.cli")[0])
+        self.assertEqual("check", user_config.load_host_settings().updates.provider_mode("plugin.cli"))
+        self.assertEqual(0, self.invoke("config", "reset", "updates.agents_live")[0])
+        self.assertEqual("auto", user_config.load_host_settings().updates.agents_live)
+        self.assertEqual(0, self.invoke("config", "set", "updates.provider_default", "auto")[0])
+        self.assertEqual("auto", user_config.load_host_settings().updates.provider_mode("plugin.cli"))
+
+    def test_invalid_cli_values_never_modify_config(self) -> None:
+        repos.ensure_default(self.root)
+        before = user_config.config_path().read_bytes()
+        for key, value, detail in (
+            ("updates.agents_live", "yes", "auto, check, or off"),
+            ("updates.providers.plugin-cli", "true", "auto, check, or off"),
+            ("updates.providers.bad/name", "auto", "provider CLI name"),
+            ("wsl.keep_alive", "yes", "true or false"),
+            ("dashboard.port", "0", "1 to 65535"),
+            ("dashboard.port", "65536", "1 to 65535"),
+            ("dashboard.port", "next", "1 to 65535"),
+            ("dashboard.typo", "true", "unknown Host Setting"),
+        ):
+            with self.subTest(key=key, value=value):
+                code, result = self.invoke("config", "set", key, value)
+                self.assertEqual(1, code, result)
+                self.assertIn(detail, result["error"]["detail"])
+                self.assertEqual(before, user_config.config_path().read_bytes())
+        self.assertEqual(1, self.invoke("config", "reset", "updates.typo")[0])
+        self.assertEqual(before, user_config.config_path().read_bytes())
+
+    def test_doctor_reports_invalid_toml_settings_even_with_cached_health(self) -> None:
+        config = user_config.config_path()
+        config.parent.mkdir(parents=True)
+        beacon = paths.health_beacon_path()
+        beacon.parent.mkdir(parents=True, exist_ok=True)
+        beacon.write_text('{"ok": true}', encoding="utf-8")
+        cases = (
+            ('[updates]\nagents_live = "invalid"\n', "updates.agents_live"),
+            ('[updates]\nproviders = "auto"\n', "updates.providers"),
+            ('[updates]\nprovider_defalt = "auto"\n', "provider_defalt"),
+            ('[wsl]\nkeep_alive = "false"\n', "wsl.keep_alive"),
+            ('[dashboard]\nport = true\n', "dashboard.port"),
+            ('[dashboard]\nauto_open_browser = 1\n', "dashboard.auto_open_browser"),
+            ('dashboard = false\n', "dashboard must be a TOML table"),
+            ('[broken\n', "user config unreadable"),
+        )
+        for text, detail in cases:
+            with self.subTest(text=text):
+                config.write_text(text, encoding="utf-8")
+                code, result = self.invoke("doctor", "--quick")
+                self.assertEqual(1, code, result)
+                check = result["checks"][0]
+                self.assertEqual("Host Settings", check["check"])
+                self.assertFalse(check["ok"])
+                self.assertIn(detail, check["detail"])
+                code, result = self.invoke("config", "show")
+                self.assertEqual(1, code, result)
+                self.assertIn(detail, result["error"]["detail"])
+        config.write_text('[updates]\nagents_live = "invalid"\n', encoding="utf-8")
+        self.assertEqual(0, self.invoke("config", "reset", "updates.agents_live")[0])
+
+    def test_status_and_doctor_report_shared_effective_settings(self) -> None:
+        with isolated_host(self.root):
+            repos.ensure_default(self.root)
+            self.assertEqual(
+                0, self.invoke("config", "set", "updates.providers.copilot", "auto")[0])
+            expected = self.invoke("config", "show")[1]["host_settings"]
+            code, result = self.invoke("status")
+            self.assertEqual(0, code, result)
+            self.assertEqual(expected, result["host_settings"])
+            self.assertEqual([], result["agents"])
+            code, result = self.invoke("doctor")
+            check = next(item for item in result["checks"] if item["check"] == "Host Settings")
+            self.assertTrue(check["ok"], result)
+            self.assertEqual(expected, check["host_settings"])
+
+    def test_bad_settings_warn_without_hiding_status_in_any_scope(self) -> None:
+        with isolated_host(self.root):
+            self.skill("settings-status", ['agents-live.selector: "claude"'])
+            repos.ensure_default(self.root)
+            other = self.root / "other"
+            shutil.copytree(
+                self.root / "Agents", other / "Agents")
+            repos._add(str(other))
+            config = user_config.config_path()
+            original = config.read_text(encoding="utf-8")
+            for bad_setting, key in (
+                ('[wsl]\nkeep_alve = true\n', "wsl.keep_alve"),
+                ('[updates]\nagents_live = "invalid"\n', "updates.agents_live"),
+            ):
+                config.write_text(original + "\n" + bad_setting, encoding="utf-8")
+                for arguments in (("status",), ("status", "--all-repos")):
+                    with self.subTest(key=key, arguments=arguments):
+                        code, result = self.invoke(*arguments)
+                        self.assertEqual(0, code, result)
+                        self.assertTrue(result["ok"])
+                        self.assertEqual(
+                            2 if "--all-repos" in arguments else 1,
+                            len(result["agents"]))
+                        self.assertEqual("settings-status", result["agents"][0]["name"])
+                        self.assertEqual(
+                            user_config.HostSettings().to_dict(), result["host_settings"])
+                        self.assertIn(key, result["warnings"][0])
+                        output, error = io.StringIO(), io.StringIO()
+                        with (
+                            mock.patch.dict(os.environ, {"AGENTS_LIVE_JSON": ""}),
+                            mock.patch.object(sys, "argv", ["agents-live"]),
+                            mock.patch.object(
+                                doctor.update_check, "interactive", return_value=False),
+                            contextlib.redirect_stdout(output),
+                            contextlib.redirect_stderr(error),
+                        ):
+                            self.assertEqual(0, cli_main(list(arguments)))
+                        self.assertIn("settings-status", output.getvalue())
+                        self.assertIn("warning:", error.getvalue())
+                        self.assertIn(key, error.getvalue())
+                        self.assertEqual(
+                            original + "\n" + bad_setting,
+                            config.read_text(encoding="utf-8"))
+
+    def test_bad_settings_do_not_short_circuit_other_quick_checks(self) -> None:
+        config = user_config.config_path()
+        config.parent.mkdir(parents=True)
+        config.write_text('[wsl]\nkeep_alve = true\n', encoding="utf-8")
+        beacon = paths.health_beacon_path()
+        beacon.parent.mkdir(parents=True, exist_ok=True)
+        healthy = {"status": "healthy", "smoketest": {"status": "pass"}}
+        for source in ("cached", "refreshed", "refresh-failed"):
+            with self.subTest(source=source):
+                beacon.unlink(missing_ok=True)
+                if source == "cached":
+                    beacon.write_text(json.dumps(healthy), encoding="utf-8")
+
+                def refresh(_argv):
+                    if source == "refresh-failed":
+                        raise OSError("maintenance unavailable")
+                    beacon.write_text(json.dumps(healthy), encoding="utf-8")
+                    return 0
+
+                with mock.patch.object(
+                        doctor.internal, "main", side_effect=refresh) as maintain:
+                    code, result = self.invoke("doctor", "--quick")
+                self.assertEqual(1, code, result)
+                checks = {item["check"]: item for item in result["checks"]}
+                self.assertFalse(checks["Host Settings"]["ok"])
+                self.assertIn("wsl.keep_alve", checks["Host Settings"]["detail"])
+                maintenance = checks["automatic maintenance"]
+                self.assertEqual(source, maintenance["source"])
+                self.assertEqual(source != "refresh-failed", maintenance["ok"])
+                if source == "cached":
+                    maintain.assert_not_called()
+                else:
+                    maintain.assert_called_once_with(["maintain", "--quiet"])
+                if source == "refresh-failed":
+                    self.assertEqual("maintenance_failed", maintenance["category"])
+
+    def test_reset_recovers_unknown_settings_and_prunes_last_provider(self) -> None:
+        repos.ensure_default(self.root)
+        config = user_config.config_path()
+        with config.open("a", encoding="utf-8") as stream:
+            stream.write('[wsl]\nkeep_alve = true\n')
+        code, result = self.invoke("config", "show")
+        self.assertEqual(1, code, result)
+        hint = result["error"]["detail"]
+        self.assertIn("config reset <key>", hint)
+        self.assertIn("config.toml", hint)
+        self.assertNotIn("config show", hint)
+        code, result = self.invoke("config", "reset", "wsl.keep_alve")
+        self.assertEqual(0, code, result)
+        self.assertNotIn("keep_alve", user_config.read()["wsl"])
+        self.assertEqual({self.root.name: str(self.root)}, repos.load()["repos"])
+        self.assertEqual(
+            0, self.invoke("config", "set", "updates.providers.plugin.cli", "auto")[0])
+        self.assertEqual(
+            0, self.invoke("config", "reset", "updates.providers.plugin.cli")[0])
+        self.assertNotIn("providers", user_config.read().get("updates", {}))
+        self.assertNotIn(
+            "[updates.providers]", config.read_text(encoding="utf-8"))
+
+    def test_failed_atomic_write_leaves_registry_and_settings_untouched(self) -> None:
+        repos.ensure_default(self.root)
+        before = user_config.config_path().read_bytes()
+        with mock.patch.object(paths, "atomic_write_text", side_effect=OSError("write denied")):
+            code, result = self.invoke("config", "set", "updates.agents_live", "off")
+        self.assertEqual(1, code, result)
+        self.assertIn("write denied", result["error"]["detail"])
+        self.assertEqual(before, user_config.config_path().read_bytes())
 
 
 class TestDefinitionLoader(TempRepository):
