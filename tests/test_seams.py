@@ -188,34 +188,55 @@ class TempRepository(unittest.TestCase):
 
 
 class TestHostSettings(TempRepository):
-    def test_init_installs_skill_when_user_config_is_unreadable(self):
-        config = user_config.config_path()
-        config.parent.mkdir(parents=True)
-        config.write_bytes(b"[updates\n")
-        for unreadable in (False, True):
+    def test_init_reports_partial_setup_when_user_config_is_unreadable(self):
+        for case, json_mode in (
+            ("malformed", False), ("malformed", True),
+            ("unreadable", False), ("unreadable", True),
+        ):
+            workspace = self.root / f"{case}-{json_mode}"
+            target = workspace / "repo"
+            target.mkdir(parents=True)
+            global_root = workspace / "global"
+            config_home = workspace / "config"
+            config = config_home / "agents-live" / "config.toml"
+            config.parent.mkdir(parents=True)
+            if case == "malformed":
+                config.write_bytes(b"[updates\n")
+            else:
+                config.mkdir()
             with (
-                self.subTest(unreadable=unreadable),
-                mock.patch.object(sys, "argv", ["init"]),
-                mock.patch.object(init.paths, "global_root", return_value=self.root / "global"),
+                self.subTest(case=case, json_mode=json_mode),
+                mock.patch.object(sys, "argv", ["agents-live"]),
+                mock.patch.object(init.paths, "global_root", return_value=global_root),
                 mock.patch.object(init.plugins, "validation_errors", return_value=()),
                 mock.patch.object(init.completions, "update_best_effort", return_value=()),
                 mock.patch.object(init.lifecycle, "converge") as converge,
-                mock.patch.object(sys.stdin, "isatty", return_value=True),
-                mock.patch.object(sys.stdout, "isatty", return_value=True),
-                mock.patch("builtins.input", side_effect=AssertionError("unexpected prompt")),
-                mock.patch.dict(os.environ, {"AGENTS_LIVE_INIT_REPO": str(self.root)}),
-                contextlib.redirect_stdout(io.StringIO()),
+                mock.patch.object(init.repos, "ensure_default") as ensure_default,
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config_home)}),
+                contextlib.redirect_stdout(io.StringIO()) as output,
                 contextlib.redirect_stderr(io.StringIO()) as errors,
-                (mock.patch.object(user_config, "read", side_effect=PermissionError("unreadable config"))
-                 if unreadable else contextlib.nullcontext()),
             ):
-                self.assertEqual(0, init.main())
-                self.assertIn("Host Settings setup skipped", errors.getvalue())
-                self.assertIn("config.toml", errors.getvalue())
+                flags = ["--json"] if json_mode else []
+                self.assertEqual(1, cli_main(["init", "--repo", str(target), "--yes", *flags]))
+                self.assertNotIn("Next steps:", output.getvalue() + errors.getvalue())
+                if json_mode:
+                    error = json.loads(output.getvalue())["error"]
+                    self.assertEqual("init", error["operation"])
+                    diagnostic = error["detail"]
+                else:
+                    diagnostic = errors.getvalue()
+                self.assertIn("Host Settings setup skipped", diagnostic)
+                self.assertIn(str(config), diagnostic)
+                self.assertIn("edit config.toml directly", diagnostic)
+                self.assertIn("Repository enrollment and runtime convergence are also skipped", diagnostic)
+                ensure_default.assert_not_called()
                 converge.assert_not_called()
-                for root in (self.root, self.root / "global"):
+                for root in (target, global_root):
                     self.assertTrue((root / ".claude" / "skills" / "agents-live" / "SKILL.md").is_file())
-                self.assertEqual(b"[updates\n", config.read_bytes())
+                if case == "malformed":
+                    self.assertEqual(b"[updates\n", config.read_bytes())
+                else:
+                    self.assertTrue(config.is_dir())
 
     def test_init_host_settings_interrupt_skips_remaining_prompts(self):
         for answers in ([KeyboardInterrupt()], ["yes", KeyboardInterrupt()]):
@@ -230,7 +251,13 @@ class TestHostSettings(TempRepository):
                 self.assertFalse(user_config.config_path().exists())
 
     def test_init_host_settings_noninteractive_and_first_run_configuration(self):
-        for flags, tty in ((["--yes"], True), (["--non-interactive"], True), ([], False)):
+        config = user_config.config_path()
+        for flags, tty, has_config in (
+            (["--yes"], True, False), (["--non-interactive"], True, False), ([], False, True),
+        ):
+            if has_config:
+                config.parent.mkdir(parents=True, exist_ok=True)
+                config.write_text('[updates]\nagents_live = "off"\n', encoding="utf-8")
             with (
                 self.subTest(flags=flags, tty=tty),
                 mock.patch.object(sys, "argv", ["init", *flags]),
@@ -248,7 +275,11 @@ class TestHostSettings(TempRepository):
             ):
                 self.assertEqual(0, init.main())
                 self.assertIn("Host Settings", output.getvalue())
-        self.assertFalse(user_config.config_path().exists())
+                self.assertIn("Next steps:", output.getvalue())
+                self.assertEqual(has_config, config.exists())
+                if has_config:
+                    self.assertIn('"agents_live": "off"', output.getvalue())
+        config.unlink()
         with (
             mock.patch("builtins.input", side_effect=[
                 "yes", "off", "check", "true", "false", "0", "9231", "true"]),

@@ -335,9 +335,10 @@ def main() -> int:
         user_config.read()
     except (OSError, ValueError) as exc:
         config_readable = False
-        print(f"warning: Host Settings setup skipped: {exc}; edit config.toml "
-              "directly. Repository enrollment and runtime convergence are "
-              "also skipped; existing config is unchanged.", file=sys.stderr)
+        preflight.emit_failure(
+            "init", f"Host Settings setup skipped: {exc}; edit config.toml "
+            "directly. Repository enrollment and runtime convergence are "
+            "also skipped; existing config is unchanged.")
 
     # Plugin convergence is the failure-prone step and needs no project
     # state, so it runs before anything is registered: a failure here has
@@ -404,16 +405,17 @@ def main() -> int:
             "Add this line to $PROFILE, then open a new PowerShell session:\n"
             f"  . '{quoted}'"
         )
-    if config_readable:
-        try:
-            convergence = lifecycle.converge()
-        except lifecycle.CollectionUnavailable as exc:
-            preflight.emit_failure("init", str(exc))
-            return 1
-        if convergence.failed:
-            for operation, detail in convergence.failed:
-                print(f"{operation.key}: {detail}", file=sys.stderr)
-            return 1
+    if not config_readable:
+        return 1
+    try:
+        convergence = lifecycle.converge()
+    except lifecycle.CollectionUnavailable as exc:
+        preflight.emit_failure("init", str(exc))
+        return 1
+    if convergence.failed:
+        for operation, detail in convergence.failed:
+            print(f"{operation.key}: {detail}", file=sys.stderr)
+        return 1
     print(
         "\nNext steps:\n"
         "  - create Agents/<agent-name>/SKILL.md\n"
