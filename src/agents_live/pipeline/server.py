@@ -135,7 +135,6 @@ class PipelineMcp:
         token: str | None = None,
         require_token: bool = True,
         run_id: str | None = None,
-        no_content_logs: bool = False,
     ) -> None:
         self._host = host
         self._port = port if port is not None else _pick_free_port(host)
@@ -143,7 +142,6 @@ class PipelineMcp:
         self._require_token = require_token
         self._agent_log = agent_log
         self._run_id = run_id
-        self._no_content_logs = no_content_logs
         self._lock = threading.Lock()
         self._store: dict[str, Any] = {}
         # Paths written by the trusted host via seed(). Agent-facing put
@@ -628,11 +626,6 @@ class PipelineMcp:
         from .. import __version__
         from ..obs.events import RUNTIME_GENERATION
 
-        if self._no_content_logs:
-            fields = {
-                key: fields[key] for key in ("op", "ok", "present", "puts", "gets")
-                if key in fields
-            }
         entry = {
             "ts": _utc_now(),
             "log_schema": 5,

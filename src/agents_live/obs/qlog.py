@@ -317,8 +317,6 @@ def build_view(
         "agent_duration_s": "DOUBLE", "post_duration_s": "DOUBLE",
         "attempt": "INTEGER", "model_called": "BOOLEAN",
         "transcript_state": "VARCHAR", "attempts": "VARCHAR",
-        "no_content_logs": "BOOLEAN", "correlation_id": "VARCHAR",
-        "subscription_key": "VARCHAR",
         "completion_reason": "VARCHAR", "processor_record": "VARCHAR",
         "operation": "VARCHAR", "waited_s": "DOUBLE",
         "holder_operation": "VARCHAR", "holder_run_id": "VARCHAR",

@@ -171,12 +171,6 @@ existing repositories, and repair.
 
 ## Go further
 
-Use `agents-live run NAME --no-content-logs` to retain operational metadata
-without recording run content in Agents Live logs. `status --json` advertises
-the capability and `run --json` confirms the selected mode. This does not
-change the caller's live output or control what providers and tools save on
-their own. See the [run command reference](src/agents_live/skill/docs/commands.md#run).
-
 One-shot `run` verifies that its local process trees have stopped on timeout or
 cancellation. `run --json` reports the result as `descendants_stopped`.
 

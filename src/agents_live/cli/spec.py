@@ -131,8 +131,6 @@ COMMANDS = (
             Arg(("--quiet",), "Suppress progress output."),
             Arg(("--timeout",), "Lower the overall run timeout in seconds.", kind="value"),
             Arg(("--no-retry",), "Disable timeout and empty-output retries for this run."),
-            Arg(("--no-content-logs",), "Keep only operational metadata in durable run logs."),
-            Arg(("--correlation-id",), "Opaque caller ID to include in run logs.", kind="value"),
             Arg(("--metadata",), "Runtime subscription metadata.",
                 kind="value", hidden=True),
         ),

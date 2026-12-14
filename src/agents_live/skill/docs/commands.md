@@ -1,7 +1,7 @@
 ---
 title: Agents Live commands
 description: Command reference for lifecycle, diagnostics, and repository operations
-ms.date: 2026-12-14
+ms.date: 2026-12-12
 ms.topic: reference
 ---
 
@@ -119,22 +119,6 @@ verification covers descendants in the launched process group, not programs
 that deliberately leave it. It does not cover remote work or uncatchable
 termination of the CLI itself.
 
-Use `--no-content-logs` to keep only operational metadata in Agents Live's
-durable logs for this invocation, including on failures and retries. The
-dispatch log, configured failure sink, and pipeline journal omit prompt,
-output, error detail, and other run content. No Agents Live transcript or
-stream snapshot is created. Processor log channels discard writes, while
-processor control and result files used during execution are temporary.
-The run ID, status, duration, available exit codes, and safe error categories
-remain available. `--correlation-id VALUE` records a caller-supplied opaque
-identifier as metadata; do not put sensitive data in this identifier.
-
-Check `capabilities.no_content_logs` in `agents-live status --json` before
-requesting the mode. `agents-live run --json` reports `no_content_logs` as
-`true` when requested and `false` by default. This option does not change live
-stdout, stderr, or JSON result content. It does not affect existing logs,
-caller-side capture, provider-native logs, or files written independently by
-agents, processors, or tools.
 The absolute deadline is exposed to processors as `AGENTS_LIVE_DEADLINE` and
 to pipeline agents at read-only `/run/deadline`. Cleanup has its own bounded,
 reported duration and can finish after the execution deadline.
@@ -504,7 +488,7 @@ command      ::= updates | config | context | run | start | stop | status | logs
 updates      ::= "updates" [ "--check" ] [ "--apply" ] [ "--dry-run" ]
 config       ::= "config" [ ( "show" | "set" KEY VALUE | "reset" KEY ) ]
 context      ::= "context" ( NAME | "--name" NAME ) [ "--role" ( "pre" | "agent" | "post" ) ] [ "--changed-files" VALUE ] [ ( "-p" | "--prompt" ) VALUE ] [ "--prompt-file" VALUE ] [ ( "-o" | "--option" ) VALUE ]
-run          ::= "run" ( NAME | "--name" NAME ) [ "--changed-files" VALUE ] [ ( "-p" | "--prompt" ) VALUE ] [ "--prompt-file" VALUE ] [ ( "-o" | "--option" ) VALUE ] [ "--quiet" ] [ "--timeout" VALUE ] [ "--no-retry" ] [ "--no-content-logs" ] [ "--correlation-id" VALUE ]
+run          ::= "run" ( NAME | "--name" NAME ) [ "--changed-files" VALUE ] [ ( "-p" | "--prompt" ) VALUE ] [ "--prompt-file" VALUE ] [ ( "-o" | "--option" ) VALUE ] [ "--quiet" ] [ "--timeout" VALUE ] [ "--no-retry" ]
 start        ::= "start" ( NAME | "--name" NAME | "--all" ) [ ( "--dry-run" | "-n" ) ] [ "--transfer-here" ] [ "--transfer-to" VALUE ]
 stop         ::= "stop" ( NAME | "--name" NAME ) [ ( "--dry-run" | "-n" ) ]
 status       ::= "status" [ NAME ] [ "--all-repos" ]
@@ -538,7 +522,7 @@ stop_args ::= [ "--port" VALUE ] [ "--all" ]
 | config set | in-process | none |  | yes |  |  |  | Save one Host Setting without applying host changes. |
 | config reset | in-process | none |  | yes |  |  |  | Remove an override and restore its default. |
 | context | in-process | registry |  | yes |  | yes | --name, --role, --changed-files, -p, --prompt, --prompt-file, -o, --option | Inspect what one run step would receive. |
-| run | in-process | required |  | yes |  | yes | --name, --changed-files, -p, --prompt, --prompt-file, -o, --option, --quiet, --timeout, --no-retry, --no-content-logs, --correlation-id | Execute an agent once. |
+| run | in-process | required |  | yes |  | yes | --name, --changed-files, -p, --prompt, --prompt-file, -o, --option, --quiet, --timeout, --no-retry | Execute an agent once. |
 | start | in-process | required | schedule, watch | yes |  | yes | --name, --all, --dry-run, -n, --transfer-here, --transfer-to | Start automatic runs for an agent. |
 | stop | in-process | required | schedule | yes |  | yes | --name, --dry-run, -n | Stop automatic runs and keep the definition. |
 | status | in-process | registry |  | yes | yes |  | --all-repos | List agents and whether each is started; --json also reports the resolved runtime version, channel and commit. |

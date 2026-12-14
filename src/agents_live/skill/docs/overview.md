@@ -1,7 +1,7 @@
 ---
 title: Agents Live overview
 description: Safe local automation for standard Agent Skill definitions
-ms.date: 2026-12-14
+ms.date: 2026-12-12
 ms.topic: overview
 ---
 
@@ -140,12 +140,6 @@ The runtime and agent ports do not import each other.
 Only immutable records made from primitive values cross a seam. Host behavior
 lives behind POSIX and Windows adapters; provider quirks live behind Claude,
 Copilot, Codex, and deterministic fake-provider plugins.
-
-Use `agents-live run NAME --no-content-logs` to retain operational metadata
-without recording run content in Agents Live logs. `status --json` advertises
-the capability and `run --json` confirms the selected mode. This does not
-change the caller's live output or control what providers and tools save on
-their own. See the [run command reference](commands.md#run).
 
 One-shot `run` verifies that its local process trees have stopped on timeout or
 cancellation. `run --json` reports the result as `descendants_stopped`.
