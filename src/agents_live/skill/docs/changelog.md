@@ -23,8 +23,6 @@ history is retained in the source repository.
 - feat: manage shared Host Settings from `agents-live config`, the dashboard, or first-run `init`. ([#668](https://github.com/johnshew/agents-live/issues/668))
   Settings live in shared `config.toml`. Runtime and provider CLI updates apply
   only while idle. The dashboard checks `Host` and `Origin` on its local loopback interface.
-  `run --json` confirms whether the mode was used, and `status --json` reports
-  support. Live output and provider-native logs are unchanged.
 
 ## 6.9.5 - 2026-11-27
 
