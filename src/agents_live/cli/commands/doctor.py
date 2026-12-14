@@ -212,12 +212,12 @@ def _component_updates_check() -> dict[str, object]:
     try:
         components = updates.snapshot()
     except ValueError as exc:
-        return {"check": "component updates", "ok": False, "detail": str(exc)}
-    failures = [f"{name}: {value['error'] or 'last update did not finish'}"
-                for name, value in components.items()
-                if value["error"] or value["result"] == "updating"]
+        return {"check": "component updates", "ok": False, "advisory": True,
+                "detail": str(exc)}
+    failed = any(value["error"] or value["result"] == "updating"
+                 for value in components.values())
     return {
-        "check": "component updates", "ok": not failures,
+        "check": "component updates", "ok": not failed, "advisory": True,
         "detail": "; ".join(updates.describe(name, value)
                             for name, value in components.items()) if components else
                   "cached checks only; use agents-live updates --check to refresh",
@@ -481,12 +481,13 @@ def _quick_result(
 
 
 def _finish(checks: list[dict[str, object]], *, json_mode: bool = False) -> int:
-    ok = all(bool(item["ok"]) for item in checks)
+    ok = all(item["ok"] or item.get("advisory") for item in checks)
     if json_mode or os.environ.get("AGENTS_LIVE_JSON") == "1":
         print(json.dumps({"ok": ok, "checks": checks}))
     else:
         for item in checks:
-            print(f"{'ok' if item['ok'] else 'ERROR'}: {item['check']}: {item['detail']}")
+            level = "ok" if item["ok"] else "WARNING" if item.get("advisory") else "ERROR"
+            print(f"{level}: {item['check']}: {item['detail']}")
         if update_check.interactive():
             print(f"\n{update_check.status_text()}")
     return 0 if ok else 1
