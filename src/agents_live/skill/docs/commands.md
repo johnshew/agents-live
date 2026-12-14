@@ -1,7 +1,7 @@
 ---
 title: Agents Live commands
 description: Command reference for lifecycle, diagnostics, and repository operations
-ms.date: 2026-12-12
+ms.date: 2026-12-14
 ms.topic: reference
 ---
 

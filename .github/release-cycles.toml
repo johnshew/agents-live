@@ -8,7 +8,7 @@ next_rc = "6.9.6rc1"
 recommendation = "Prepare 6.9.6rc1 from main for operational evaluation."
 
 [cycles."6.9.6".issues]
-delivered = [622, 649, 656, 668, 671, 681, 682, 683]
+delivered = [622, 656, 668, 671, 681, 683]
 
 [cycles."6.9.2"]
 branch = "release/6.9.2"
