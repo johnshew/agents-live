@@ -20,7 +20,7 @@ from .obs.events import append as append_event
 from .runtime import ChildRunner, handoff, parse_schedule
 from .runtime.budget import claim as claim_budget
 from .runtime.hosts import system as hostruntime
-from .runtime.hosts.processes import pid_exists
+from .runtime.hosts.processes import RunCancelled, check_run_cancellation, pid_exists
 from .obs import timing
 
 # An unreadable lock is only abandoned once it outlives any plausible run.
@@ -33,7 +33,7 @@ _SINK_SUMMARY_MAX_CHARS = 500
 PROVIDER_DIRECTORY = "provider"
 _CLOCK_ACTIVATION_WAIT_SECONDS = 60.0
 _SAFE_ERROR_CATEGORIES = frozenset({
-    "agent_error", "agent_invalid", "agent_output_invalid", "authentication_failed",
+    "agent_error", "agent_invalid", "agent_output_invalid", "authentication_failed", "cancelled",
     "cli_argument_rejected", "cli_crash", "cli_version_unsupported",
     "completion_output_limit", "diagnostic_output_limit", "empty_output",
     "execution_budget_exhausted", "invocation_input_overflow",
@@ -90,8 +90,13 @@ def dispatch(
         ), no_content_logs=firing.no_content_logs)
     with timing.context("dispatch", run_id=accounting.run_id, agent=firing.agent_id,
                         repository=firing.root, origin=firing.origin):
-        result = _dispatch(firing, accounting, runner=runner, now=instant,
-                           started=started)
+        try:
+            check_run_cancellation()
+            result = _dispatch(firing, accounting, runner=runner, now=instant,
+                               started=started)
+            check_run_cancellation()
+        except RunCancelled:
+            result = _failure(accounting.run_id, "cancelled", "run cancelled")
     if accounting.attempts:
         result = replace(result, usage=_total_usage(accounting.attempts))
         if not result.transcript:
@@ -337,6 +342,7 @@ def _pipeline(spec, firing: Firing, runner: ChildRunner, run_id: str, accounting
                     pipeline_result=pipeline_result)
 
             def execute(step, launch, attempt=1):
+                check_run_cancellation()
                 remaining = (deadline if step is Step.POST else agent_deadline) - time.monotonic()
                 if remaining <= 0:
                     return agent.StepResult(step, False, category="execution_budget_exhausted",
@@ -371,6 +377,7 @@ def _pipeline(spec, firing: Firing, runner: ChildRunner, run_id: str, accounting
                 empty_retries = 0 if firing.no_retry else config.empty_retries
                 attempt = 0
                 while True:
+                    check_run_cancellation()
                     attempt += 1
                     if session is not None:
                         session.begin_attempt(attempt)
@@ -592,8 +599,12 @@ def _run_child(
                 timeout=min(remaining, 30),
             )
             probe_s = time.monotonic() - probe_started
+            if probe.timed_out:
+                return agent.StepResult(
+                    step, False, retryable=True, category="timeout",
+                    message="provider version probe timed out")
             error = cli.version_error(
-                probe.stdout if probe.returncode == 0 and not probe.timed_out else "")
+                probe.stdout if probe.returncode == 0 else "")
             if error:
                 return agent.StepResult(
                     step, False, category="cli_version_unsupported", message=error)
@@ -670,8 +681,11 @@ def _run_child(
             cleanup_s=raw.cleanup_s,
             parse_s=time.monotonic() - parse_started,
         )
+    remaining = deadline - time.monotonic() if deadline is not None else 60
     if (
-        not interpreted.ok
+        remaining > 0
+        and not raw.timed_out
+        and not interpreted.ok
         and interpreted.category in {
             "pre_processor_crash", "post_processor_crash"}
     ):
@@ -681,8 +695,9 @@ def _run_child(
                 Path(launch.cwd or spec.root),
                 Path(launch.argv[-1]),
                 f"{raw.stderr}\n{raw.stdout}",
+                timeout=min(60, remaining),
             )
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, ValueError):
             diagnosis = None
         if diagnosis:
             interpreted = replace(

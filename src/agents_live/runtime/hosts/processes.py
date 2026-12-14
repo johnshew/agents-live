@@ -1,14 +1,20 @@
 """Subprocess and detached-process host capabilities."""
 from __future__ import annotations
 
+import contextlib
+import errno
 import ntpath
 import os
 import re
 import shlex
+import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
@@ -18,19 +24,79 @@ from . import system
 
 def pid_exists(pid: int) -> bool:
     if os.name == "nt":
-        import ctypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        handle = kernel32.OpenProcess(0x1000, False, pid)
-        if handle:
-            kernel32.CloseHandle(handle)
-            return True
-        return ctypes.get_last_error() != 87
+        return system.is_alive(pid, unknown=True)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     return True
+
+
+class RunCancelled(KeyboardInterrupt):
+    """Unwind the run after the active child has been stopped."""
+
+
+@dataclass
+class RunCancellation:
+    requested: bool = False
+    timed_out: bool = False
+    cleanup_error: str | None = None
+
+    def check(self) -> None:
+        if self.requested:
+            raise RunCancelled
+
+
+_run_cancellation: ContextVar[RunCancellation | None] = ContextVar(
+    "run_cancellation", default=None)
+
+
+def check_run_cancellation() -> None:
+    if (scope := _run_cancellation.get()) is not None:
+        scope.check()
+
+
+@contextlib.contextmanager
+def _adopt_linux_orphans():
+    if not sys.platform.startswith("linux"):
+        yield
+        return
+    import ctypes
+
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    previous = ctypes.c_int()
+    if (prctl(37, ctypes.byref(previous), 0, 0, 0)  # PR_GET_CHILD_SUBREAPER
+            or prctl(36, 1, 0, 0, 0)):  # PR_SET_CHILD_SUBREAPER
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    try:
+        yield
+    finally:
+        if prctl(36, previous.value, 0, 0, 0):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+
+
+@contextlib.contextmanager
+def cancellable_run():
+    scope = RunCancellation()
+
+    def request(_signum, _frame):
+        # Do not raise here: a signal can arrive between spawn and ownership,
+        # or during teardown. The runner checks this flag at safe points.
+        scope.requested = True
+
+    with contextlib.ExitStack() as stack:
+        token = _run_cancellation.set(scope)
+        stack.callback(_run_cancellation.reset, token)
+        if threading.current_thread() is threading.main_thread():
+            signals = [signal.SIGINT, signal.SIGTERM]
+            if hasattr(signal, "SIGBREAK"):
+                signals.append(signal.SIGBREAK)
+            for sig in signals:
+                stack.callback(signal.signal, sig, signal.signal(sig, request))
+            stack.enter_context(_adopt_linux_orphans())
+        yield scope
 
 
 def within(candidate: str, root: Path | str) -> bool:
@@ -213,6 +279,8 @@ class LocalChildRunner:
         timeout: float | None = None,
         use_pty: bool = False,
     ) -> ChildResult:
+        scope = _run_cancellation.get()
+        check_run_cancellation()
         argv = _shell_processor_argv(argv)
         overflow = system.command_line_overflow(argv)
         if overflow is not None:
@@ -232,7 +300,8 @@ class LocalChildRunner:
                 "instructions passed with --prompt, or what the pre-processor "
                 "passes through the prompt.",
             )
-        if use_pty and os.name != "nt":
+        terminal = use_pty and os.name != "nt"
+        if terminal and scope is None:
             return self._run_pty(
                 argv, cwd=cwd, env=env, input_text=input_text, timeout=timeout)
         started = time.monotonic()
@@ -245,14 +314,31 @@ class LocalChildRunner:
                     if (env or {}).get("AGENTS_LIVE_CAPTURE_COMPLETION") == "1" else 0)
         completion_buffer = bytearray()
         completion_limited = threading.Event()
-        process = subprocess.Popen(
-            argv, cwd=cwd, env=env,
-            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            start_new_session=os.name != "nt",
-            creationflags=0x00000004 if os.name == "nt" else 0,
-        )
-        terminate_child = system.supervise_child(process)
+        with contextlib.ExitStack() as launch_streams:
+            stdout = stderr = subprocess.PIPE
+            if terminal:
+                # `script` creates a second session. Attach the terminal
+                # directly so the provider stays in the group we can stop.
+                import pty
+
+                master, slave = pty.openpty()
+                output = launch_streams.enter_context(os.fdopen(master, "rb"))
+                launch_streams.callback(os.close, slave)
+                stdout = stderr = slave
+            process = subprocess.Popen(
+                argv, cwd=cwd, env=env,
+                stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                stdout=stdout, stderr=stderr,
+                start_new_session=os.name != "nt",
+                creationflags=(0x00000004 | (
+                    subprocess.CREATE_NEW_PROCESS_GROUP if scope is not None else 0)
+                    if os.name == "nt" else 0),
+            )
+            terminate_child = system.supervise_child(process, verify=scope is not None)
+            if terminal:
+                launch_streams.pop_all()
+                os.close(slave)
+        streams = (output if terminal else process.stdout, process.stderr)
 
         capture_prefix = (env or {}).get("AGENTS_LIVE_CAPTURE_PREFIX")
 
@@ -265,7 +351,15 @@ class LocalChildRunner:
                 if capture_prefix:
                     descriptor = os.open(capture_prefix + suffix, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                     snapshot = os.fdopen(descriptor, "wb")
-                while chunk := stream.read1(65536):
+                while True:
+                    try:
+                        chunk = stream.read1(65536)
+                    except OSError as exc:
+                        if not (terminal and exc.errno == errno.EIO):
+                            raise
+                        break  # PTY EOF on Linux.
+                    if not chunk:
+                        break
                     byte_counts[index] += len(chunk)
                     if index == 0 and completion_limit and not completion_limited.is_set():
                         if len(completion_buffer) + len(chunk) <= completion_limit:
@@ -316,36 +410,43 @@ class LocalChildRunner:
         workers = [
             threading.Thread(target=collect, args=(stream, buffer, suffix, index), daemon=True)
             for index, (stream, buffer, suffix) in enumerate(zip(
-                (process.stdout, process.stderr), buffers, (".stdout", ".stderr")))
+                streams, buffers, (".stdout", ".stderr"))) if stream is not None
         ]
         if input_text is not None:
             workers.append(threading.Thread(target=feed, daemon=True))
-        for worker in workers:
-            worker.start()
         timed_out = False
-        cleanup_s = 0.0
-
         try:
+            for worker in workers:
+                worker.start()
             while process.poll() is None or any(worker.is_alive() for worker in workers):
                 timed_out = timeout is not None and time.monotonic() - started >= timeout
-                if timed_out or capture_failed.is_set():
-                    cleanup_started = time.monotonic()
-                    terminate_child()
-                    process.wait(timeout=5)
-                    cleanup_deadline = time.monotonic() + 5
-                    for worker in workers:
-                        worker.join(timeout=max(0, cleanup_deadline - time.monotonic()))
-                    cleanup_s = time.monotonic() - cleanup_started
-                    if any(worker.is_alive() for worker in workers):
-                        raise RuntimeError("child stream cleanup did not complete")
+                if timed_out or capture_failed.is_set() or (scope is not None and scope.requested):
                     break
                 capture_failed.wait(0.02)
+        except KeyboardInterrupt:
+            if scope is None:
+                raise
+            scope.requested = True
         finally:
-            terminate_child()
-            if process.poll() is None:
-                process.wait(timeout=5)
+            cleanup_started = time.monotonic()
+            if scope is not None:
+                scope.timed_out |= timed_out
+            try:
+                terminate_child()
+                process.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                if scope is not None:
+                    scope.cleanup_error = str(exc)
+                raise RuntimeError(f"child process teardown failed: {exc}") from exc
+        cleanup_deadline = time.monotonic() + 2
+        for worker in workers:
+            worker.join(timeout=max(0, cleanup_deadline - time.monotonic()))
+        check_run_cancellation()
+        if any(worker.is_alive() for worker in workers):
+            raise RuntimeError("child stream cleanup did not complete")
         if capture_errors:
             raise RuntimeError("child diagnostic capture failed") from capture_errors[0]
+        cleanup_s = time.monotonic() - cleanup_started if timed_out else 0.0
         return ChildResult(
             tuple(argv), process.returncode,
             _text(bytes(buffers[0])), _text(bytes(buffers[1])), timed_out,

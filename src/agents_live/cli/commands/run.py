@@ -5,10 +5,12 @@ import argparse
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from ... import agent, paths, runtime
 from ...dispatch import Firing, dispatch
+from ...runtime.hosts.processes import cancellable_run
 from .. import resolve
 
 
@@ -69,7 +71,7 @@ def main(
             config = None
         if config is not None and args.timeout > (config.overall_timeout or config.timeout or 120):
             parser.error("run --timeout cannot raise the overall timeout")
-    result = dispatch(Firing(
+    firing = Firing(
         name,
         str(root),
         origin,
@@ -81,7 +83,18 @@ def main(
         no_retry=args.no_retry,
         no_content_logs=args.no_content_logs,
         correlation_id=args.correlation_id,
-    ))
+    )
+    with cancellable_run() as cancellation:
+        try:
+            result = dispatch(firing)
+        except KeyboardInterrupt:
+            cancellation.requested = True
+            result = agent.Outcome(False, "failed", category="cancelled", message="run cancelled")
+        if cancellation.requested and result.category != "cancelled":
+            result = replace(result, ok=False, status="failed", category="cancelled",
+                             message="run cancelled")
+    if cancellation.cleanup_error is not None and result.category == "cancelled":
+        result = replace(result, message=f"{result.message}; {cancellation.cleanup_error}")
     if os.environ.get("AGENTS_LIVE_JSON") == "1":
         payload = {
             "ok": result.ok,
@@ -102,6 +115,11 @@ def main(
             payload["correlation_id"] = args.correlation_id
         if result.result_status is not None:
             payload["result_status"] = result.result_status
+        if (cancellation.requested or cancellation.timed_out or cancellation.cleanup_error is not None
+                or result.category in {"timeout", "execution_budget_exhausted"}):
+            payload["descendants_stopped"] = cancellation.cleanup_error is None
+            if cancellation.cleanup_error is not None:
+                payload["teardown_error"] = cancellation.cleanup_error
         print(json.dumps(payload))
     elif not args.quiet:
         if result.ok and result.text:

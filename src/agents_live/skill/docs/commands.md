@@ -105,6 +105,20 @@ before dispatch claims budget or records a run. All steps, provider probes and
 retries share that budget.
 `--no-retry` disables both timeout and empty-completion retries for diagnostics.
 
+`agents-live status --json` advertises `capabilities.verified_descendant_cancellation`.
+One-shot runs verify that local provider, processor, and helper process trees
+have stopped before returning from a timeout or cancellation. In `run --json`,
+`descendants_stopped: true` confirms teardown (including when no child was
+running); `false` with `teardown_error` means exit could not be confirmed.
+A cancelled run exits nonzero with `category: "cancelled"`. A timeout during
+an attempt can be reported even if a later retry succeeds.
+
+Cancellation handles `SIGINT` and `SIGTERM` on POSIX and Ctrl+C and Ctrl+Break on
+Windows. Teardown can take a few seconds beyond the execution deadline. POSIX
+verification covers descendants in the launched process group, not programs
+that deliberately leave it. It does not cover remote work or uncatchable
+termination of the CLI itself.
+
 Use `--no-content-logs` to keep only operational metadata in Agents Live's
 durable logs for this invocation, including on failures and retries. The
 dispatch log, configured failure sink, and pipeline journal omit prompt,

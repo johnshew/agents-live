@@ -222,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
         payload: dict[str, object] = {
             "ok": True,
             "runtime": identity.details(__version__),
-            "capabilities": {"no_content_logs": True},
+            "capabilities": {"no_content_logs": True, "verified_descendant_cancellation": True},
             "host_settings": host_settings.to_dict(),
             "component_updates": component_updates,
             "agents": rows,
