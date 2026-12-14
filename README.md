@@ -201,7 +201,10 @@ backend installation leave a project local-only. Run
 before enabling transfers; `agents-live ownership status` reports the mode.
 
 Host Settings share the user XDG `agents-live/config.toml` with the repository
-registry. Use `agents-live config show`, `config set KEY VALUE`, or
+registry. If that file is unreadable or malformed, `init` skips enrollment
+and runtime setup, exits with an error, and omits the normal next steps.
+Fix `config.toml` directly and rerun `init`.
+Use `agents-live config show`, `config set KEY VALUE`, or
 `config reset KEY` (all support `--json`); `status` reports effective settings
 and `doctor` validates them. Self-update policy defaults to `auto`, provider
 CLI policy to `check`, and optional WSL keep-alive and dashboard auto-start/
