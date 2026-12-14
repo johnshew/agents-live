@@ -1,7 +1,7 @@
 ---
 title: Changelog
 description: Reverse-chronological log of significant Agents Live changes
-ms.date: 2026-11-26
+ms.date: 2026-12-14
 ms.topic: reference
 ---
 
@@ -10,6 +10,23 @@ changelog starts at the initial public release; earlier development
 history is retained in the source repository.
 
 ## Unreleased
+
+- fix: make `agents-live init` exit non-zero with repair guidance when shared `config.toml` is unreadable. ([#681](https://github.com/johnshew/agents-live/issues/681))
+  Init no longer prints the success next steps in this case.
+- fix: verify that one-shot `agents-live run` stops local descendant processes on timeout or external cancellation. ([#683](https://github.com/johnshew/agents-live/issues/683))
+  Windows uses Job Objects and POSIX uses process groups. `run --json` reports
+  the teardown outcome, and `status --json` reports whether verification is available.
+- fix: narrow the tools allowed by the Claude provider in write mode. ([#622](https://github.com/johnshew/agents-live/issues/622))
+- fix: detect unregistered started triggers in `doctor` and `status`. ([#656](https://github.com/johnshew/agents-live/issues/656))
+- fix: recognize POSIX watcher processes launched through Python. ([#671](https://github.com/johnshew/agents-live/issues/671))
+- fix: render clickable Markdown issue links in generated release notes. ([#646](https://github.com/johnshew/agents-live/issues/646))
+- feat: manage shared Host Settings from `agents-live config`, the dashboard, or first-run `init`. ([#668](https://github.com/johnshew/agents-live/issues/668))
+  Settings live in shared `config.toml`. Runtime and provider CLI updates apply
+  only while idle. The dashboard checks `Host` and `Origin` on its local loopback interface.
+- feat: use `agents-live run --no-content-logs` to keep prompts, result text, raw errors, and transcripts out of Agents Live's durable logs. ([#682](https://github.com/johnshew/agents-live/issues/682))
+  `run --json` confirms whether the mode was used, and `status --json` reports
+  support. Live output and provider-native logs are unchanged.
+- feat: optionally append JSONL failure notifications for failed runs with `[notifications].failure_sink`. ([#649](https://github.com/johnshew/agents-live/issues/649))
 
 ## 6.9.5 - 2026-11-27
 
