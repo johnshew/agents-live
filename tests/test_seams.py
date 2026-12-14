@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import signal
 import runpy
 import shutil
 import stat
@@ -3890,13 +3891,17 @@ class TestRuntimeProcessPolicy(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "the POSIX adapter owns PTY allocation")
     def test_child_runner_honors_pty(self) -> None:
-        result = LocalChildRunner().run_child(
-            [sys.executable, "-c",
-             "import sys; print('pty' if sys.stdout.isatty() else 'pipe')"],
-            use_pty=True,
-        )
-        self.assertEqual(0, result.returncode)
-        self.assertIn("pty", result.stdout)
+        from agents_live.runtime.hosts.processes import cancellable_run
+
+        for scope in (contextlib.nullcontext(), cancellable_run()):
+            with scope:
+                result = LocalChildRunner().run_child(
+                    [sys.executable, "-c",
+                     "import sys; print('pty' if sys.stdout.isatty() else 'pipe')"],
+                    use_pty=True,
+                )
+            self.assertEqual(0, result.returncode)
+            self.assertIn("pty", result.stdout)
 
     def test_child_capture_is_bounded_and_timeout_stops_descendants(self) -> None:
         from agents_live.runtime.hosts import system
@@ -5401,6 +5406,112 @@ class TestTranscriptAcceptance(TempRepository):
 
     def test_live_copilot_pipeline_postfailure_retains_transcript_and_proposal(self) -> None:
         self._check_live_copilot_postfailure("pipeline")
+
+
+class TestRunDescendantCancellation(TempRepository):
+    def _cli(self, *args):
+        executable = sys._base_executable if os.name == "nt" else sys.executable
+        return [executable, "-m", "agents_live.cli", "--repo", str(self.root),
+                "--json", *args]
+
+    def _env(self):
+        return os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)}
+
+    def _check_tree(self, step, cancellation=None):
+        from agents_live.runtime.hosts.processes import pid_exists
+
+        pids_file = self.root / "pids.json"
+        pids_file.unlink(missing_ok=True)
+        stage = self.skill(f"tree-{step}-{int(cancellation or 0)}", [
+            'agents-live.selector: "none"',
+            f'agents-live.{step}-processor: "tree.py"',
+        ])
+        grandchild = (
+            "import json, os, signal, sys, time\n"
+            "from pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "if hasattr(signal, 'SIGBREAK'):\n"
+            "    signal.signal(signal.SIGBREAK, signal.SIG_IGN)\n"
+            "p = Path(sys.argv[1])\n"
+            "tmp = p.with_suffix('.tmp')\n"
+            "tmp.write_text(json.dumps([int(sys.argv[2]), os.getpid()]))\n"
+            "tmp.replace(p)\n"
+            "time.sleep(30)\n"
+        )
+        (stage / "tree.py").write_text(
+            "import os, signal, subprocess, sys, time\n"
+            "if hasattr(signal, 'SIGBREAK'):\n"
+            "    signal.signal(signal.SIGBREAK, signal.SIG_IGN)\n"
+            f"subprocess.Popen([sys.executable, '-c', {grandchild!r}, "
+            f"{str(pids_file)!r}, str(os.getpid())], "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        windows_console = os.name == "nt" and cancellation is not None
+        command = self._cli("run", stage.name, "--timeout", "20" if cancellation else "4", "--no-retry")
+        cancel_file = self.root / "cancel"
+        if windows_console:
+            # Give the CLI its own console process group, even in headless CI.
+            launcher = """
+import os, signal, subprocess, sys, time
+from pathlib import Path
+with subprocess.Popen(sys.argv[2:], creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) as cli:
+    while cli.poll() is None and not Path(sys.argv[1]).exists():
+        time.sleep(0.02)
+    if cli.poll() is None:
+        os.kill(cli.pid, signal.CTRL_BREAK_EVENT)
+    raise SystemExit(cli.wait())
+"""
+            command = [sys._base_executable, "-c", launcher, str(cancel_file), *command]
+        with subprocess.Popen(
+            command,
+            env=self._env(), cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8",
+            creationflags=subprocess.CREATE_NEW_CONSOLE if windows_console else 0,
+        ) as process:
+            try:
+                deadline = time.monotonic() + 10
+                while not pids_file.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                if not pids_file.exists():
+                    self.fail(f"process tree never became ready: {process.communicate(timeout=10)}")
+                pids = json.loads(pids_file.read_text(encoding="utf-8"))
+                self.assertTrue(all(pid_exists(pid) for pid in pids), pids)
+                if windows_console:
+                    cancel_file.touch()
+                elif cancellation:
+                    process.send_signal(cancellation)
+                stdout, stderr = process.communicate(timeout=10)
+                self.assertEqual([False, False], [pid_exists(pid) for pid in pids], (stdout, stderr))
+                self.assertEqual(1, process.returncode, (stdout, stderr))
+                payload = json.loads(stdout)
+                self.assertEqual("cancelled" if cancellation else "timeout", payload["category"])
+                self.assertIs(payload["descendants_stopped"], True)
+            finally:
+                if pids_file.exists():
+                    for pid in json.loads(pids_file.read_text(encoding="utf-8")):
+                        if pid_exists(pid):
+                            with contextlib.suppress(ProcessLookupError):
+                                os.kill(pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+                if process.poll() is None:
+                    process.kill()
+
+    def test_timeout_stops_preprocessor_tree_before_return(self) -> None:
+        self._check_tree("pre")
+
+    def test_shutdown_stops_postprocessor_tree_before_return(self) -> None:
+        if os.name == "nt":
+            self._check_tree("post", signal.SIGBREAK)
+        else:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                with self.subTest(signal=sig):
+                    self._check_tree("post", sig)
+
+    def test_status_advertises_verification(self) -> None:
+        completed = subprocess.run(self._cli("status"), env=self._env(),
+                                   cwd=self.root, capture_output=True, check=True)
+        self.assertIs(json.loads(completed.stdout)["capabilities"]["verified_descendant_cancellation"], True)
 
 
 class TestNoContentRunLogs(TempRepository):

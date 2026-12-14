@@ -898,16 +898,16 @@ if _IS_WINDOWS:
         _kernel32.UnlockFileEx(_os_handle(lock_file), 0, 1, 0,
                                ctypes.byref(_overlapped()))
 
-    def is_alive(pid: int) -> bool:
+    def is_alive(pid: int, *, unknown: bool = False) -> bool:
         """Return whether *pid* names a process that has not exited."""
         handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
                                        False, pid)
         if not handle:
-            return False
+            return unknown and ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER
         try:
             code = wintypes.DWORD()
             if not _kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return False
+                return unknown
             return code.value == STILL_ACTIVE
         finally:
             _kernel32.CloseHandle(handle)
@@ -1304,9 +1304,47 @@ def process_parent_ids() -> dict[int, int]:
     return dict(pairs)
 
 
-def supervise_child(process: subprocess.Popen, *, allow_breakaway: bool = False) -> Callable[[], None]:
+def _stop_group_verified(process: subprocess.Popen) -> None:
+    group = process.pid
+
+    def send(sig: int) -> bool:
+        try:
+            os.killpg(group, sig)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def gone() -> bool:
+        if process.poll() is not None:
+            # On Linux the one-shot CLI adopts orphans in this group. Reap
+            # them so verification also works when PID 1 does not reap.
+            try:
+                while os.waitpid(-group, os.WNOHANG)[0]:
+                    pass
+            except ChildProcessError:
+                pass
+        return not send(0)
+
+    for sig, grace in ((signal.SIGTERM, 0.25), (signal.SIGKILL, 3.0)):
+        send(sig)
+        deadline = time.monotonic() + grace
+        while not gone():
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        else:
+            return
+    raise OSError("could not verify that the child process group stopped")
+
+
+def supervise_child(
+    process: subprocess.Popen, *, allow_breakaway: bool = False, verify: bool = False,
+) -> Callable[[], None]:
     """Own descendants until cleanup; Windows callers must launch suspended."""
     if not _IS_WINDOWS:
+        if verify:
+            return lambda: _stop_group_verified(process)
+
         def stop_group() -> None:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -1354,6 +1392,35 @@ def supervise_child(process: subprocess.Popen, *, allow_breakaway: bool = False)
             _kernel32.CloseHandle(job)
             job = None
 
+    def stop_job_verified() -> None:
+        class JobProcessList(ctypes.Structure):
+            _fields_ = [("assigned", wintypes.DWORD), ("listed", wintypes.DWORD),
+                        ("pids", ctypes.c_size_t * 1)]
+
+        terminate_job = _kernel32.TerminateJobObject
+        terminate_job.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        terminate_job.restype = wintypes.BOOL
+        query_job = _kernel32.QueryInformationJobObject
+        query_job.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                              wintypes.DWORD, ctypes.c_void_p]
+        query_job.restype = wintypes.BOOL
+        try:
+            if not terminate_job(job, 1):
+                raise ctypes.WinError(ctypes.get_last_error())
+            deadline = time.monotonic() + 3
+            members = JobProcessList()
+            while True:
+                if query_job(job, 3, ctypes.byref(members), ctypes.sizeof(members), None):
+                    if not members.assigned and not members.listed:
+                        return
+                elif (error := ctypes.get_last_error()) != 234:  # ERROR_MORE_DATA
+                    raise ctypes.WinError(error)
+                if time.monotonic() >= deadline:
+                    raise OSError("could not verify that the child Job Object emptied")
+                time.sleep(0.01)
+        finally:
+            close_job()
+
     try:
         limits = ExtendedLimits()
         # Only a watcher may hand off to a new independent observer. Ordinary
@@ -1396,7 +1463,7 @@ def supervise_child(process: subprocess.Popen, *, allow_breakaway: bool = False)
         process.kill()
         process.wait(timeout=5)
         raise
-    return close_job
+    return stop_job_verified if verify else close_job
 
 
 WAIT_FOR_ENVIRONMENT_S = 900

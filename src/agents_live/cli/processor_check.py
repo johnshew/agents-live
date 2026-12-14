@@ -4,10 +4,11 @@ from __future__ import annotations
 import ast
 import re
 import shlex
-import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..runtime.hosts.processes import LocalChildRunner
 from ..runtime.spawn import find_uv
 
 _PEP_723 = re.compile(
@@ -132,11 +133,17 @@ def _check_paths(
         match = _PEP_723.search(text)
         if match is not None:
             groups.setdefault(match.group(0), []).append(path)
+    runner = LocalChildRunner()
+    deadline = time.monotonic() + timeout
     for grouped in groups.values():
         path = grouped[0]
         relative = path.relative_to(root).as_posix()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            failures.append(f"{relative}: dependency resolution timed out")
+            break
         try:
-            completed = subprocess.run(
+            completed = runner.run_child(
                 [
                     *prefix,
                     "lock",
@@ -146,17 +153,15 @@ def _check_paths(
                     "--refresh",
                     "--no-cache",
                 ],
-                cwd=root,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
+                cwd=str(root),
+                timeout=remaining,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except OSError as exc:
             failures.append(f"{relative}: {exc}")
             continue
+        if completed.timed_out:
+            failures.append(f"{relative}: dependency resolution timed out")
+            break
         if completed.returncode:
             message = completed.stderr.strip().splitlines()
             detail = message[-1] if message else f"uv exited {completed.returncode}"
