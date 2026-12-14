@@ -60,11 +60,8 @@ def pipeline_runtime(
     agent_log: Path | None,
     seed_puts: list[tuple[str, object]] | None = None,
     run_id: str | None = None,
-    *,
-    no_content_logs: bool = False,
 ) -> Generator[PipelineSession, None, None]:
-    mcp = PipelineMcp(agent_log=agent_log, run_id=run_id,
-                      no_content_logs=no_content_logs)
+    mcp = PipelineMcp(agent_log=agent_log, run_id=run_id)
     try:
         mcp.start()
         if seed_puts:

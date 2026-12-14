@@ -23,10 +23,6 @@ history is retained in the source repository.
 - feat: manage shared Host Settings from `agents-live config`, the dashboard, or first-run `init`. ([#668](https://github.com/johnshew/agents-live/issues/668))
   Settings live in shared `config.toml`. Runtime and provider CLI updates apply
   only while idle. The dashboard checks `Host` and `Origin` on its local loopback interface.
-- feat: use `agents-live run --no-content-logs` to keep prompts, result text, raw errors, and transcripts out of Agents Live's durable logs. ([#682](https://github.com/johnshew/agents-live/issues/682))
-  `run --json` confirms whether the mode was used, and `status --json` reports
-  support. Live output and provider-native logs are unchanged.
-- feat: optionally append JSONL failure notifications for failed runs with `[notifications].failure_sink`. ([#649](https://github.com/johnshew/agents-live/issues/649))
 
 ## 6.9.5 - 2026-11-27
 

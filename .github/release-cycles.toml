@@ -5,10 +5,10 @@ default_cycle = "6.9.6"
 [cycles."6.9.6"]
 branch = "main"
 next_rc = "6.9.6rc2"
-recommendation = "6.9.6rc1 is prepared, tagged as rc/6.9.6rc1, and accepted in isolated evaluation. Await developer direction for live-host activation or stable publication. Changed source must use 6.9.6rc2."
+recommendation = "Hold 6.9.6rc1: it was not installed on a live host or published to PyPI. With #649 and #682 reverted from main, prepare 6.9.6rc2 from main for operational evaluation."
 
 [cycles."6.9.6".issues]
-delivered = [622, 649, 656, 668, 671, 681, 682, 683]
+delivered = [622, 656, 668, 671, 681, 683]
 
 [cycles."6.9.6".history."6.9.6rc1"]
 status = "prepared"

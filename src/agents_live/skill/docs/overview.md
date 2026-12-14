@@ -141,12 +141,6 @@ Only immutable records made from primitive values cross a seam. Host behavior
 lives behind POSIX and Windows adapters; provider quirks live behind Claude,
 Copilot, Codex, and deterministic fake-provider plugins.
 
-Use `agents-live run NAME --no-content-logs` to retain operational metadata
-without recording run content in Agents Live logs. `status --json` advertises
-the capability and `run --json` confirms the selected mode. This does not
-change the caller's live output or control what providers and tools save on
-their own. See the [run command reference](commands.md#run).
-
 One-shot `run` verifies that its local process trees have stopped on timeout or
 cancellation. `run --json` reports the result as `descendants_stopped`.
 
@@ -255,14 +249,6 @@ and processor output after 30 days by default. Set `retention_days` to a
 positive integer in `.agents-live.toml` (or `[tool.agents-live]`) to change the
 repository policy. Rotated records remain available through `agents-live logs`
 until their retention boundary.
-
-To receive push-style notifications when a dispatched run fails, set
-`[notifications]` with `failure_sink = "path/to/failures.jsonl"` in
-`.agents-live.toml` (or `[tool.agents-live.notifications]` in
-`pyproject.toml`). Relative paths resolve against the repository root. Each
-failed run appends one compact JSONL line without secrets or full prompts, and
-sink write errors never interrupt dispatch completion. See
-[diagnostics](diagnostics.md#failure-notifications).
 
 On native Windows, install a provider CLI through WinGet, then run the verified
 PowerShell bootstrap:

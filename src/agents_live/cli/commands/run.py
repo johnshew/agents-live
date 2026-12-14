@@ -28,8 +28,6 @@ def main(
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--timeout", type=_positive_timeout)
     parser.add_argument("--no-retry", action="store_true")
-    parser.add_argument("--no-content-logs", action="store_true")
-    parser.add_argument("--correlation-id")
     args = parser.parse_args(argv)
     try:
         changed = tuple(json.loads(args.changed_files)) if args.changed_files else ()
@@ -81,8 +79,6 @@ def main(
         options=options,
         timeout=args.timeout,
         no_retry=args.no_retry,
-        no_content_logs=args.no_content_logs,
-        correlation_id=args.correlation_id,
     )
     with cancellable_run() as cancellation:
         try:
@@ -108,11 +104,8 @@ def main(
             "transcript": result.transcript,
             "usage": dict(result.usage),
             "run_id": result.run_id,
-            "no_content_logs": args.no_content_logs,
             "repository": str(root),
         }
-        if args.correlation_id is not None:
-            payload["correlation_id"] = args.correlation_id
         if result.result_status is not None:
             payload["result_status"] = result.result_status
         if (cancellation.requested or cancellation.timed_out or cancellation.cleanup_error is not None

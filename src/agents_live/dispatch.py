@@ -14,9 +14,8 @@ from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from . import agent, obs, paths, runtime, state
+from . import agent, obs, runtime, state
 from .agent import Outcome, RawOutput, Request, Step, StepContext
-from .obs.events import append as append_event
 from .runtime import ChildRunner, handoff, parse_schedule
 from .runtime.budget import claim as claim_budget
 from .runtime.hosts import system as hostruntime
@@ -27,20 +26,9 @@ from .obs import timing
 _LOCK_MAX_AGE_SECONDS = 24 * 60 * 60
 # A log line, not the artifact: enough to diagnose, not enough to bloat.
 _RECORDED_MAX_CHARS = 4096
-# Concise single-line failure summary written to an optional failure sink.
-_SINK_SUMMARY_MAX_CHARS = 500
 # Where run-scoped provider configuration lives for the length of a run.
 PROVIDER_DIRECTORY = "provider"
 _CLOCK_ACTIVATION_WAIT_SECONDS = 60.0
-_SAFE_ERROR_CATEGORIES = frozenset({
-    "agent_error", "agent_invalid", "agent_output_invalid", "authentication_failed", "cancelled",
-    "cli_argument_rejected", "cli_crash", "cli_version_unsupported",
-    "completion_output_limit", "diagnostic_output_limit", "empty_output",
-    "execution_budget_exhausted", "invocation_input_overflow",
-    "output_parse_error", "output_schema_rejected", "post_processor_crash",
-    "pre_processor_crash", "provider_turn_failed", "resource_unavailable",
-    "runtime_activation_timeout", "runtime_outdated", "state_unavailable", "timeout",
-})
 
 
 @dataclass(frozen=True)
@@ -55,8 +43,6 @@ class Firing:
     options: tuple[tuple[str, str | bool], ...] = ()
     timeout: int | None = None
     no_retry: bool = False
-    no_content_logs: bool = False
-    correlation_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.origin not in {"clock", "boot", "watch", "manual"}:
@@ -76,8 +62,7 @@ def dispatch(
     instant = (now or datetime.now()).astimezone()
     accounting = _Accounting(
         firing.agent_id, uuid.uuid4().hex,
-        budget_now=now.timestamp() if now is not None else None,
-        no_content_logs=firing.no_content_logs)
+        budget_now=now.timestamp() if now is not None else None)
     if firing.origin == "clock":
         accounting.planned_at = instant.replace(second=0, microsecond=0)
         accounting.planned_source = "arrival-minute"
@@ -87,7 +72,7 @@ def dispatch(
             attributes=(("planned_at", accounting.planned_at.isoformat()),
                         ("arrival_at", instant.isoformat()),
                         ("planned_source", "arrival-minute")),
-        ), no_content_logs=firing.no_content_logs)
+        ))
     with timing.context("dispatch", run_id=accounting.run_id, agent=firing.agent_id,
                         repository=firing.root, origin=firing.origin):
         try:
@@ -108,30 +93,21 @@ def dispatch(
         else "disabled" if not accounting.transcript_enabled
         else "missing"
     )
-    duration_s = time.monotonic() - started
-    resolved_root = Path(firing.root).resolve()
-    obs.record(_event_path(resolved_root, accounting.identifier), obs.create(
+    obs.record(_event_path(Path(firing.root).resolve(), accounting.identifier), obs.create(
         "firing" if result.status == "skipped" and not accounting.durations else "run",
         result.status,
         repository=firing.root, agent=accounting.identifier,
         run_id=result.run_id, origin=firing.origin,
-        category=_logged_category(firing, result),
-        message="" if firing.no_content_logs else _recorded(result),
-        transcript=result.transcript, exit_code=result.exit_code, usage=result.usage,
+        category=result.category, message=_recorded(result),
+        transcript=result.transcript, usage=result.usage,
         attributes=(
             *_firing_attributes(firing),
-            ("duration_s", duration_s),
+            ("duration_s", time.monotonic() - started),
             ("pre_duration_s", accounting.durations.get(Step.PRE)),
             ("agent_duration_s", accounting.durations.get(Step.AGENT)),
             ("post_duration_s", accounting.durations.get(Step.POST)),
             ("attempt", len(accounting.attempts)),
-            ("attempts", [
-                {key: attempt[key] for key in (
-                    "attempt", "status", "category", "exit_code", "probe_s",
-                    "timeout_s", "duration_s", "cleanup_s", "parse_s",
-                ) if key in attempt}
-                for attempt in accounting.attempts
-            ] if firing.no_content_logs else accounting.attempts),
+            ("attempts", accounting.attempts),
             ("completion_reason", accounting.completion_reason if result.ok else None),
             ("processor_record", accounting.processor_record),
             ("model_called", model_called),
@@ -146,15 +122,7 @@ def dispatch(
                              "launched" if accounting.actual_start_at else "failed")
              if firing.origin == "clock" else None),
         ),
-    ), no_content_logs=firing.no_content_logs)
-    if not result.ok:
-        _notify_failure_sink(
-            resolved_root,
-            agent_id=accounting.identifier,
-            firing=firing,
-            result=result,
-            duration_s=duration_s,
-        )
+    ))
     return result
 
 
@@ -163,7 +131,6 @@ class _Accounting:
     identifier: str
     run_id: str
     budget_now: float | None = None
-    no_content_logs: bool = False
     gate_wait_s: float | None = None
     planned_at: datetime | None = None
     actual_start_at: datetime | None = None
@@ -238,7 +205,7 @@ def _dispatch(
                     isinstance(firing.timeout, bool) or firing.timeout <= 0
                     or firing.timeout > (config.overall_timeout or config.timeout or 120)):
                 raise ValueError("run --timeout must be positive and cannot raise the overall timeout")
-            accounting.transcript_enabled = config.transcript and not firing.no_content_logs
+            accounting.transcript_enabled = config.transcript
             if firing.origin == "clock":
                 schedules = tuple(parse_schedule(item) for item in config.schedules)
                 if not any(schedule.matches(instant) for schedule in schedules):
@@ -312,9 +279,10 @@ def _pipeline(spec, firing: Firing, runner: ChildRunner, run_id: str, accounting
         if overflow is not None:
             return _failure(
                 run_id, "invocation_input_overflow", overflow)
-    with _run_scratch(spec, run_id, firing.no_content_logs) as scratch:
+    scratch = _scratch(spec, run_id)
+    try:
         with _resource(
-            spec, shape.needs_mcp, run_id, scratch, no_content_logs=firing.no_content_logs
+            spec, shape.needs_mcp, run_id, scratch
         ) as (resource_env, session):
             resource_env = (*resource_env, ("AGENTS_LIVE_DEADLINE", absolute_deadline))
             if session is not None:
@@ -359,7 +327,6 @@ def _pipeline(spec, firing: Firing, runner: ChildRunner, run_id: str, accounting
                 if not results[Step.PRE].ok or results[Step.PRE].skip:
                     if results[Step.PRE].ok:
                         accounting.completion_reason = "preprocessor_skip"
-                    if results[Step.PRE].ok and not firing.no_content_logs:
                         completed = results[Step.PRE]
                         record_path = scratch / "pre-completion.jsonl"
                         obs.record(record_path, obs.create(
@@ -404,7 +371,7 @@ def _pipeline(spec, firing: Firing, runner: ChildRunner, run_id: str, accounting
                             result = execute(Step.AGENT, launch, attempt)
                     finally:
                         close_attempt()
-                    if accounting.transcript_enabled and result.transcript:
+                    if result.transcript and config.transcript:
                         transcript = Path(result.transcript)
                         envelope = json.loads(transcript.read_text(encoding="utf-8"))
                         published = snapshot()
@@ -470,7 +437,7 @@ def _pipeline(spec, firing: Firing, runner: ChildRunner, run_id: str, accounting
                                  if model_result is not None and not model_result.ok and config.post_on_failure
                                  else launch.timeout)
                 model_result = results.get(Step.AGENT)
-                if accounting.transcript_enabled and model_result and model_result.transcript:
+                if config.transcript and model_result and model_result.transcript:
                     transcript = Path(model_result.transcript)
                     envelope = json.loads(transcript.read_text(encoding="utf-8"))
                     envelope["postprocessor_input"] = launch.input_text
@@ -483,20 +450,8 @@ def _pipeline(spec, firing: Firing, runner: ChildRunner, run_id: str, accounting
                     _write_json(transcript, envelope)
                 results[Step.POST] = execute(Step.POST, launch)
             return finish(published)
-
-
-@contextlib.contextmanager
-def _run_scratch(spec, run_id: str, no_content_logs: bool):
-    if no_content_logs:
-        # Processor control and output files are still needed to complete the run.
-        with tempfile.TemporaryDirectory(prefix="agents-live-run-") as directory:
-            yield Path(directory)
-    else:
-        scratch = _scratch(spec, run_id)
-        try:
-            yield scratch
-        finally:
-            _discard_if_empty(scratch)
+    finally:
+        _discard_if_empty(scratch)
 
 
 def _scratch(spec, run_id: str) -> Path:
@@ -571,11 +526,6 @@ def _run_child(
     environment.update(launch.env)
     environment.pop("AGENTS_LIVE_CAPTURE_PREFIX", None)
     environment.pop("AGENTS_LIVE_CAPTURE_COMPLETION", None)
-    no_content_logs = accounting is not None and accounting.no_content_logs
-    if no_content_logs:
-        for key in ("AGENTS_LIVE_LOG_FILE", "AGENTS_LIVE_LOG"):
-            if key in environment:
-                environment[key] = os.devnull
     if step is Step.AGENT and launch.provider == "claude":
         environment["AGENTS_LIVE_CAPTURE_COMPLETION"] = "1"
     timeout = launch.timeout
@@ -622,9 +572,8 @@ def _run_child(
             "probe_s": probe_s, "timeout_s": timeout,
         }
     capture_prefix = None
-    write_transcript = (not no_content_logs and step is Step.AGENT
-                        and spec.execution is not None and spec.execution.transcript)
-    if write_transcript and scratch is not None:
+    if (step is Step.AGENT and spec.execution is not None
+            and spec.execution.transcript and scratch is not None):
         capture_prefix = str(scratch / f"attempt-{attempt}")
         environment["AGENTS_LIVE_CAPTURE_PREFIX"] = capture_prefix
         pending = runtime.ChildResult(launch.argv, 0, "", "")
@@ -659,8 +608,6 @@ def _run_child(
         if attempt_record is not None:
             attempt_record["duration_s"] = time.monotonic() - started
     parse_started = time.monotonic() if attempt_record is not None else 0.0
-    if no_content_logs and attempt_record is not None:
-        attempt_record["exit_code"] = raw.returncode
     interpreted = agent.interpret(
         spec,
         step,
@@ -669,14 +616,10 @@ def _run_child(
               raw.completion_stdout, raw.completion_limited),
         _signals(spec, step, scratch),
     )
-    if no_content_logs:
-        interpreted = replace(interpreted, transcript=None)
     if attempt_record is not None:
         attempt_record.update(
             status="success" if interpreted.ok else "failed",
-            category=(_safe_category(interpreted.category) if no_content_logs
-                      else interpreted.category),
-            usage=interpreted.usage,
+            category=interpreted.category, usage=interpreted.usage,
             transcript=interpreted.transcript,
             cleanup_s=raw.cleanup_s,
             parse_s=time.monotonic() - parse_started,
@@ -704,7 +647,11 @@ def _run_child(
                 interpreted,
                 message=f"{interpreted.message}\n{diagnosis}",
             )
-    if write_transcript:
+    if (
+        step is Step.AGENT
+        and spec.execution is not None
+        and spec.execution.transcript
+    ):
         persistence_started = time.monotonic()
         transcript = _write_transcript(
             spec, run_id, attempt, launch, raw, interpreted.transcript)
@@ -825,87 +772,6 @@ def _recorded(result: Outcome) -> str:
     return joined[:_RECORDED_MAX_CHARS] + "... (truncated)"
 
 
-def _failure_summary(result: Outcome) -> str:
-    """Concise single-line failure summary without model output or prompts."""
-    raw = " ".join(result.message.split())
-    if not raw:
-        raw = result.category or result.status
-    if len(raw) <= _SINK_SUMMARY_MAX_CHARS:
-        return raw
-    return raw[:_SINK_SUMMARY_MAX_CHARS - 3] + "..."
-
-
-def _safe_category(category: str | None) -> str | None:
-    if category is None:
-        return None
-    # A provider plugin can supply a category derived from its output.
-    return category if isinstance(category, str) and category in _SAFE_ERROR_CATEGORIES else "agent_error"
-
-
-def _logged_category(firing: Firing, result: Outcome) -> str | None:
-    return _safe_category(result.category) if firing.no_content_logs else result.category
-
-
-def _correlation(firing: Firing) -> tuple[tuple[str, str], ...]:
-    fields = []
-    if firing.correlation_id is not None:
-        fields.append(("correlation_id", firing.correlation_id))
-    if firing.no_content_logs and firing.subscription_key:
-        fields.append(("subscription_key", firing.subscription_key))
-    return tuple(fields)
-
-
-def _notify_failure_sink(
-    root: Path,
-    *,
-    agent_id: str,
-    firing: Firing,
-    result: Outcome,
-    duration_s: float,
-) -> None:
-    """Append one compact JSONL failure record to the configured sink, if any.
-
-    Sink configuration and I/O errors are logged locally and never affect
-    dispatch completion.
-    """
-    try:
-        sink = paths.failure_sink(root)
-        if sink is None:
-            return
-        record = {
-            "ts": datetime.now(timezone.utc).isoformat(),
-            "repo": firing.root,
-            "agent": agent_id,
-            "run_id": result.run_id,
-            "trigger": firing.origin,
-            "status": result.status,
-            "category": _logged_category(firing, result),
-            "exit_code": result.exit_code,
-            "duration_s": round(duration_s, 3),
-            **dict(_correlation(firing)),
-        }
-        if firing.no_content_logs:
-            record["no_content_logs"] = True
-        else:
-            record["summary"] = _failure_summary(result)
-        sink.parent.mkdir(parents=True, exist_ok=True)
-        payload = (
-            json.dumps(record, sort_keys=True, separators=(",", ":"),
-                       ensure_ascii=False)
-            + "\n"
-        ).encode("utf-8")
-        append_event(sink, payload)
-    except Exception as exc:
-        with contextlib.suppress(Exception):
-            obs.record(_event_path(root, agent_id), obs.create(
-                "failure-sink", "failed",
-                repository=firing.root, agent=agent_id,
-                run_id=result.run_id or "", origin=firing.origin,
-                category="notification_sink_error",
-                message="" if firing.no_content_logs else f"failed to write failure sink: {exc}",
-            ), no_content_logs=firing.no_content_logs)
-
-
 def _skip(run_id: str, reason: str) -> Outcome:
     return Outcome(True, "skipped", message=reason, run_id=run_id)
 
@@ -920,18 +786,18 @@ def _failure(
 
 
 def _firing_attributes(firing: Firing) -> tuple[tuple[str, object], ...]:
-    attributes: list[tuple[str, object]] = list(_correlation(firing))
-    if firing.no_content_logs:
-        attributes.append(("no_content_logs", True))
-    if firing.origin == "watch":
-        attributes.append(("matched_path_count", len(firing.changed_files)))
-        if firing.debounce_ms is not None:
-            attributes.append(("watch_debounce_ms", firing.debounce_ms))
+    if firing.origin != "watch":
+        return ()
+    attributes: list[tuple[str, object]] = [
+        ("matched_path_count", len(firing.changed_files)),
+    ]
+    if firing.debounce_ms is not None:
+        attributes.append(("watch_debounce_ms", firing.debounce_ms))
     return tuple(attributes)
 
 
 @contextlib.contextmanager
-def _resource(spec, needed: bool, run_id: str, scratch: Path, *, no_content_logs: bool = False):
+def _resource(spec, needed: bool, run_id: str, scratch: Path):
     """Everything one run needs on disk or on a port, and its cleanup.
 
     The pipeline server comes up first so a provider can describe how it
@@ -956,7 +822,6 @@ def _resource(spec, needed: bool, run_id: str, scratch: Path, *, no_content_logs
                 log,
                 seed_puts=list(spec.pipeline_puts),
                 run_id=run_id,
-                no_content_logs=no_content_logs,
             ))
             environment.update(pipeline_session)
             endpoint = pipeline_session.endpoint
