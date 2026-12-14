@@ -119,7 +119,7 @@ def check() -> str:
             # Yesterday's second anchor exercises the next daily cycle immediately.
             registration_anchor = anchor if index == 0 else anchor - timedelta(days=1)
             boundary.text = task_scheduler._wall_clock(registration_anchor)
-            if task_scheduler.boundary_form(ET.tostring(task, encoding="unicode")) != task_scheduler.UTC:
+            if not boundary.text.endswith("Z"):
                 raise task_scheduler.TaskError("native clock renderer did not produce an explicit UTC boundary")
             identities.append(task_scheduler.registered_trigger_identity(
                 ET.tostring(task, encoding="unicode")))

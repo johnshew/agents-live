@@ -43,8 +43,8 @@ minute wakes. Repetition ends at the last intended occurrence, because Windows
 includes the duration endpoint; a full-day window would overlap the next day's
 anchor. The anchor is today's local midnight plus the run's first
 scheduled minute, converted to UTC and written with an explicit `Z` suffix.
-Task Scheduler can normalize that suffix to `+00:00` on export; readback treats
-both as the same UTC instant.
+Task Scheduler can export that boundary with a numeric UTC offset, including a
+nonzero local offset. Readback accepts it if it represents the same instant.
 Task Scheduler accepts at most 48 triggers per task. An unusually complex
 minute/hour expression that exceeds this limit is rejected with its schedule
 and required trigger count before replacing any existing task. Simplify the

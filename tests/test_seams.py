@@ -9458,6 +9458,48 @@ class TestDashboardRepositorySurface(TempRepository):
 
 
 class TestWindowsTaskScheduling(unittest.TestCase):
+    def test_subscription_readback_requires_the_written_boundary_instant(self) -> None:
+        from agents_live.runtime.hosts.windows import WindowsTriggerStore
+
+        zone = timezone(timedelta(hours=-5))
+        subscription = Subscription.create(
+            scope="repo:C:/work/example", target="agent:sample",
+            kind="schedule", trigger="0 0 * * *")
+        rendered = WindowsHost().render(subscription)
+        document = ""
+
+        def create(args):
+            nonlocal document
+            self.assertEqual("/Create", args[0])
+            document = Path(args[args.index("/XML") + 1]).read_text(encoding="utf-16")
+            return 0, "", ""
+
+        def read_definition(_path):
+            return document.replace("2026-12-14T05:00:00Z</StartBoundary>",
+                                    f"{boundary}</StartBoundary>")
+
+        for boundary, error in (
+            ("2026-12-14T05:00:00Z", None),
+            ("2026-12-14T00:00:00-05:00", None),
+            ("2026-12-14T10:30:00+05:30", None),
+            ("2026-12-14T05:30:00+05:30", "firing differently"),
+            ("2026-12-15T00:00:00-05:00", "different start boundary"),
+            ("2026-12-14T00:00:00", "explicit UTC offset"),
+        ):
+            with (
+                self.subTest(boundary=boundary),
+                mock.patch.object(task_scheduler, "_local_now",
+                                  return_value=datetime(2026, 12, 14, 12, tzinfo=zone)),
+                mock.patch.object(task_scheduler, "_run", side_effect=create),
+                mock.patch.object(task_scheduler, "current_user_id", return_value="user"),
+                mock.patch.object(task_scheduler, "read_definition", side_effect=read_definition),
+            ):
+                if error is None:
+                    WindowsTriggerStore().install(rendered)
+                else:
+                    with self.assertRaisesRegex(task_scheduler.TaskError, error):
+                        WindowsTriggerStore().install(rendered)
+
     @unittest.skipUnless(sys.platform == "win32", "native Windows clock")
     def test_native_clock_launches_without_daily_overlap(self) -> None:
         from agents_live.runtime.hosts.clock_readiness import check

@@ -11,6 +11,7 @@ import os
 import tempfile
 import time
 from collections.abc import Sequence
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 
@@ -71,6 +72,11 @@ class WindowsTriggerStore:
             raise wintasks.TaskError(
                 f"{path} was registered but reads back firing differently than "
                 f"{data['schedule']}: {drift or 'trigger form changed'}")
+        # The recurring signature ignores the anchor's date and seconds.
+        written = sorted(map(datetime.fromisoformat, wintasks.registered_boundaries(document)))
+        readback = sorted(map(datetime.fromisoformat, wintasks.registered_boundaries(registered)))
+        if readback != written:
+            raise wintasks.TaskError(f"{path} was registered but reads back with a different start boundary")
 
     def registered_definition(self, key: str) -> str | None:
         """The task definition held for subscription *key*, or None."""
