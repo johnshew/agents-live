@@ -77,10 +77,14 @@ def create(
     )
 
 
-def record(path: Path, event: Event) -> None:
+def record(path: Path, event: Event, *, no_content_logs: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    fields = asdict(event)
+    if no_content_logs:
+        for field in ("message", "transcript", "usage"):
+            del fields[field]
     payload = (
-        json.dumps(asdict(event), sort_keys=True, separators=(",", ":"))
+        json.dumps(fields, sort_keys=True, separators=(",", ":"))
         + "\n").encode("utf-8")
     append(path, payload)
 

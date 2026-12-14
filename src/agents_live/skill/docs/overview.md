@@ -141,6 +141,12 @@ Only immutable records made from primitive values cross a seam. Host behavior
 lives behind POSIX and Windows adapters; provider quirks live behind Claude,
 Copilot, Codex, and deterministic fake-provider plugins.
 
+Use `agents-live run NAME --no-content-logs` to retain operational metadata
+without recording run content in Agents Live logs. `status --json` advertises
+the capability and `run --json` confirms the selected mode. This does not
+change the caller's live output or control what providers and tools save on
+their own. See the [run command reference](commands.md#run).
+
 Run diagnostics retain lock acquire waits and hold times, planned versus actual
 clock launch times, and the producing runtime version and generation.
 Use `agents-live logs --sql` for max/p95 timings and the `clock_fires` view for
