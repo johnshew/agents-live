@@ -4,8 +4,8 @@ default_cycle = "6.9.6"
 
 [cycles."6.9.6"]
 branch = "main"
-next_rc = "6.9.6rc4"
-recommendation = "6.9.6rc3 passed all 7 preparation gates and isolated acceptance (accepted=true, operational=true), but live Windows activation on host-bce24f2e uncovered #696 (WinError 32 when detached watchers inherit install_generation.py's temp cwd). The host remains on 6.9.6rc2. #696 is now fixed on main (PR #697). Prepare 6.9.6rc4 next for acceptance and host activation; PyPI publication remains held for explicit developer approval."
+next_rc = "6.9.6rc5"
+recommendation = "6.9.6rc4 passed all cold-path preparation gates, isolated acceptance (accepted=true, operational=true), and live Windows host activation on host-bce24f2e (verifying #691, #692, and #696 live, doctor --all-repos green, and two consecutive on-time 5-minute maintenance launches plus clock and watcher runs). 6.9.6rc4 is ready for developer review; PyPI publication remains held for explicit developer approval."
 
 [cycles."6.9.6".issues]
 delivered = [622, 656, 668, 671, 681, 683, 691, 692, 696]
@@ -39,6 +39,16 @@ source_commit = "4056a38805f97a4cec296a368abda3ac6e6332e6"
 wheel_sha256 = "b675f1727da66fac0396754f65b3ed49488e43f02286dd3b33d59dfbcf7b2691"
 sdist_sha256 = "87faf716f3a96743b1541b3c669aeccc291f98909c86cb8ee7b3c0639c056e75"
 evidence = "Prepared from main and tagged on 2026-12-15 as rc/6.9.6rc3 (tag object 07d85b59c99aa6db6425d8e41a5aff91a7041f42) with #691 and #692 fixes. All 7 cold-path source and packaged gates passed. Isolated hello-world acceptance passed through copilot (accepted=true, operational=true, run_id=7aac9290be724c1895f0735005ca1ebe, list_cost_usd=0.0487308). Live Windows activation on host-bce24f2e uncovered #696 (WinError 32 in install_generation.py TemporaryDirectory cleanup when detached watchers inherit the temp cwd); host remained on 6.9.6rc2 and 6.9.6rc3 was not rolled out or published. Fix for #696 landed in PR #697; advance to 6.9.6rc4."
+
+[cycles."6.9.6".history."6.9.6rc4"]
+status = "prepared"
+kind = "numbered-rc"
+artifact_version = "6.9.6rc4"
+commit = "403018c240a546dcfe87ba66413dd7b408132296"
+source_commit = "7bf70597c2096bb373bda64df01bfc88a120a6c8"
+wheel_sha256 = "556dc3d9b98edf66f4c4d8bd9c95331d6bb1d05687aeeb7ddc952d3cc671fa9e"
+sdist_sha256 = "6b05c54eb1564a9a20534ea51dcd0efcba6c8331790c39aa5eeda5039f887d9a"
+evidence = "Prepared from main and tagged on 2026-12-15 as rc/6.9.6rc4 (tag object bc7788196c288cea9e7cea64690e0cac17fc7b06) with #691, #692, and #696 fixes. All cold-path source and packaged gates passed (1056.5s). Isolated hello-world acceptance passed through copilot (accepted=true, operational=true, run_id=19232bf70e6f4b43a9e890941e22595b, list_cost_usd=0.045891). Activated cleanly on Windows host-bce24f2e via agents-live upgrade --from retained wheel with zero WinError 32 (#696 verified live). Post-activation doctor --all-repos exited 0 (ok=true, component updates advisory per #691, 11 schedule triggers registered for local UTC offset per #692), note-index watcher running cleanly under 6.9.6rc4, and two consecutive 5-minute maintenance launches (11:30 and 11:35 EST, LastTaskResult=0) plus clock agent and watcher runs observed on schedule. PyPI publication remains held for explicit developer approval."
 
 [cycles."6.9.2"]
 branch = "release/6.9.2"
