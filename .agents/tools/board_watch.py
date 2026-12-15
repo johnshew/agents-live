@@ -6,7 +6,7 @@
 
 Usage:
   python .agents/tools/board_watch.py
-      [--repo johnshew/life] [--issue 419] [--gh-user johnshew]
+      [--repo johnshew/life] [--issue 426] [--gh-user johnshew]
       [--state .local/board-watch-state.json]
       [--ignore-prefix "[cos"]... [--role NAME]... [--only-to NAME]...
       [--interval 60] [--max-seconds 3600] [--once] [--seed-id N]
@@ -77,7 +77,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_REPO = "johnshew/life"
-DEFAULT_ISSUE = 419
+DEFAULT_ISSUE = 426
 DEFAULT_GH_USER = "johnshew"
 DEFAULT_STATE = ROOT / ".local" / "board-watch-state.json"
 DEFAULT_IGNORE_PREFIXES: tuple[str, ...] = ()
@@ -405,6 +405,56 @@ def create_ssl_context() -> ssl.SSLContext:
 
 
 def resolve_gh_token(gh_user: str) -> str:
+    if gh_user:
+        env = os.environ.copy()
+        for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+            env.pop(key, None)
+        options = dict(
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        try:
+            proc = subprocess.run(
+                ["gh", "auth", "token", "--hostname", "github.com", "--user", gh_user],
+                env=env,
+                **options,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise RuntimeError("Stored GitHub credential lookup failed") from None
+        if proc.returncode == 0 and proc.stdout.strip():
+            candidate = proc.stdout.strip()
+        elif (
+            proc.returncode == 1
+            and not proc.stdout.strip()
+            and proc.stderr.strip() == f"no oauth token found for github.com account {gh_user}"
+        ):
+            candidate = (
+                os.environ.get("GH_TOKEN", "").strip()
+                or os.environ.get("GITHUB_TOKEN", "").strip()
+            )
+            if not candidate:
+                raise RuntimeError("Stored GitHub credential absent and GH_TOKEN/GITHUB_TOKEN missing")
+        else:
+            raise RuntimeError("Stored GitHub credential lookup failed or was ambiguous")
+        verification_env = {**env, "GH_TOKEN": candidate, "GITHUB_TOKEN": candidate}
+        try:
+            verified = subprocess.run(
+                ["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"],
+                env=verification_env,
+                **options,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise RuntimeError("GitHub candidate token verification failed") from None
+        if verified.returncode != 0:
+            raise RuntimeError("GitHub candidate token verification failed")
+        if verified.stdout.strip() != gh_user:
+            raise RuntimeError("GitHub candidate token owner does not exactly match expected account")
+        return candidate
+
     env_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if env_token:
         return env_token.strip()
@@ -916,16 +966,19 @@ def build_child_prompts(
     )
     # create_session has no effort parameter; child-session effort stays at default.
     # Omit worktree because create_session rejects worktree when workspace is omitted.
+    from delegation_models import load_policy
+
+    model = load_policy()["copilot"]["watcher"]["models"][0]
     return {
         "primary": {
             "relationship": "currentSession",
-            "model": "gpt-6-luna",
+            "model": model,
             "title": "Board watcher primary",
             "prompt": primary_prompt,
         },
         "watchdog": {
             "relationship": "currentSession",
-            "model": "gpt-6-luna",
+            "model": model,
             "title": "Board watcher watchdog",
             "prompt": watchdog_prompt,
         },
@@ -938,7 +991,7 @@ def build_child_prompts(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Deterministic conditional-GET watcher for johnshew/life#419."
+        description="Deterministic conditional-GET watcher for johnshew/life#426."
     )
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--issue", type=int, default=DEFAULT_ISSUE)
@@ -1045,15 +1098,19 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
             return 2
-        payloads = build_child_prompts(
-            state_path=args.state,
-            session_tag=sessions[0],
-            parent_uri=args.parent,
-            repo=args.repo,
-            issue=args.issue,
-            gh_user=args.gh_user,
-            only_to=tuple(args.only_to or ()),
-        )
+        try:
+            payloads = build_child_prompts(
+                state_path=args.state,
+                session_tag=sessions[0],
+                parent_uri=args.parent,
+                repo=args.repo,
+                issue=args.issue,
+                gh_user=args.gh_user,
+                only_to=tuple(args.only_to or ()),
+            )
+        except (ImportError, OSError, ValueError) as exc:
+            print(f"ERROR board_watch: cannot generate child prompts: {exc}", file=sys.stderr)
+            return 2
         print(json.dumps(payloads, indent=2), flush=True)
         return 0
     if args.check_liveness:

@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Four-level content hierarchy, three-tier instruction loading, public/exported privacy layers, update classification, precedence, and drift guards.
-ms.date: 2026-12-12
+ms.date: 2026-12-15
 ---
 # Three-tier instruction management
 
@@ -178,8 +178,9 @@ Do not require contributors to have private coordination tooling or access.
 Keep this file to **at most 10 lines**, containing only hard
 non-negotiables that must hold in every repo:
 
-- Never call `ask_user` or blocking dialog tools; present numbered, lettered
-  options (`1A` / `1B`) in chat and end the turn instead.
+- Never call `ask_user` or blocking dialog tools; present sequentially
+  numbered, lettered options across the session (`1A` / `1B`, then `2A` / `2B`
+  — never reset to `1` or reuse a number) in chat and end the turn instead.
 - Read `.local/AGENTS.md` first if present.
 - For coordinator sessions in repos without vendored `.agents/`, read the
   machine's single local `agent-standards` clone, using the overlay's path.

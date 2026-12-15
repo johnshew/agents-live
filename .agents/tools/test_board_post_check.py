@@ -332,14 +332,14 @@ class BoardPostCheckTests(unittest.TestCase):
         post = "[cos @ copilot | host-6710b81e] ANNOUNCE cos-12 (TO: ALL): hi\n"
         violations = check_live_duplicate(
             post,
-            "johnshew/life#419",
+            "johnshew/life#426",
             fetcher=lambda _ref: {"cos-12", "coach-17"},
         )
         self.assertTrue(any("cos-12" in v for v in violations))
         self.assertEqual(
             check_live_duplicate(
                 "[cos @ copilot | host-6710b81e] ASK cos-14 (TO: ALL): hi\n",
-                "johnshew/life#419",
+                "johnshew/life#426",
                 fetcher=lambda _ref: {"cos-12", "coach-17"},
             ),
             [],
@@ -430,15 +430,15 @@ class BoardPostCheckTests(unittest.TestCase):
     def test_highest_role_label_on_issue(self) -> None:
         labels = {"cos-3", "cos-12", "cos-9", "coach-25", "cos-work-99"}
         self.assertEqual(
-            highest_role_label_on_issue("cos", "johnshew/life#419", fetcher=lambda _ref: labels),
+            highest_role_label_on_issue("cos", "johnshew/life#426", fetcher=lambda _ref: labels),
             12,
         )
         self.assertEqual(
-            highest_role_label_on_issue("coach", "johnshew/life#419", fetcher=lambda _ref: labels),
+            highest_role_label_on_issue("coach", "johnshew/life#426", fetcher=lambda _ref: labels),
             25,
         )
         self.assertEqual(
-            highest_role_label_on_issue("life", "johnshew/life#419", fetcher=lambda _ref: labels),
+            highest_role_label_on_issue("life", "johnshew/life#426", fetcher=lambda _ref: labels),
             0,
         )
 
@@ -605,7 +605,7 @@ class BoardPostCheckTests(unittest.TestCase):
                             "--seq-file",
                             str(seq_path),
                             "--check-issue",
-                            "johnshew/life#419",
+                            "johnshew/life#426",
                         ]
                     )
             self.assertEqual(rc, 2)
@@ -635,7 +635,7 @@ class AccountIsolationTests(unittest.TestCase):
             mock.patch.object(board_post_check.subprocess, "run", side_effect=run),
         ):
             self.assertEqual(
-                fetch_issue_labels("johnshew/life#419", gh_user="johnshew"),
+                fetch_issue_labels("johnshew/life#426", gh_user="johnshew"),
                 {"cos-6"},
             )
             self.assertNotIn("GH_TOKEN", os.environ)
@@ -660,7 +660,7 @@ class AccountIsolationTests(unittest.TestCase):
             ) as run,
         ):
             self.assertEqual(
-                fetch_issue_labels("johnshew/life#419", gh_user="johnshew"),
+                fetch_issue_labels("johnshew/life#426", gh_user="johnshew"),
                 {"cos-6"},
             )
             self.assertEqual(os.environ["GH_TOKEN"], "explicit-test-token")

@@ -16,6 +16,165 @@ from pathlib import Path
 from unittest import mock
 
 import board_watch as bw
+from delegation_models import load_policy
+
+
+class TokenResolutionTests(unittest.TestCase):
+    def result(self, code: int = 0, out: str = "", err: str = "") -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess([], code, out, err)
+
+    def absent(self) -> subprocess.CompletedProcess:
+        return self.result(1, err="no oauth token found for github.com account expected-owner\n")
+
+    def test_stored_credential_preferred_and_actual_candidate_verified(self) -> None:
+        with (
+            mock.patch.dict(os.environ, {
+                "GH_TOKEN": "stale-token", "GITHUB_TOKEN": "fallback-token",
+                "GH_ENTERPRISE_TOKEN": "enterprise-token", "GH_HOST": "other.example",
+            }, clear=True),
+            mock.patch.object(bw.subprocess, "run", side_effect=[
+                self.result(out="stored-token\n"), self.result(out="expected-owner\n"),
+            ]) as run,
+        ):
+            self.assertEqual(bw.resolve_gh_token("expected-owner"), "stored-token")
+            lookup, verify = run.call_args_list
+            self.assertEqual(lookup.args[0], [
+                "gh", "auth", "token", "--hostname", "github.com", "--user", "expected-owner",
+            ])
+            self.assertNotIn("GH_TOKEN", lookup.kwargs["env"])
+            self.assertNotIn("GITHUB_TOKEN", lookup.kwargs["env"])
+            self.assertEqual(verify.args[0], [
+                "gh", "api", "--hostname", "github.com", "user", "--jq", ".login",
+            ])
+            self.assertEqual(verify.kwargs["env"]["GH_TOKEN"], "stored-token")
+            self.assertEqual(verify.kwargs["env"]["GITHUB_TOKEN"], "stored-token")
+            self.assertNotIn("GH_ENTERPRISE_TOKEN", verify.kwargs["env"])
+            self.assertEqual(os.environ["GH_TOKEN"], "stale-token")
+
+    def test_token_only_fallback_after_confirmed_absence(self) -> None:
+        for env in (
+            {"GH_TOKEN": "fallback-token"},
+            {"GITHUB_TOKEN": "fallback-token"},
+            {"GH_TOKEN": " ", "GITHUB_TOKEN": "fallback-token"},
+        ):
+            with (
+                self.subTest(env=env),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(bw.subprocess, "run", side_effect=[
+                    self.absent(), self.result(out="expected-owner\n"),
+                ]) as run,
+            ):
+                self.assertEqual(bw.resolve_gh_token("expected-owner"), "fallback-token")
+                self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "fallback-token")
+                self.assertEqual(run.call_args.kwargs["env"]["GITHUB_TOKEN"], "fallback-token")
+                self.assertNotIn("GH_TOKEN", run.call_args_list[0].kwargs["env"])
+                self.assertNotIn("GITHUB_TOKEN", run.call_args_list[0].kwargs["env"])
+
+    def test_both_tokens_prefer_gh_token_without_lower_precedence_rescue(self) -> None:
+        for verification, lower_token in (
+            (self.result(out="expected-owner\n"), "wrong-lower-token"),
+            (self.result(out="wrong-owner\n"), "correct-lower-token"),
+            (self.result(1, err="invalid-token"), "correct-lower-token"),
+            (subprocess.TimeoutExpired("gh", 15), "correct-lower-token"),
+        ):
+            with (
+                self.subTest(verification=type(verification).__name__, lower_token=lower_token),
+                mock.patch.dict(os.environ, {
+                    "GH_TOKEN": "selected-token", "GITHUB_TOKEN": lower_token,
+                }, clear=True),
+                mock.patch.object(bw.subprocess, "run", side_effect=[
+                    self.absent(), verification,
+                    self.result(out="expected-owner\n"),
+                ]) as run,
+            ):
+                if isinstance(verification, subprocess.CompletedProcess) and (
+                    verification.returncode == 0 and verification.stdout == "expected-owner\n"
+                ):
+                    self.assertEqual(bw.resolve_gh_token("expected-owner"), "selected-token")
+                else:
+                    with self.assertRaises(RuntimeError):
+                        bw.resolve_gh_token("expected-owner")
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "selected-token")
+                self.assertEqual(run.call_args.kwargs["env"]["GITHUB_TOKEN"], "selected-token")
+
+    def test_wrong_or_nonexact_owner_rejected_without_secret_output(self) -> None:
+        cases = (
+            (lookup, login)
+            for lookup in (self.absent(), self.result(out="stored-token"))
+            for login in ("wrong-owner", "Expected-owner", "", "expected-owner\nwrong-owner")
+        )
+        for lookup, login in cases:
+            with (
+                self.subTest(login=login),
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "secret-token"}, clear=True),
+                mock.patch.object(bw.subprocess, "run", side_effect=[
+                    lookup, self.result(out=login),
+                ]),
+                self.assertRaisesRegex(RuntimeError, "exactly match") as raised,
+            ):
+                bw.resolve_gh_token("expected-owner")
+            self.assertNotIn("secret-token", str(raised.exception))
+
+    def test_absent_or_blank_tokens_rejected(self) -> None:
+        for env in ({}, {"GITHUB_TOKEN": " "}, {"GH_TOKEN": " "},
+                    {"GH_TOKEN": " ", "GITHUB_TOKEN": " "}):
+            with (
+                self.subTest(env=env),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(bw.subprocess, "run", return_value=self.absent()) as run,
+                self.assertRaisesRegex(RuntimeError, "GH_TOKEN/GITHUB_TOKEN missing"),
+            ):
+                bw.resolve_gh_token("expected-owner")
+            self.assertEqual(run.call_count, 1)
+
+    def test_lookup_errors_never_fall_back(self) -> None:
+        for failure in (
+            self.result(1, err="network error secret-token"),
+            self.result(0),
+            self.result(1, out="secret-token", err=self.absent().stderr),
+            self.result(2, err=self.absent().stderr),
+            self.result(1, err=self.absent().stderr + "extra diagnostic"),
+            OSError("secret-token"),
+            subprocess.TimeoutExpired("gh", 15, stderr="secret-token"),
+        ):
+            with (
+                self.subTest(failure=type(failure).__name__),
+                mock.patch.dict(os.environ, {
+                    "GH_TOKEN": "secret-token", "GITHUB_TOKEN": "lower-token",
+                }, clear=True),
+                mock.patch.object(bw.subprocess, "run", side_effect=[failure]) as run,
+                self.assertRaisesRegex(RuntimeError, "lookup failed") as raised,
+            ):
+                bw.resolve_gh_token("expected-owner")
+            self.assertEqual(run.call_count, 1)
+            self.assertNotIn("secret-token", str(raised.exception))
+
+    def test_verification_errors_never_return_candidate(self) -> None:
+        for lookup in (self.absent(), self.result(out="stored-token")):
+            for failure in (
+                self.result(1, err="network error secret-token"),
+                OSError("secret-token"),
+                subprocess.TimeoutExpired("gh", 15, stderr="secret-token"),
+            ):
+                with (
+                    self.subTest(stored=lookup.returncode == 0, failure=type(failure).__name__),
+                    mock.patch.dict(os.environ, {"GITHUB_TOKEN": "secret-token"}, clear=True),
+                    mock.patch.object(bw.subprocess, "run", side_effect=[lookup, failure]),
+                    self.assertRaisesRegex(RuntimeError, "verification failed") as raised,
+                ):
+                    bw.resolve_gh_token("expected-owner")
+                self.assertNotIn("secret-token", str(raised.exception))
+
+    def test_unspecified_account_environment_policy_unchanged(self) -> None:
+        with (
+            mock.patch.dict(os.environ, {
+                "GH_TOKEN": "legacy-token", "GITHUB_TOKEN": "fallback-token",
+            }, clear=True),
+            mock.patch.object(bw.subprocess, "run") as run,
+        ):
+            self.assertEqual(bw.resolve_gh_token(""), "legacy-token")
+            run.assert_not_called()
 
 
 class TLSContextTests(unittest.TestCase):
@@ -570,7 +729,7 @@ class BoardWatchTests(unittest.TestCase):
 
             rc = bw.run_watcher(
                 repo="johnshew/life",
-                issue=419,
+                issue=426,
                 state_path=state_path,
                 ignore_prefixes=bw.DEFAULT_IGNORE_PREFIXES,
                 interval=60,
@@ -604,7 +763,7 @@ class BoardWatchTests(unittest.TestCase):
 
             rc = bw.run_watcher(
                 repo="johnshew/life",
-                issue=419,
+                issue=426,
                 state_path=state_path,
                 ignore_prefixes=bw.DEFAULT_IGNORE_PREFIXES,
                 interval=60,
@@ -644,7 +803,7 @@ class BoardWatchTests(unittest.TestCase):
 
             rc = bw.run_watcher(
                 repo="johnshew/life",
-                issue=419,
+                issue=426,
                 state_path=state_path,
                 ignore_prefixes=bw.build_ignore_prefixes(None, ["cos-coord"]),
                 interval=60,
@@ -686,7 +845,7 @@ class BoardWatchTests(unittest.TestCase):
 
             rc = bw.run_watcher(
                 repo="johnshew/life",
-                issue=419,
+                issue=426,
                 state_path=state_path,
                 ignore_prefixes=bw.DEFAULT_IGNORE_PREFIXES,
                 interval=60,
@@ -721,7 +880,7 @@ class BoardWatchTests(unittest.TestCase):
             with bw.exclusive_file_lock(lock_path):
                 rc = bw.run_watcher(
                     repo="johnshew/life",
-                    issue=419,
+                    issue=426,
                     state_path=state_path,
                     ignore_prefixes=bw.DEFAULT_IGNORE_PREFIXES,
                     interval=60,
@@ -757,7 +916,7 @@ class BoardWatchTests(unittest.TestCase):
 
             rc = bw.run_watcher(
                 repo="johnshew/life",
-                issue=419,
+                issue=426,
                 state_path=state_path,
                 ignore_prefixes=bw.DEFAULT_IGNORE_PREFIXES,
                 interval=15,
@@ -771,16 +930,20 @@ class BoardWatchTests(unittest.TestCase):
                 out=out,
             )
             self.assertEqual(rc, 2)
-            self.assertIn("ERROR board_watch johnshew/life#419: GitHub HTTP 502", out.getvalue())
+            self.assertIn("ERROR board_watch johnshew/life#426: GitHub HTTP 502", out.getvalue())
             saved = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["last_comment_id"], 13)
+
+    def test_default_issue_is_426(self) -> None:
+        self.assertEqual(bw.DEFAULT_ISSUE, 426)
+        self.assertEqual(bw.parse_args([]).issue, 426)
 
 
 def _poll(state_path: Path, comments: list[dict], *, etag: str = '"e"', **kw) -> tuple[int, str]:
     out = io.StringIO()
     rc = bw.run_watcher(
         repo="johnshew/life",
-        issue=419,
+        issue=426,
         state_path=state_path,
         ignore_prefixes=kw.pop("ignore_prefixes", bw.DEFAULT_IGNORE_PREFIXES),
         interval=60,
@@ -819,7 +982,7 @@ class EditAndFilterTests(unittest.TestCase):
                         rc, out = _poll(path, comments)
                     self.assertEqual(rc, 2)
                     self.assertEqual(
-                        out.splitlines()[-1], "ERROR board_watch johnshew/life#419: OSError",
+                        out.splitlines()[-1], "ERROR board_watch johnshew/life#426: OSError",
                     )
                     self.assertNotIn(str(path), out)
                     self.assertNotIn("private-marker", out)
@@ -1353,7 +1516,7 @@ class EditAndFilterTests(unittest.TestCase):
 
         for key in ("primary", "watchdog"):
             self.assertEqual(payload[key]["relationship"], "currentSession")
-            self.assertEqual(payload[key]["model"], "gpt-6-luna")
+            self.assertEqual(payload[key]["model"], load_policy()["copilot"]["watcher"]["models"][0])
             self.assertNotIn("worktree", payload[key])
             self.assertIn(parent_uri, payload[key]["prompt"])
 

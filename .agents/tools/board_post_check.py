@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed content-free linter for johnshew/life#419 collaboration-board posts.
+"""Fail-closed content-free linter for johnshew/life#426 collaboration-board posts.
 
 Checks a draft post before publication so local paths, email addresses,
 credentials/tokens, long quoted source text (>40 chars), or oversized bullet
@@ -428,7 +428,7 @@ def highest_role_label_on_issue(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Fail-closed content-free & duplicate-label linter for #419 board posts."
+        description="Fail-closed content-free & duplicate-label linter for #426 board posts."
     )
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--file", type=Path, help="Path to draft Markdown file.")
