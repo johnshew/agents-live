@@ -792,6 +792,59 @@ class TestComponentUpdates(TempRepository):
             self.assertFalse(result["npmrc"])
             self.assertFalse(Path(result["cwd"]).exists())
 
+    def test_install_generation_maintain_survives_live_detached_child(self):
+        """Generation maintenance uses a stable cwd so live watchers never trigger WinError 32 (#696)."""
+        marker = self.root / "detached-child.json"
+        generation = deploy.generation.Generation(
+            "9.9.6", self.root / "versions" / "9.9.6", validated=True)
+        child_script = (
+            "import json, os, time\n"
+            "from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text("
+            "json.dumps({'pid': os.getpid(), 'cwd': os.getcwd()}), encoding='utf-8')\n"
+            "time.sleep(30)\n"
+        )
+        maintain_script = (
+            "import sys\n"
+            "from agents_live.runtime.hosts import system\n"
+            f"system.spawn_detached([sys.executable, '-c', {child_script!r}])\n"
+        )
+        real_run = install_generation._run
+        recorded_cwds: list[Path | str | None] = []
+
+        def fake_maintain_run(command, *, step, capture=False, cwd=None):
+            self.assertEqual(
+                ["internal", "maintain", "--skip-updates"], command[1:])
+            recorded_cwds.append(cwd)
+            return real_run(
+                [sys.executable, "-c", maintain_script],
+                step=step,
+                capture=capture,
+                cwd=cwd,
+            )
+
+        pid = None
+        try:
+            with (
+                tempfile.TemporaryDirectory(prefix="agents-live-caller-") as caller_dir,
+                contextlib.chdir(caller_dir),
+                mock.patch.dict(os.environ, {"PYTHONPATH": str(REPOSITORY / "src")}),
+                mock.patch.object(install_generation, "_run", side_effect=fake_maintain_run),
+            ):
+                install_generation._maintain(generation)
+            self.assertEqual([Path.home()], recorded_cwds)
+            deadline = time.monotonic() + 10.0
+            while not marker.is_file() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(marker.is_file(), "detached child did not report its cwd")
+            info = json.loads(marker.read_text(encoding="utf-8"))
+            pid = info["pid"]
+            self.assertTrue(hostruntime.is_alive(pid))
+            self.assertEqual(Path.home().resolve(), Path(info["cwd"]).resolve())
+        finally:
+            if pid is not None and hostruntime.is_alive(pid):
+                hostruntime.terminate(pid, grace_s=0.1)
+
     def test_dry_run_refreshes_cache_without_installing_and_says_so(self):
         command = importlib.import_module("agents_live.cli.main")
         with mock.patch.object(self.updates, "_runtime_latest", return_value="2.0.0"), \
@@ -3540,6 +3593,87 @@ class TestWatcherExitEvidence(TempRepository):
                     self.assertEqual(request, watcher._read(session / "request.json"))
                     from agents_live.runtime.hosts import processes
                     self.assertIsNone(processes._watcher_name(command[1:]))
+
+    def test_watcher_spawn_and_convergence_use_stable_cwd_not_ephemeral_caller_cwd(self):
+        """Detached watch-observe and watch-loop never inherit an ephemeral caller cwd (#696)."""
+        from agents_live.runtime import convergence, watcher
+
+        subscription = Subscription.create(
+            scope=f"repo:{self.root}", target="agent:sample", kind="watch", trigger="src/**")
+        rendered = PosixHost().render(subscription)
+        spawn_calls: list[dict] = []
+
+        class RecordingSupervisor(MemoryHost().supervisor.__class__):
+            def spawn_detached(self, argv, *, role, key="", fingerprint="", cwd=None, **kwargs):
+                spawn_calls.append({"argv": tuple(argv), "role": role, "key": key, "cwd": cwd})
+                return super().spawn_detached(
+                    argv, role=role, key=key, fingerprint=fingerprint, cwd=cwd, **kwargs)
+
+        host = MemoryHost()
+        host.supervisor = RecordingSupervisor()
+        prepared = convergence.plan((subscription,), installed=(), watchers=(), _host=host)
+        result = convergence.commit(prepared, prepare=False)
+        self.assertFalse(result.failed)
+        self.assertEqual(1, len(spawn_calls))
+        self.assertEqual(str(self.root), spawn_calls[0]["cwd"])
+
+        # When cwd is omitted, watcher.spawn resolves the repo root from argv metadata
+        # for both observer and child, and falls back to Path.home() when no repo exists.
+        for argv, expected_cwd in (
+            (list(rendered.watcher_argv), str(self.root)),
+            ([sys.executable, "-c", "pass"], str(Path.home())),
+        ):
+            with self.subTest(argv=argv):
+                observer_cwds: list[object] = []
+
+                def fake_spawn(command, **kwargs):
+                    session = Path(command[-1])
+                    observer_cwds.append(kwargs.get("cwd"))
+                    watcher._write(session / "child.json", {"pid": 99, "created_at": 100.0})
+                    return mock.Mock()
+
+                with mock.patch.object(hostruntime, "spawn_detached", side_effect=fake_spawn):
+                    watcher.spawn(argv, cwd=None, key=subscription.key)
+                self.assertEqual([expected_cwd], observer_cwds)
+
+        # End-to-end: spawning a live watcher from an ephemeral TemporaryDirectory
+        # must allow TemporaryDirectory.__exit__ to delete the directory without WinError 32.
+        marker = self.root / "watcher-cwd.txt"
+        child_code = (
+            "import os, time\n"
+            "from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text(os.getcwd(), encoding='utf-8')\n"
+            "time.sleep(30)\n"
+        )
+        child = None
+        session = None
+        try:
+            with (
+                allow_native_runtime(),
+                mock.patch.dict(os.environ, {"PYTHONPATH": str(REPOSITORY / "src")}),
+                tempfile.TemporaryDirectory(prefix="agents-live-ephemeral-") as ephemeral,
+            ):
+                with contextlib.chdir(ephemeral):
+                    child = watcher.spawn(
+                        [sys.executable, "-c", child_code],
+                        cwd=None,
+                        key="stable-cwd-test",
+                    )
+                identity = watcher._read(watcher._home() / "pids" / f"{child.pid}.json")
+                session = Path(identity["session"])
+                self._wait(lambda: marker.is_file())
+            self.assertFalse(Path(ephemeral).exists())
+            self.assertEqual(
+                Path.home().resolve(),
+                Path(marker.read_text(encoding="utf-8")).resolve(),
+            )
+        finally:
+            if child is not None and hostruntime.is_alive(child.pid):
+                hostruntime.terminate(child.pid, grace_s=0.1)
+            if session is not None:
+                self._wait(lambda: (session / "exit.json").is_file())
+            if child is not None:
+                self._wait(lambda: not (watcher._home() / "pids" / f"{child.pid}.json").exists())
 
     @unittest.skipUnless(os.name == "nt", "native Windows job ownership")
     def test_replacement_outlives_retiring_watcher_job_and_keeps_exit_receipt(self):
