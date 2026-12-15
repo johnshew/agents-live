@@ -33,6 +33,8 @@ HARNESS_RUNBOOK_FILES: tuple[str, ...] = (
 )
 FILE_COMPANION_FILES: dict[str, tuple[str, ...]] = {
     "common/core-principles.md": ("common/messaging.md",),
+    "tools/board_watch.py": ("tools/delegation_models.py",),
+    "tools/delegation_models.py": ("common/delegation-models.json",),
     "tools/rotate_claude.py": ("tools/rotation_bootstrap_claude.txt",),
 }
 AGENTS_MD_LINE_BUDGET = 150
@@ -194,7 +196,11 @@ def check_local_hashes(repo_root: Path, manifest: dict) -> list[str]:
         file_local = files[file_key].get("local_path")
         file_parent = Path(file_local).parent if file_local else Path(".agents") / Path(file_key).parent
         for companion_key in companions:
-            expected_local = (file_parent / Path(companion_key).name).as_posix()
+            companion = Path(companion_key)
+            parent = file_parent
+            if companion.parent != Path(file_key).parent:
+                parent = file_parent.parent / companion.parent
+            expected_local = (parent / companion.name).as_posix()
             companion_meta = files.get(companion_key)
             if (
                 not companion_meta
@@ -206,7 +212,7 @@ def check_local_hashes(repo_root: Path, manifest: dict) -> list[str]:
                 )
                 continue
             actual_local = Path(companion_meta["local_path"])
-            if actual_local.parent != file_parent or actual_local.name != Path(companion_key).name:
+            if actual_local.as_posix() != expected_local:
                 drifted.append(
                     f"MISPLACED {companion_meta['local_path']} "
                     f"(expected {expected_local} alongside {file_key})"

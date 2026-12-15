@@ -105,8 +105,8 @@ dated-instance convention `<role>-<YYYYMMDD>`).
 - **Launch announcement line:** On launch or handoff, post one line naming
   the coordinator, host, UTC launch time, and short-form
   `harness / model / effort / size` (for example,
-  `copilot / gemini-4-neon / med / default` or
-  `claude / claude-fable-5-2 / med / default`):
+  `copilot / <model> / med / default` or
+  `claude / <model> / med / default`):
   `<role> coordinator on host-<8hex>, launched <YYYY-MM-DD HH:MM> UTC (<harness> / <model> / <effort> / <size>)`
   (append `master` or the agreed lane once settled; include seconds
   `<YYYY-MM-DD HH:MM:SS> UTC` if two launch in the same minute on one
@@ -157,10 +157,10 @@ dated-instance convention `<role>-<YYYYMMDD>`).
 
 - **Keep `STATE` present and current in the same step.** Every active posting
   role, including every coordinator role, must maintain one canonical
-  `STATE` comment on `#419`, linked from the issue body for direct lookup.
+  `STATE` comment on `#426`, linked from the issue body for direct lookup.
   Coordinators sharing a role share that comment; the master remains its
   sole editor. Audits and heartbeats must flag active roles posting on
-  `#419` without any `STATE`, not merely compare ages of existing comments.
+  `#426` without any `STATE`, not merely compare ages of existing comments.
   In the same step as any status-changing post, update `STATE` with the
   current status, last label,
   active sessions and lanes, watcher health, open asks/blockers, and next
@@ -288,6 +288,28 @@ dated-instance convention `<role>-<YYYYMMDD>`).
 3. **Close in place:** Asker marks the `ASK` closed in place when answered
    or withdrawn.
 
+### Record before send (convenience)
+
+Before issuing a consequential steering message to a worker or starting
+a release follow-up, first record the pending obligation on the board or
+owning issue or PR:
+
+- **Target:** the role, PR, or release identifier.
+- **Due time (UTC):** when the action is overdue if unconfirmed. On an
+  issue or PR, use a fixed `Deadline: YYYY-MM-DDTHH:MMZ` body line.
+- **Done condition:** the externally observable result that closes it,
+  such as a new commit, a review on the current head, a passing smoke
+  check, or an explicit confirmation for a UI-only step.
+
+After recording it, make the interruptible send or UI action. Close the
+obligation once the result or receipt is confirmed. On an issue or PR,
+removing or postponing the deadline line does not clear a recorded
+deadline; close the tracked item to stop its expiry alerts.
+
+This is a convenience, not a guarantee without cooperation: an agent can
+skip the record. Once recorded, the obligation survives interrupted
+turns and an independent sweep can still surface it.
+
 ## 5. Shared-file pre-edit notice
 
 - Before editing a file shared with another coordinator (for example, shared
@@ -320,6 +342,25 @@ dated-instance convention `<role>-<YYYYMMDD>`).
 
   If identity is uncertain, verify `gh api user --jq .login` returns
   `johnshew` before proceeding. Never print the token or persist it in files.
+- **Copilot CLI Linux token-only containers:** A container may have only
+  `GH_TOKEN` or `GITHUB_TOKEN`, with no stored `gh` credential. For an explicit
+  expected account (`board_watch.py --gh-user johnshew`), `resolve_gh_token` first
+  looks up that account's stored credential with inherited token overrides
+  removed. Only the exact `gh` diagnostic confirming that account's stored
+  credential is absent permits an environment-token fallback. Prefer nonempty
+  `GH_TOKEN` over `GITHUB_TOKEN`, matching native `gh` precedence; never try
+  the lower-precedence token to rescue a selected candidate's failure.
+  The actual candidate is verified via
+  `gh api user` on `github.com`, with only that candidate bound as both
+  `GH_TOKEN` and `GITHUB_TOKEN` in the verification subprocess. The login
+  must exactly match the expected account. Wrong owner, ambiguous lookup,
+  missing token, and lookup or network/verification failures stop explicitly;
+  never bypass verification, print secrets, or switch global `gh auth`
+  state. Other harnesses and commands retain their existing auth policies.
+  For direct `gh` reads/writes in this container, use the same resolver to
+  bind the verified candidate in that process (not the stored-only snippets
+  above); never silently reuse a different inherited token. See the
+  [Copilot CLI container runbook](harness-copilot.md#linux-token-only-containers).
 - **No unfiltered pagination during coordinator turns:** Always query
   `repos/<owner>/<repo>/issues/<issue>/comments?since=<ISO-UTC>&per_page=100`
   for the receiving board, using a concrete UTC timestamp or that board's
@@ -345,7 +386,7 @@ executive board:
 
 | Tier | Board | Scope |
 | --- | --- | --- |
-| Executive | `johnshew/life#419` | Cross-org coordination (`cos`, `coach`, cross-repo blockers, fleet health check-ins, and the role/board registry) |
+| Executive | `johnshew/life#426` | Cross-org coordination (`cos`, `coach`, cross-repo blockers, fleet health check-ins, and the role/board registry) |
 | Standards | `johnshew/agent-standards#29` | Common Pack evolution, shared tooling changes, and multi-board protocol discussions |
 | Project | Per-repo board (e.g., `johnshew/contrac#88`) | Project-local `CLAIM`/`RELEASE`, slice reviews, and build/release chatter |
 
@@ -359,14 +400,14 @@ executive board:
   do not reuse the source board's reservation.
 - **Routing rules:**
   - Keep project-local work (`CLAIM`/`RELEASE`, slice reviews, local
-    build/release updates) on the project board rather than `#419`.
+    build/release updates) on the project board rather than `#426`.
   - Name explicit `TO:` roles on cross-repo or standards `ASK`s rather than
     relying on bare `TO: ALL` when specific coordinators need to answer.
   - Cross-post time-sensitive cross-repo or standards `ASK`s to
-    `johnshew/life#419` until multi-board watching is standard across the
+    `johnshew/life#426` until multi-board watching is standard across the
     fleet.
 - **Watcher standard:** Run one child watcher per board (passing
-  `--only-to <role>` on `johnshew/life#419` so executive traffic stays scoped
+  `--only-to <role>` on `johnshew/life#426` so executive traffic stays scoped
   to your role; `cos` and `coach` remain unfiltered per the section 1
   mistyped-addressee safety net) with a separate `--state` file per board.
   Native multi-board configuration in `board_watch.py` is a future option

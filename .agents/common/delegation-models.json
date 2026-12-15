@@ -1,0 +1,26 @@
+{
+  "copilot": {
+    "implementation": {"models": ["gpt-6.2-sol"], "no_fallback": "Keep routine work on the validated implementation model."},
+    "complex_implementation": {"models": ["gpt-6.3-astra"], "no_fallback": "Use the high-rigor coding tier for complex concurrency, state-machine, or protocol slices rather than downgrading."},
+    "standard_review": {"models": ["gemini-4-neon", "gpt-6.2-sol"]},
+    "strict_review": {"models": ["gpt-6.3-astra"], "no_fallback": "Do not lower the strict review bar under capacity pressure."},
+    "focused_check": {"models": ["gpt-6.2-sol"], "no_fallback": "Keep verification on the validated implementation model."},
+    "lookup": {"models": ["gpt-6-luna"], "no_fallback": "Defer trivial reads rather than spending a higher tier."},
+    "watcher": {"models": ["gpt-6-luna"], "no_fallback": "Preserve the cost ceiling for recurring polling."},
+    "ux_design": {"models": ["claude-opus-5.5"], "no_fallback": "Wait for the designated design model rather than lowering the design bar."},
+    "hard_reasoning": {"models": ["gpt-6.3-astra"], "no_fallback": "Wait for the designated reasoning model for hard problems."},
+    "plan_critique": {"models": ["gpt-6.3-astra"], "no_fallback": "Do not lower the independent critique bar."}
+  },
+  "claude-code": {
+    "implementation": {"models": ["sonnet"], "no_fallback": "Keep routine work at the mid-tier cost and quality balance."},
+    "complex_implementation": {"models": ["opus"], "no_fallback": "Do not downgrade the complex-implementation tier."},
+    "standard_review": {"models": ["sonnet"], "no_fallback": "Do not downgrade review quality or spend the strict-review tier on routine reviews."},
+    "strict_review": {"models": ["opus"], "no_fallback": "Do not substitute a lower tier for strict review."},
+    "focused_check": {"models": ["sonnet"], "no_fallback": "Keep focused checks at the mid-tier cost and quality balance."},
+    "lookup": {"models": ["haiku"], "no_fallback": "Defer trivial reads rather than spending a higher tier."},
+    "watcher": {"models": ["haiku"], "no_fallback": "Preserve the cost ceiling for recurring polling."},
+    "ux_design": {"models": ["opus"], "no_fallback": "Do not downgrade the design tier."},
+    "hard_reasoning": {"models": ["opus"], "no_fallback": "Do not downgrade the reasoning tier for hard problems."},
+    "plan_critique": {"models": ["opus"], "no_fallback": "Do not lower the independent critique bar."}
+  }
+}

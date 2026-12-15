@@ -52,7 +52,7 @@ so its on-demand link resolves.
 | --- | --- | --- | --- |
 | [core-principles.md](core-principles.md) | Wave 1 (core) | Always | `MEASURE`, safety-in-tools, lessons -> machinery, Human-Reserved list, Trust & Inform rubric |
 | [decisions.md](decisions.md) | Wave 1 (core) | Always | Decide-yourself vs. ask, decision-prompt format, proportionality test, output freshness |
-| [board.md](board.md) | Wave 1 (core) | Always | Harness-neutral `#419` content-free guard, 3-line ASK protocol, pre-edit notices |
+| [board.md](board.md) | Wave 1 (core) | Always | Harness-neutral `#426` content-free guard, 3-line ASK protocol, pre-edit notices |
 | [instructions-structure.md](instructions-structure.md) | Wave 1 | On demand | Three-tier loading structure, public/exported privacy layers, update rule, precedence, drift guards |
 | [learning-protocol.md](learning-protocol.md) | Wave 1 companion | On demand | Event-driven retrospectives, four-destination routing, Tier-1 budgets, cold-start findability, runbook and metric ownership |
 | [delegation-and-slices.md](delegation-and-slices.md) | Wave 2 (code repos) | On demand | Context-preserving slices, Phase 0 design consensus, cross-family review/fix loop, Trust & Inform review gate, `VERIFY`, break-decider |
@@ -68,6 +68,11 @@ so its on-demand link resolves.
 
 Shared deterministic tools shipped alongside Wave 1: `board_watch.py`,
 `board_post_check.py`, `sync_common.py`, and `heartbeat.py`.
+Vendor [the model policy](delegation-models.json) and
+[its checker](../tools/delegation_models.py) with `board_watch.py` and the
+delegation runbooks. Use their existing `common/` and `tools/` layout and
+record both in the Common Pack manifest. After model changes merge upstream,
+sync the fleet and replace copied local model tables with a link.
 
 ## Standalone vendoring, tracking & PR-back runbook
 

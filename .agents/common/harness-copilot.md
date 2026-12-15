@@ -22,6 +22,59 @@ shell, watcher, or subagent edge cases.
 - Prefer built-in file tools (`view`, `edit`, `grep`, `glob`) over shell
   pipelines for reading and searching files.
 
+### Linux token-only containers
+
+Copilot CLI Linux containers may expose only `GH_TOKEN` or `GITHUB_TOKEN`
+and have no stored `gh` credential. Follow [board authentication](board.md#6-board-authentication-filtered-reads-and-rollover):
+`board_watch.py --gh-user johnshew` prefers the stored expected-account
+credential, then permits environment-token fallback only after its absence is
+confirmed. Nonempty `GH_TOKEN` takes precedence over `GITHUB_TOKEN`, matching
+native `gh` precedence. A failed selected candidate never triggers a retry
+with the lower-precedence token. A correct `GH_TOKEN` succeeds even with a
+wrong-owner `GITHUB_TOKEN`; a wrong-owner `GH_TOKEN` fails even with a correct
+`GITHUB_TOKEN`. It verifies the actual candidate in a separate
+process with that candidate as both `GH_TOKEN` and `GITHUB_TOKEN`, without inherited
+token overrides, against `github.com`. The authenticated login must exactly
+match the expected account. Wrong owner, ambiguous lookup, missing token,
+or lookup/network/verification errors fail explicitly. Never print secrets
+or use global `gh auth switch`; unrelated auth policies remain unchanged.
+
+For a direct `gh` board read/write, bind the resolver's verified candidate
+in the same process. From a consumer repository with the vendored tools,
+use Python 3 (`python3` below; substitute `python` only if it is Python 3):
+
+```bash
+set +x
+token=$(python3 - <<'PY'
+import sys
+sys.path.insert(0, ".agents/tools")
+from board_watch import resolve_gh_token
+print(resolve_gh_token("johnshew"))
+PY
+) || exit 1
+test -n "$token" || exit 1
+unset GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+export GH_TOKEN="$token" GITHUB_TOKEN="$token" GH_HOST=github.com
+unset token
+# Run the filtered board read/write here, in this same shell process.
+```
+
+The command substitution captures the token; do not echo it, persist it,
+or enable shell tracing. This does not install credentials or change
+global sign-in state.
+
+Fallback requires `gh auth token --hostname github.com --user <expected-owner>`
+to exit `1` with empty stdout and exactly this diagnostic on stderr:
+
+```text
+no oauth token found for github.com account <expected-owner>
+```
+
+If a different `gh` version or credential-store error produces another
+diagnostic, lookup fails closed rather than assuming absence. Check the
+`gh` version and credential-store availability without printing tokens;
+do not broaden the diagnostic match or bypass owner verification.
+
 ## 2. Windows PowerShell quirks
 
 - Each PowerShell tool call runs in a fresh process: `cd`, environment
@@ -58,7 +111,7 @@ queue.
 - A hung background `task` subagent can strand the coordinator without a stop control; prefer `create_session` child sessions.
 - **Always** delegate both watchers and background workers as separate child
   sessions via `create_session` (`relationship: "currentSession"`). For
-  watchers, use `model: "gpt-6-luna"` (effort is left at default because
+  watchers, use the canonical `watcher` model (effort is left at default because
   `create_session` has no effort parameter).
 - **`create_session` parameter gotcha:** Passing `worktree: false` without
   `workspace` fails validation (`worktree requires workspace`). For
@@ -95,7 +148,7 @@ at most a terse `nominal` pulse if liveness confirmation is configured;
 report full detail only on real anomalies.
 
 1. **Primary loop.** Start a separate child session via `create_session`
-   (`relationship: "currentSession"`, `model: "gpt-6-luna"`; omit `worktree`
+   (`relationship: "currentSession"`, use the generated model; omit `worktree`
    unless `workspace` is also set) whose only tools are the shell and
    `send_message`. Each cycle it runs exactly one command and nothing else
    (no `gh`, no ad-hoc checks):
@@ -171,6 +224,13 @@ Limits: if the host closes, the child sessions stop; step 4 restores them.
 
 ## 4. Subagent & slice hygiene
 
+Run `python .agents/tools/delegation_models.py show copilot` for current
+defaults and capacity fallbacks. Use the `standard_review` row for medium
+reviews, `strict_review` for strict reviews, and reserve the
+complex-implementation, UX, hard-reasoning and plan-critique rows for those
+tasks, never routine fixes. Record each worker
+launch as described in [delegation evidence](delegation-and-slices.md#delegation-model-selection-and-evidence).
+
 - Give delegated workers a self-contained operational slice with explicit
   stop conditions and verification criteria (see
   [delegation-and-slices.md](delegation-and-slices.md) for the default
@@ -226,8 +286,8 @@ Follow [board.md](board.md#coordinator-ownership-and-transitions)
   `RELEASE` post); the master updates `STATE`.
 - **Harness / model / effort / size on launch:** Include short-form
   `harness / model / effort / size` (for example,
-  `copilot / gemini-4-neon / med / default` or
-  `claude / claude-fable-5-2 / med / default`) in the `#419` launch/handoff
+  `copilot / <model> / med / default` or
+  `claude / <model> / med / default`) in the `#426` launch/handoff
   announcement so `cos` can track fleet settings across machines.
 - **Archive predecessor as the final rotation step:** Once the successor
   has confirmed handover locally, posted its launch/handoff announcement,

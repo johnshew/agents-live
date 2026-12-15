@@ -1,13 +1,18 @@
 ---
 type: instructions
 description: Top-line engineering and operating principles shared across all repositories.
-ms.date: 2026-12-12
+ms.date: 2026-12-14
 ---
 # Core operating principles
 
 ## 1. Outcome over activity (`MEASURE`)
 
 - Plans, drafts, local commits, and merged PRs are **not** finished outcomes.
+- When an approach is blocked, return to first principles: restate the outcome
+  and separate real constraints from assumptions about the implementation.
+  Look for other ways to achieve the outcome within those constraints and try
+  the best permitted option. If none works, explain what still blocks the goal
+  and continue independent work.
 - Verify the real-world or live-system result before marking work complete.
 
 ## 2. Safety in tools, not prompts
@@ -141,3 +146,21 @@ Choose the matching tier:
    per-call single-user local token-race proofs; missing optional upstream
    metadata; or forensic-erasure hardening (for example, while native apps
    still run).
+
+## 7. Demand-driven scope & concrete threat models
+
+- **Fix and build for real demand:** Only build features, add flags/knobs, or
+  fix issues when a real customer, client, or concrete consumer actually needs
+  them. Never invent speculative features, extra CLI flags, or duplicate
+  log/notification sinks.
+- **Require a concrete cross-boundary threat model:** Never add proactive,
+  speculative security hardening — including extra CLI flags or duplicate
+  log/notification sinks — unless backed by a clear, concrete threat model
+  crossing a real trust boundary (not same-machine, same-trust-envelope worries
+  without a real attacker or boundary).
+- **Invariants still hold:** This complements
+  [Section 1](#1-outcome-over-activity-measure) and
+  [Section 6](#6-trust--inform-rubric-proportionate-security) without weakening
+  [Section 4 (Human-Reserved)](#4-standardized-human-reserved-list) or Tier-1
+  invariants (no secret/token leakage, correct scope routing, and
+  untrusted-content marking).
