@@ -41,6 +41,14 @@ def _write(path: Path, value: dict) -> None:
     paths.atomic_write_text(path, json.dumps(value) + "\n", mode=0o600)
 
 
+def _resolve_cwd(cwd: Path | str | None, repository: str) -> Path | str:
+    if cwd is not None and str(cwd):
+        return cwd
+    if repository and Path(repository).is_dir():
+        return repository
+    return str(Path.home())
+
+
 def prepare(argv, *, cwd=None, key="") -> Path:
     metadata = artifacts.from_argv(argv)
     repository = (
@@ -49,10 +57,11 @@ def prepare(argv, *, cwd=None, key="") -> Path:
         else next((str(second) for first, second in zip(argv, argv[1:])
                    if first == "--repo"), str(cwd or ""))
     )
+    resolved_cwd = _resolve_cwd(cwd, repository)
     agent = metadata.target.removeprefix("agent:") if metadata else "watcher"
     session = _home() / uuid.uuid4().hex
     _write(session / "request.json", {
-        "argv": list(argv), "cwd": str(cwd) if cwd else None,
+        "argv": list(argv), "cwd": str(resolved_cwd),
         "repository": repository, "agent": agent,
         "key": key or (metadata.id if metadata else ""), "run_id": session.name,
     })
@@ -62,6 +71,10 @@ def prepare(argv, *, cwd=None, key="") -> Path:
 def spawn(argv, *, cwd=None, key="", stdout=subprocess.DEVNULL):
     """Return the real watcher pid, not its independently detached observer."""
     session = prepare(argv, cwd=cwd, key=key)
+    observer_cwd = (
+        cwd if cwd is not None and str(cwd)
+        else _read(session / "request.json").get("cwd")
+    )
     try:
         route = 3 if list(argv[1:2]) == ["--repo"] else 1
         observer_argv = (
@@ -70,7 +83,7 @@ def spawn(argv, *, cwd=None, key="", stdout=subprocess.DEVNULL):
             [argv[0], "-m", "agents_live.runtime.watcher", str(session)])
         observer = system.spawn_detached(
             observer_argv,
-            cwd=cwd, stdout=stdout,
+            cwd=observer_cwd, stdout=stdout,
             breakaway=bool(os.environ.get(SESSION_ENV)),
         )
     except BaseException:
@@ -125,7 +138,8 @@ def supervise(session: Path) -> int:
         if _read(session / "stop.json"):
             raise RuntimeError("watcher startup was cancelled")
         child = system.spawn_detached(
-            request["argv"], cwd=request.get("cwd"),
+            request["argv"],
+            cwd=_resolve_cwd(request.get("cwd"), request.get("repository", "")),
             env={**os.environ, SESSION_ENV: str(session)},
             stdout=None, stderr=subprocess.PIPE,
             suspended=True,

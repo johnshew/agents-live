@@ -141,11 +141,13 @@ def commit(prepared: Plan, *, prepare: bool = True) -> Converged:
                         done.append(replace(
                             operation, detail="start not needed: watcher is already alive"))
                         continue
+                    repository, _agent = addresses.get(operation.key, ("", "watcher"))
                     host.supervisor.spawn_detached(
                         operation.rendered.watcher_argv,
                         role="watcher",
                         key=operation.key,
                         fingerprint=operation.rendered.fingerprint,
+                        cwd=repository or None,
                     )
                 elif operation.kind == "stop-watcher":
                     assert operation.process is not None

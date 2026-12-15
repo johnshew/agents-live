@@ -21,7 +21,13 @@ from .. import lifecycle
 WATCHER_GRACE_SECONDS = 5.0
 
 
-def _run(command: list[str], *, step: str, capture: bool = False) -> str:
+def _run(
+    command: list[str],
+    *,
+    step: str,
+    capture: bool = False,
+    cwd: Path | str | None = None,
+) -> str:
     environment = None
     configured_root = os.environ.get(deploy.layout.ENV_INSTALL_ROOT, "").strip()
     if configured_root:
@@ -29,13 +35,17 @@ def _run(command: list[str], *, step: str, capture: bool = False) -> str:
             **os.environ,
             deploy.layout.ENV_INSTALL_ROOT: str(Path(configured_root).expanduser().resolve()),
         }
-    with tempfile.TemporaryDirectory(prefix="agents-live-generation-") as cwd:
+    with (
+        contextlib.nullcontext(str(Path(cwd).resolve()))
+        if cwd is not None
+        else tempfile.TemporaryDirectory(prefix="agents-live-generation-")
+    ) as workdir:
         completed = subprocess.run(
             command,
             check=False,
             capture_output=capture,
             text=capture,
-            cwd=cwd,
+            cwd=workdir,
             env=environment,
         )
     if completed.returncode != 0:
@@ -223,6 +233,7 @@ def _maintain(generation: deploy.generation.Generation) -> None:
     _run(
         [str(executable(generation)), "internal", "maintain", "--skip-updates"],
         step=f"converging generation {generation.name}",
+        cwd=Path.home(),
     )
 
 

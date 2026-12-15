@@ -11,6 +11,7 @@ history is retained in the source repository.
 
 ## Unreleased
 
+- fix: pass an explicit stable working directory to detached watcher and observer processes and to generation maintenance so Windows generation activation and rollback do not fail with `WinError 32` while watchers are running. ([#696](https://github.com/johnshew/agents-live/issues/696))
 - fix: accept Windows Task Scheduler readback with a non-UTC offset when it represents the registered start time. ([#692](https://github.com/johnshew/agents-live/issues/692))
 - fix: keep `doctor` healthy when only component update checks fail, skip upstream prereleases, and recognize provider CLI build revisions. ([#691](https://github.com/johnshew/agents-live/issues/691))
 - fix: make `agents-live init` exit non-zero with repair guidance when shared `config.toml` is unreadable. ([#681](https://github.com/johnshew/agents-live/issues/681))
