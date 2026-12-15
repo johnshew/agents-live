@@ -4,11 +4,11 @@ default_cycle = "6.9.6"
 
 [cycles."6.9.6"]
 branch = "main"
-next_rc = "6.9.6rc3"
-recommendation = "Hold 6.9.6rc1: it was not installed on a live host or published to PyPI. After reverting #649 and #682 from main, 6.9.6rc2 was prepared, tagged as rc/6.9.6rc2, and accepted in isolated evaluation (accepted=true, operational=true). The developer authorized live host activation, not publication. The first attempt failed during runtime convergence on an invalid file watch pattern in an enrolled repository and rolled back cleanly to 6.9.5rc6. After the pattern was fixed, a retry reused the retained wheel and upgraded the runtime, but post-activation verification failed in the component updates check (#691) and rollback failed. 6.9.6rc2 remains active with runtime, plugin, provider CLI, and schedule-trigger checks passing. Keep publication on hold. Fix #691 and prepare 6.9.6rc3 before publication or wider host rollout."
+next_rc = "6.9.6rc4"
+recommendation = "6.9.6rc3 passed all 7 preparation gates and isolated acceptance (accepted=true, operational=true), but live Windows activation on host-bce24f2e uncovered #696 (WinError 32 when detached watchers inherit install_generation.py's temp cwd). The host remains on 6.9.6rc2. #696 is now fixed on main (PR #697). Prepare 6.9.6rc4 next for acceptance and host activation; PyPI publication remains held for explicit developer approval."
 
 [cycles."6.9.6".issues]
-delivered = [622, 656, 668, 671, 681, 683]
+delivered = [622, 656, 668, 671, 681, 683, 691, 692, 696]
 
 [cycles."6.9.6".history."6.9.6rc1"]
 status = "prepared"
@@ -29,6 +29,16 @@ source_commit = "86a1a493732a954791bc6ccea5c253217cfee3ba"
 wheel_sha256 = "4ec0048f9fc112442f89dbf480503440a047d0b24ce7b6e1c409e43a37a358f4"
 sdist_sha256 = "53fb38a1e63ad1218cb9e39b3c798919bd647e90810760f316efd37ab695067a"
 evidence = "Prepared from main and tagged on 2026-12-14 as rc/6.9.6rc2 (tag object f9fd4ccfb0c6c8d0b33acb24ab5a06c181c8a0f6) after reverting #649 and #682 and retaining #668, #622, #681, #683, #656, #671, and #646. Source and packaged gates passed. Isolated hello-world acceptance passed through copilot (accepted=true, operational=true). The developer authorized live host activation, not publication. The first attempt failed during runtime convergence because of an invalid file watch pattern in an enrolled repository and rolled back cleanly to 6.9.5rc6. After the pattern was fixed, the second attempt reused the retained 6.9.6rc2 wheel and upgraded the runtime cleanly to 6.9.6rc2. Post-activation verification in local-deploy.py failed: doctor --all-repos exited 1 because the component updates check reported hard errors on prerelease or suffixed provider CLI versions (#691). Rollback also failed, leaving 6.9.6rc2 active on the host with all runtime, plugin, provider CLI, and schedule-trigger checks passing. Publication remains held. Fix #691 and prepare 6.9.6rc3 before publication or wider host rollout."
+
+[cycles."6.9.6".history."6.9.6rc3"]
+status = "prepared"
+kind = "numbered-rc"
+artifact_version = "6.9.6rc3"
+commit = "85fb913a14d26e2527c2bdb1f88e63211e42c0b1"
+source_commit = "4056a38805f97a4cec296a368abda3ac6e6332e6"
+wheel_sha256 = "b675f1727da66fac0396754f65b3ed49488e43f02286dd3b33d59dfbcf7b2691"
+sdist_sha256 = "87faf716f3a96743b1541b3c669aeccc291f98909c86cb8ee7b3c0639c056e75"
+evidence = "Prepared from main and tagged on 2026-12-15 as rc/6.9.6rc3 (tag object 07d85b59c99aa6db6425d8e41a5aff91a7041f42) with #691 and #692 fixes. All 7 cold-path source and packaged gates passed. Isolated hello-world acceptance passed through copilot (accepted=true, operational=true, run_id=7aac9290be724c1895f0735005ca1ebe, list_cost_usd=0.0487308). Live Windows activation on host-bce24f2e uncovered #696 (WinError 32 in install_generation.py TemporaryDirectory cleanup when detached watchers inherit the temp cwd); host remained on 6.9.6rc2 and 6.9.6rc3 was not rolled out or published. Fix for #696 landed in PR #697; advance to 6.9.6rc4."
 
 [cycles."6.9.2"]
 branch = "release/6.9.2"
