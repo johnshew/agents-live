@@ -413,6 +413,46 @@ class TestComponentUpdates(TempRepository):
                          self.maintain(apply=True)["results"]["custom-cli"])
         self.assertEqual("2.0.0", current[0])
 
+    def test_codex_prerelease_is_reported_without_applying(self):
+        from agents_live.agent.providers.codex import CodexProvider
+
+        providers.register(CodexProvider())
+        self.settings(agents_live="off", providers={"codex": "auto"})
+        self.runner.side_effect = ["codex 0.159.0", '"0.176.0-alpha.9-win32-x64"']
+        result = self.maintain()
+        self.assertTrue(result["ok"])
+        self.assertEqual("non-stable", result["results"]["codex"])
+        self.assertEqual(2, self.runner.call_count)
+        with mock.patch.dict(os.environ, {"AGENTS_LIVE_JSON": "1"}), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(0, doctor.main(["--all-repos"]))
+        payload = json.loads(output.getvalue())
+        self.assertTrue(payload["ok"])
+        check = next(item for item in payload["checks"] if item["check"] == "component updates")
+        self.assertTrue(check["ok"])
+        self.assertIn("non-stable", check["detail"])
+        codex = check["component_updates"]["codex"]
+        self.assertEqual("0.159.0", codex["installed"])
+        self.assertEqual("0.176.0-alpha.9-win32-x64", codex["available"])
+        self.assertIsNone(codex["error"])
+
+    def test_copilot_numeric_revisions_are_stable_and_ordered(self):
+        from agents_live.agent.providers.copilot import CopilotProvider
+
+        providers.register(CopilotProvider())
+        self.settings(agents_live="off")
+        for latest, expected in (
+                ("1.0.123-0", "current"),
+                ("1.0.127-0", "current"),
+                ("1.0.127-2", "available")):
+            with self.subTest(latest=latest):
+                self.runner.side_effect = ["1.0.127-1.", json.dumps(latest)]
+                result = self.maintain(force=True)
+                self.assertTrue(result["ok"])
+                self.assertEqual(expected, result["results"]["copilot"])
+                self.assertEqual("1.0.127-1", result["components"]["copilot"]["installed"])
+                self.assertEqual(latest, result["components"]["copilot"]["available"])
+
     def test_failure_is_persisted_and_backed_off(self):
         self.upgrader.side_effect = RuntimeError("staged health verification failed")
         self.assertFalse(self.maintain()["ok"])
@@ -484,13 +524,24 @@ class TestComponentUpdates(TempRepository):
             self.assertIn("retained failure", payload["component_updates"]["agents-live"]["error"])
             output.seek(0)
             output.truncate()
-            self.assertNotEqual(0, doctor.main(["--quick"]))
+            self.assertEqual(0, doctor.main(["--quick"]))
             self.assertIn("retained failure", output.getvalue())
-            checks = json.loads(output.getvalue())["checks"]
-            detail = next(item["detail"] for item in checks
-                          if item["check"] == "component updates")
-            self.assertIn("last check=", detail)
-            self.assertIn("available=2.0.0", detail)
+            payload = json.loads(output.getvalue())
+            self.assertTrue(payload["ok"])
+            check = next(item for item in payload["checks"]
+                         if item["check"] == "component updates")
+            self.assertFalse(check["ok"])
+            self.assertTrue(check["advisory"])
+            self.assertIn("last check=", check["detail"])
+            self.assertIn("available=2.0.0", check["detail"])
+        with (
+            mock.patch.dict(os.environ, {"AGENTS_LIVE_JSON": "0"}),
+            mock.patch.object(doctor.update_check, "interactive", return_value=False),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(0, doctor.main(["--all-repos"]))
+            self.assertIn("WARNING: component updates:", output.getvalue())
+            self.assertIn("retained failure", output.getvalue())
         self.checker.assert_not_called()
         self.runner.assert_not_called()
 

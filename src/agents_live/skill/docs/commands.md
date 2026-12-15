@@ -335,6 +335,7 @@ that ran the agent.
   Built-in provider checks query npm metadata. Claude uses its native
   `claude update`; Copilot and Codex replacement currently supports npm-owned
   installations only and refuses to convert native installations to npm.
+  Upstream prereleases are reported as `non-stable` and are not installed.
   Missing provider CLIs are not installed. Plugins extend `ProviderCli.updates`
   with per-host `ProviderUpdate` descriptors: latest-version argv,
   optional safe upgrade argv with `{version}`, and optional npm ownership
@@ -370,8 +371,9 @@ that ran the agent.
   without a traceback. `doctor --quick` reports a failed settings check
   alongside its normal cached-health or maintenance-refresh checks; bad
   settings never short-circuit those checks.
-  Component update failures and unfinished attempts are also reported from
-  the cache, without contacting registries.
+  Component update failures and unfinished attempts are reported from the
+  cache as warnings (`advisory: true` in JSON). They do not affect host
+  health or the exit code, and `doctor` does not contact registries.
 - `doctor --quick` is the fast agent-facing automatic-maintenance check. It
   always emits JSON. A cached host health record younger than 70 minutes
   returns immediately, including an actionable category and remedy when the
