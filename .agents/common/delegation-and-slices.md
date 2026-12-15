@@ -54,10 +54,40 @@ For multi-file, architectural, risky, or cross-repo changes, pair a coder and
 adversarial reviewer from **different model families** so shared blind spots
 are caught:
 
-| Role | Default model (repos may override locally) | Responsibility |
-| --- | --- | --- |
-| **Coder** | `gpt-6.2-sol` | Drafts Phase 0 plan, implements slice, runs `VERIFY`, reviews reviewer edits, commits |
-| **Adversarial reviewer** | `gemini-4-neon` | Critiques Phase 0 plan, reviews diff/tests, may apply clean scoped fixes directly |
+### Delegation model selection and evidence
+
+Use the [canonical model data](delegation-models.json) for both harnesses.
+Project `AGENTS.md` and local runbooks must link here instead of copying
+model IDs; document only project-specific exceptions locally.
+Read the row matching the task before dispatch. The first entry is the
+default; use a later entry only if capacity prevents using the default.
+If a row lists no fallback, follow its reason and do not silently substitute.
+Classify routine fixes as `implementation`, not `complex_implementation` or
+`hard_reasoning`. Use `complex_implementation` only for bounded leaf slices
+with complex concurrency, state-machine, or protocol logic — or as the
+designated escalation implementer when an `implementation` pair fails to
+converge — and reserve the high-rigor tier (`complex_implementation`,
+`strict_review`, `hard_reasoning`, `plan_critique`) for bounded leaf tasks
+rather than coordinator sessions.
+Model choice does not replace the required effort or cross-family review rule.
+
+At dispatch, record one entry per worker in the project's gitignored
+`delivery.jsonl` using the worker harness, task type and model selected by the
+launch. If the harness reports a different actual model in its usage records,
+also record that model so drift is visible. Do not poll workers for self-reports.
+From a consumer checkout, substitute its local delivery log path below:
+
+```text
+python .agents/tools/delegation_models.py record .local/delivery.jsonl <harness> <task_type> <model>
+python .agents/tools/delegation_models.py check .local/delivery.jsonl
+```
+
+`record` preserves valid model IDs even when they drift and reports the mismatch.
+Run `check` in the coordinator's delivery check. It ignores other producers'
+JSON objects and old policy revisions, and is quiet when there is no log or
+no current drift. Exit 1 flags drift or malformed rows in the current revision;
+exit 2 means the log or policy could not be read or the policy is invalid.
+Keep the append-only log local.
 
 ### Phase 0 — Pre-coding design consensus (before writing code)
 
@@ -87,9 +117,13 @@ are caught:
 3. Coder and reviewer loop until **both agree** the slice is correct, minimal,
    and verified.
 
-- **Three-round review cap:** After 3 review rounds without `GO`, author and
-  reviewer pause to reconcile acceptance criteria explicitly before starting
-  round 4.
+- **Three-round review cap & escalation:** After 3 review rounds without `GO`,
+  author and reviewer pause to reconcile acceptance criteria explicitly before
+  starting round 4. When an initial `implementation` coder/reviewer pair fails
+  to converge, `complex_implementation` is the designated escalation
+  implementer: hand implementation to a fresh `complex_implementation` worker
+  after reconciling acceptance criteria rather than looping the same routine
+  coder.
 - **Run what you review:** Any reviewer of a documentation or tooling change
   that prescribes a command sequence must run that exact command sequence
   before posting `GO`.

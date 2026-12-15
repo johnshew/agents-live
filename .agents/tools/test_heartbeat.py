@@ -289,7 +289,7 @@ class HeartbeatTests(unittest.TestCase):
                 enabled=True,
                 script=fake_script,
                 repo="owner/repo",
-                issue=419,
+                issue=426,
                 sessions=("s-12345678",),
                 only_to=("cos",),
             ),

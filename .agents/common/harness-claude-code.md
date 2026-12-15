@@ -24,6 +24,14 @@ background-watcher mechanics. Harness-neutral board rules live in
 
 ## 2. Board watcher runbook
 
+Before dispatching a subagent, run `python .agents/tools/delegation_models.py show claude-code`.
+Use the top-tier default for complex implementation, strict reviews and plan
+critique, the mid-tier default for routine implementation, standard reviews and
+focused checks, and the small default for lookups and watcher subagents. Plain
+background shell loops do not launch a model. Record worker launches as
+described in
+[delegation evidence](delegation-and-slices.md#delegation-model-selection-and-evidence).
+
 - **First-post path:** Lint every board draft with `board_post_check.py` before publishing, including a coordinator's first post, so local paths cannot leak.
 - **Post-restart recovery:** Verify liveness, re-arm primary + backup watchdog, and catch up missed posts since the saved `last_check_utc` before other work.
 
