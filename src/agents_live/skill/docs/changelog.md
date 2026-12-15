@@ -12,6 +12,7 @@ history is retained in the source repository.
 ## Unreleased
 
 - fix: accept Windows Task Scheduler readback with a non-UTC offset when it represents the registered start time. ([#692](https://github.com/johnshew/agents-live/issues/692))
+- fix: keep `doctor` healthy when only component update checks fail, skip upstream prereleases, and recognize provider CLI build revisions. ([#691](https://github.com/johnshew/agents-live/issues/691))
 - fix: make `agents-live init` exit non-zero with repair guidance when shared `config.toml` is unreadable. ([#681](https://github.com/johnshew/agents-live/issues/681))
   Init no longer prints the success next steps in this case.
 - fix: verify that one-shot `agents-live run` stops local descendant processes on timeout or external cancellation. ([#683](https://github.com/johnshew/agents-live/issues/683))

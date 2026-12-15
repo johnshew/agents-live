@@ -4,8 +4,8 @@ default_cycle = "6.9.6"
 
 [cycles."6.9.6"]
 branch = "main"
-next_rc = "6.9.6rc2"
-recommendation = "Hold 6.9.6rc1: it was not installed on a live host or published to PyPI. With #649 and #682 reverted from main, prepare 6.9.6rc2 from main for operational evaluation."
+next_rc = "6.9.6rc3"
+recommendation = "Hold 6.9.6rc1: it was not installed on a live host or published to PyPI. After reverting #649 and #682 from main, 6.9.6rc2 was prepared, tagged as rc/6.9.6rc2, and accepted in isolated evaluation (accepted=true, operational=true). The developer authorized live host activation, not publication. The first attempt failed during runtime convergence on an invalid file watch pattern in an enrolled repository and rolled back cleanly to 6.9.5rc6. After the pattern was fixed, a retry reused the retained wheel and upgraded the runtime, but post-activation verification failed in the component updates check (#691) and rollback failed. 6.9.6rc2 remains active with runtime, plugin, provider CLI, and schedule-trigger checks passing. Keep publication on hold. Fix #691 and prepare 6.9.6rc3 before publication or wider host rollout."
 
 [cycles."6.9.6".issues]
 delivered = [622, 656, 668, 671, 681, 683]
@@ -19,6 +19,16 @@ source_commit = "5022b7340b731007ecc4633167476a3f15ea355d"
 wheel_sha256 = "fed21a0c5a878de7a78806e0394a2205a4e9b41e2ea015929fbe7472e2329f4c"
 sdist_sha256 = "202cc200e9b1aa58b791f385245d36bc91a260db06308bfa5127a368f1496b16"
 evidence = "Prepared from main and tagged on 2026-12-14 as rc/6.9.6rc1 (tag object 2b3ce8f309f795f568210a0500d64cccf1b599ff) with #668, #681, #682, #683, #649, #622, #656, #671, and #646. Source and packaged gates passed. Isolated hello-world acceptance passed through copilot (accepted=true, operational=true). Not yet activated on a live host or approved for stable publication. Changed source must use 6.9.6rc2."
+
+[cycles."6.9.6".history."6.9.6rc2"]
+status = "prepared"
+kind = "numbered-rc"
+artifact_version = "6.9.6rc2"
+commit = "92de8c08601db68f25ce5ee5b23a0ab6477876a1"
+source_commit = "86a1a493732a954791bc6ccea5c253217cfee3ba"
+wheel_sha256 = "4ec0048f9fc112442f89dbf480503440a047d0b24ce7b6e1c409e43a37a358f4"
+sdist_sha256 = "53fb38a1e63ad1218cb9e39b3c798919bd647e90810760f316efd37ab695067a"
+evidence = "Prepared from main and tagged on 2026-12-14 as rc/6.9.6rc2 (tag object f9fd4ccfb0c6c8d0b33acb24ab5a06c181c8a0f6) after reverting #649 and #682 and retaining #668, #622, #681, #683, #656, #671, and #646. Source and packaged gates passed. Isolated hello-world acceptance passed through copilot (accepted=true, operational=true). The developer authorized live host activation, not publication. The first attempt failed during runtime convergence because of an invalid file watch pattern in an enrolled repository and rolled back cleanly to 6.9.5rc6. After the pattern was fixed, the second attempt reused the retained 6.9.6rc2 wheel and upgraded the runtime cleanly to 6.9.6rc2. Post-activation verification in local-deploy.py failed: doctor --all-repos exited 1 because the component updates check reported hard errors on prerelease or suffixed provider CLI versions (#691). Rollback also failed, leaving 6.9.6rc2 active on the host with all runtime, plugin, provider CLI, and schedule-trigger checks passing. Publication remains held. Fix #691 and prepare 6.9.6rc3 before publication or wider host rollout."
 
 [cycles."6.9.2"]
 branch = "release/6.9.2"

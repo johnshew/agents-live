@@ -28,7 +28,10 @@ from ..runtime.hosts.processes import pid_exists
 CHECK_INTERVAL = 6 * 60 * 60
 FAILURE_INTERVAL = 6 * 60 * 60
 COMMAND_TIMEOUT = 300
-_VERSION = re.compile(r"(?<![\w.])(\d+\.\d+\.\d+(?:(?:a|b|rc)\d+|[-+][\w.-]+)?)(?![\w.])")
+_VERSION = re.compile(
+    r"(?<![\w.])(\d+\.\d+\.\d+(?:(?:a|b|rc)\d+|-[\w.-]+)?"
+    r"(?:\+[\w.-]+)?)(?!\w|\.+\w)")
+_STABLE_VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-(\d+))?(?:\+[\w.-]+)?")
 
 
 class Busy(RuntimeError):
@@ -178,20 +181,27 @@ def version(output: str) -> str:
     matches = _VERSION.findall(output.strip().strip('"'))
     if len(matches) != 1:
         raise ValueError("version response must identify exactly one release")
-    return matches[0]
+    return matches[0].rstrip(".")
 
 
-def _newer(latest: str, installed: str) -> bool:
-    # Stable releases only. A matching prerelease advances to its stable
-    # release, while a future development/candidate runtime never downgrades.
-    stable = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", latest)
-    current = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(.*)", installed)
-    if stable is None or current is None:
-        raise ValueError("latest version must be stable and installed version recognizable")
-    target = tuple(map(int, stable.groups()))
-    source = tuple(map(int, current.groups()[:3]))
-    return target > source or (target == source and bool(current[4])
-                              and not current[4].startswith("+"))
+def _stable_order(value: str) -> tuple[int, int, int, int] | None:
+    match = _STABLE_VERSION.fullmatch(value)
+    if match is None:
+        return None
+    major, minor, patch, revision = match.groups()
+    return int(major), int(minor), int(patch), int(revision) if revision else -1
+
+
+def _newer(target: tuple[int, int, int, int], installed: str) -> bool:
+    source = _stable_order(installed)
+    if source is None:
+        current = re.fullmatch(r"(\d+)\.(\d+)\.(\d+).+", installed)
+        if current is None:
+            raise ValueError("installed version is not recognizable")
+        major, minor, patch = current.groups()
+        # A prerelease sorts below its stable release but above older releases.
+        source = int(major), int(minor), int(patch), -2
+    return target > source
 
 
 def _runtime_latest() -> str:
@@ -350,10 +360,18 @@ def _maintain(*, apply: bool | None, force: bool, dry_run: bool, now: float,
                 record.checked_at = now
             if record.available is None or record.installed is None:
                 raise ValueError("component version metadata is incomplete")
-            pending = _newer(record.available, record.installed)
+            target = _stable_order(record.available)
+            if target is None:
+                if cli is None:
+                    raise ValueError("latest runtime version must be stable")
+                record.result = results[name] = "non-stable"
+                record.error = None
+                _save(records)
+                continue
+            pending = _newer(target, record.installed)
             record.result = "available" if pending else "current"
             if (pending and can_apply and apply is None and record.failed_version
-                    and not _newer(record.available, record.failed_version)):
+                    and not _newer(target, record.failed_version)):
                 record.result = "blocked"
             elif pending and can_apply:
                 with handoff.gate(operation="component-update"):
