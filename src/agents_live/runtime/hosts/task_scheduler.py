@@ -878,7 +878,7 @@ def _definition_signature(document: str, *,
                           zone: tzinfo | None = None) -> list[tuple]:
     """The same signature, read in the current host's local zone.
 
-    Explicit UTC boundaries are converted back to local fields. Only an enabled daily calendar
+    Explicit-offset boundaries are converted back to local fields. Only an enabled daily calendar
     trigger reads as ``daily``; a disabled one, another day interval or any
     other shape reads as something this tool never writes, so it is
     reported as drift and maintenance registers it again.
@@ -924,7 +924,7 @@ UTC = "utc"
 
 
 def boundary_form(document: str) -> str | None:
-    """UTC for explicit zero-offset boundaries, including normalized +00:00."""
+    """UTC for explicit instants, regardless of the offset used on export."""
     form = None
     for element in _trigger_elements(document) or []:
         boundary = element.findtext(f"{{{_NS}}}StartBoundary")
@@ -934,8 +934,7 @@ def boundary_form(document: str) -> str | None:
             start = datetime.fromisoformat(boundary.strip())
         except ValueError:
             return PINNED
-        current = UTC if start.utcoffset() == timedelta(0) else (
-            PINNED if start.tzinfo is not None else LOCAL)
+        current = UTC if start.utcoffset() is not None else LOCAL
         if form is not None and form != current:
             return PINNED
         form = current
@@ -984,7 +983,7 @@ def trigger_drift(document: str, schedules: Sequence[str], *,
                   zone: tzinfo | None = None) -> str | None:
     """Why a registered definition will not fire as *schedules* ask, or None."""
     if boundary_form(document) != UTC:
-        return "start boundary must be an explicit UTC instant"
+        return "start boundary must include an explicit UTC offset"
     task = ET.fromstring(document.split("?>", 1)[-1].strip())
     date = task.findtext(f"{{{_NS}}}RegistrationInfo/{{{_NS}}}Date", default="")
     try:
