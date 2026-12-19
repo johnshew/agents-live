@@ -1,0 +1,15 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "FUNCTIONS_WORKER_RUNTIME": "python",
+    "BUS_AUTH_TOKENS": "replace-with-random-secret",
+    "BUS_HUB_NAME": "agentbus",
+    "BUS_DEFAULT_TTL_SECONDS": "604800",
+    "WEBPUBSUB_CONNECTION_STRING": "Endpoint=https://<name>.webpubsub.azure.com;AccessKey=<key>;Version=1.0;",
+    "COSMOS_ENDPOINT": "https://<name>.documents.azure.com:443/",
+    "COSMOS_KEY": "<cosmos-primary-key>",
+    "COSMOS_DATABASE": "agentbus",
+    "COSMOS_CONTAINER": "envelopes"
+  }
+}

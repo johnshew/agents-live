@@ -1,6 +1,9 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = []
+# dependencies = [
+#   "cryptography",
+#   "websockets",
+# ]
 # ///
 """Deterministic, conditional-GET watcher for the agent collaboration board.
 
@@ -60,10 +63,13 @@ import re
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -631,6 +637,10 @@ def evaluate_poll(
     highest_id = int(prev_id)
     old_since = state.get("since")
     newest_since = old_since
+    raw_bus_seen = state.get("bus_seen_ids")
+    bus_seen: dict[str, str] = (
+        {str(k): str(v) for k, v in raw_bus_seen.items()} if isinstance(raw_bus_seen, dict) else {}
+    )
 
     for comment in comments:
         cid = comment["id"]
@@ -652,6 +662,16 @@ def evaluate_poll(
             seen[str(cid)] = max(updated_at, seen.get(str(cid), ""))
         if not (is_new or edited):
             continue
+        bus_ts = bus_seen.get(str(cid))
+        emit_as_edit = not is_new
+        if bus_ts is not None:
+            if is_new:
+                if updated_at and bus_ts and updated_at > bus_ts:
+                    emit_as_edit = True
+                else:
+                    continue
+            elif not updated_at or updated_at <= bus_ts:
+                continue
         first_line = sanitize_first_line(str(comment.get("body") or ""))
         if is_ignored(first_line, ignore_prefixes) or is_ignored_session(
             first_line, ignore_sessions
@@ -666,9 +686,9 @@ def evaluate_poll(
         # A living STATE comment is rewritten in place many times a day and
         # is addressed to nobody; under --only-to its edits are noise. A new
         # STATE post still wakes, and unfiltered watchers still see edits.
-        if only_to and not is_new and _header_post_type(first_line) == "STATE":
+        if only_to and emit_as_edit and _header_post_type(first_line) == "STATE":
             continue
-        if is_new:
+        if not emit_as_edit:
             posts.append(BoardPost(comment_id=cid, created_at=created_at, first_line=first_line))
         else:
             posts.append(
@@ -685,6 +705,8 @@ def evaluate_poll(
     if newest_since:
         next_state["since"] = newest_since
     next_state["seen_updates"] = _prune_seen(seen)
+    if bus_seen:
+        next_state["bus_seen_ids"] = _prune_seen(bus_seen)
     # Keep ETag only when the query URL (since=) did not change.
     next_state["etag"] = None if since_changed else result.etag
     return posts, next_state
@@ -695,6 +717,295 @@ def _prune_seen(seen: dict[str, str]) -> dict[str, str]:
         return seen
     keep = sorted(seen.items(), key=lambda kv: (kv[1], int(kv[0]) if kv[0].isdigit() else 0))
     return dict(keep[-MAX_SEEN_UPDATES:])
+
+
+class BusFallbackError(RuntimeError):
+    """Raised when the Plane 1 bus listener disconnects or errors and polling must take over."""
+
+
+def default_bus_topic(repo: str, issue: int) -> str:
+    """Return a valid Plane 1 bus topic name for ``repo`` and ``issue``."""
+    safe_repo = re.sub(r"[^A-Za-z0-9._:-]+", ".", repo.strip().replace("/", ".")).strip(".")
+    return f"board.{safe_repo or 'default'}.{issue}"
+
+
+def is_bus_configured(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when Plane 1 Azure Web PubSub bus env vars are configured."""
+    source = os.environ if env is None else env
+    has_api = bool(source.get("AGENT_BUS_API_URL", "").strip())
+    has_token = bool(source.get("AGENT_BUS_TOKEN", "").strip())
+    has_key = bool(
+        source.get("AGENT_BUS_KEY", "").strip()
+        or source.get("AGENT_BUS_KEY_FILE", "").strip()
+    )
+    return has_api and has_token and has_key
+
+
+def _import_bus_components() -> tuple[Any, Any, Any, Any] | None:
+    """Lazily import Plane 1 bus modules; returns None if optional deps are absent."""
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    try:
+        from bus.azure_webpubsub import AzureWebPubSubConfig, AzureWebPubSubTransport
+        from bus.bus import AgentBus
+        from bus.crypto import load_key
+
+        return AgentBus, AzureWebPubSubConfig, AzureWebPubSubTransport, load_key
+    except Exception:
+        try:
+            from tools.bus.azure_webpubsub import AzureWebPubSubConfig, AzureWebPubSubTransport
+            from tools.bus.bus import AgentBus
+            from tools.bus.crypto import load_key
+
+            return AgentBus, AzureWebPubSubConfig, AzureWebPubSubTransport, load_key
+        except Exception:
+            return None
+
+
+def _build_default_agent_bus(state_path: Path | None = None) -> Any | None:
+    components = _import_bus_components()
+    if components is None:
+        return None
+    AgentBus, AzureWebPubSubConfig, AzureWebPubSubTransport, load_key = components
+    config = AzureWebPubSubConfig.from_env()
+    key_file = os.environ.get("AGENT_BUS_KEY_FILE", "").strip() or None
+    key = load_key(key_file=key_file)
+    transport = AzureWebPubSubTransport(config)
+    bus_state = (
+        state_path.with_suffix(".bus-state.json") if state_path is not None else None
+    )
+    return AgentBus(transport, key, state_path=bus_state)
+
+
+class AzureBusWakeListener:
+    """Background Plane 1 bus subscriber that wakes ``run_watcher`` between polls."""
+
+    def __init__(
+        self,
+        *,
+        topic: str,
+        state_path: Path | None = None,
+        bus_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self.topic = topic
+        self._state_path = state_path
+        self._bus_factory = bus_factory
+        self._cond = threading.Condition()
+        self._events: deque[dict[str, Any]] = deque()
+        self._stop_event = threading.Event()
+        self._failed = False
+        self.last_error: str | None = None
+        self._bus: Any = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> bool:
+        try:
+            bus = (
+                self._bus_factory()
+                if self._bus_factory is not None
+                else _build_default_agent_bus(self._state_path)
+            )
+        except Exception as exc:
+            self.last_error = type(exc).__name__
+            return False
+        if bus is None:
+            self.last_error = "bus_unavailable"
+            return False
+        self._bus = bus
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"board-watch-bus-{self.topic}",
+            daemon=True,
+        )
+        self._thread.start()
+        return True
+
+    def _on_envelope(self, envelope: Any) -> None:
+        payload = dict(envelope.payload) if isinstance(getattr(envelope, "payload", None), dict) else {}
+        payload.setdefault("envelope_ts", getattr(envelope, "ts", ""))
+        payload.setdefault("envelope_sender", getattr(envelope, "sender", ""))
+        payload.setdefault("envelope_kind", getattr(envelope, "kind", "wake"))
+        with self._cond:
+            self._events.append(payload)
+            self._cond.notify_all()
+
+    def _run(self) -> None:
+        try:
+            self._bus.subscribe(
+                [self.topic],
+                self._on_envelope,
+                catch_up=True,
+                stop_event=self._stop_event,
+            )
+        except Exception as exc:
+            with self._cond:
+                self.last_error = type(exc).__name__
+                self._failed = True
+                self._cond.notify_all()
+
+    def wait(self, timeout: float) -> list[dict[str, Any]]:
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._cond:
+            while not self._events and not self._failed and not self._stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(timeout=remaining)
+            if self._events:
+                batch = list(self._events)
+                self._events.clear()
+                return batch
+            if self._failed:
+                raise BusFallbackError(self.last_error or "bus disconnected")
+            return []
+
+    def close(self) -> None:
+        self._stop_event.set()
+        with self._cond:
+            self._cond.notify_all()
+        if self._bus is not None:
+            try:
+                self._bus.close()
+            except Exception:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+
+
+def evaluate_bus_wake(
+    event: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    repo: str,
+    issue: int,
+    ignore_prefixes: tuple[str, ...],
+    now_iso: str,
+    only_to: tuple[str, ...] = (),
+    ignore_sessions: tuple[str, ...] = (),
+) -> tuple[list[BoardPost], bool, dict[str, Any]]:
+    """Process one Plane 1 bus wake payload.
+
+    Returns ``(posts, trigger_poll, next_state)``:
+    - Structured wake with ``comment_id`` + ``first_line`` returns ``posts`` (if
+      not already seen or filtered) and records ``bus_seen_ids`` so the next
+      GitHub fallback poll does not re-emit it.
+    - Bare wake trigger (without ``comment_id`` + ``first_line``) returns
+      ``trigger_poll=True`` so ``run_watcher`` performs an immediate GitHub poll.
+    """
+    next_state = dict(state)
+    ev_repo = event.get("repo")
+    if isinstance(ev_repo, str) and ev_repo.strip() and ev_repo.strip().lower() != repo.lower():
+        return [], False, next_state
+    ev_issue = event.get("issue")
+    if ev_issue is not None:
+        try:
+            if int(ev_issue) != issue:
+                return [], False, next_state
+        except (TypeError, ValueError):
+            return [], False, next_state
+
+    raw_cid = event.get("comment_id")
+    raw_line = event.get("first_line")
+    if not isinstance(raw_cid, int) or isinstance(raw_cid, bool) or not isinstance(raw_line, str) or not raw_line.strip():
+        return [], True, next_state
+
+    cid = raw_cid
+    kind = str(event.get("kind") or "BOARD").upper()
+    if kind not in ("BOARD", "EDIT"):
+        kind = "BOARD"
+    ts = str(
+        event.get("created_at")
+        or event.get("updated_at")
+        or event.get("envelope_ts")
+        or now_iso
+    )
+
+    prev_id = state.get("last_comment_id")
+    raw_seen = state.get("seen_updates")
+    seen: dict[str, str] = (
+        {str(k): str(v) for k, v in raw_seen.items()} if isinstance(raw_seen, dict) else {}
+    )
+    raw_bus_seen = state.get("bus_seen_ids")
+    bus_seen: dict[str, str] = (
+        {str(k): str(v) for k, v in raw_bus_seen.items()} if isinstance(raw_bus_seen, dict) else {}
+    )
+
+    if kind == "BOARD":
+        if prev_id is not None and cid <= int(prev_id):
+            return [], False, next_state
+        if str(cid) in bus_seen:
+            return [], False, next_state
+    else:
+        recorded = max(seen.get(str(cid), ""), bus_seen.get(str(cid), ""))
+        if recorded and ts <= recorded:
+            return [], False, next_state
+
+    bus_seen[str(cid)] = max(ts, bus_seen.get(str(cid), ""))
+    next_state["bus_seen_ids"] = _prune_seen(bus_seen)
+    next_state["last_check_utc"] = now_iso
+    next_state["last_bus_wake_utc"] = now_iso
+
+    first_line = sanitize_first_line(raw_line)
+    if is_ignored(first_line, ignore_prefixes) or is_ignored_session(first_line, ignore_sessions):
+        return [], False, next_state
+    routing_line = sanitize_first_line(raw_line, limit=4000)
+    if not passes_addressee_filter(routing_line, only_to):
+        return [], False, next_state
+    if only_to and kind == "EDIT" and _header_post_type(first_line) == "STATE":
+        return [], False, next_state
+
+    return [BoardPost(comment_id=cid, created_at=ts, first_line=first_line, kind=kind)], False, next_state
+
+
+def publish_board_wake(
+    *,
+    repo: str = DEFAULT_REPO,
+    issue: int = DEFAULT_ISSUE,
+    sender: str = "board-watch",
+    comment_id: int | None = None,
+    created_at: str | None = None,
+    first_line: str | None = None,
+    kind: str = "BOARD",
+    topic: str | None = None,
+    bus_factory: Callable[[], Any] | None = None,
+) -> bool:
+    """Best-effort publish of a content-free wake event to the Plane 1 bus.
+
+    Returns True if published, False if bus is unconfigured or unreachable
+    (never raises so callers posting to GitHub #426 are unaffected).
+    """
+    if bus_factory is None and not is_bus_configured():
+        return False
+    resolved_topic = (
+        topic
+        or os.environ.get("AGENT_BUS_TOPIC", "").strip()
+        or default_bus_topic(repo, issue)
+    )
+    payload: dict[str, Any] = {"repo": repo, "issue": issue}
+    if comment_id is not None:
+        payload["comment_id"] = int(comment_id)
+    if created_at:
+        payload["created_at"] = created_at
+    if first_line:
+        payload["first_line"] = sanitize_first_line(first_line, limit=400)
+    if kind in ("BOARD", "EDIT"):
+        payload["kind"] = kind
+    bus = None
+    try:
+        bus = bus_factory() if bus_factory is not None else _build_default_agent_bus()
+        if bus is None:
+            return False
+        bus.publish(resolved_topic, payload, kind="wake", sender=sender)
+        return True
+    except Exception:
+        return False
+    finally:
+        if bus is not None:
+            try:
+                bus.close()
+            except Exception:
+                pass
 
 
 def run_watcher(
@@ -716,6 +1027,9 @@ def run_watcher(
     only_to: tuple[str, ...] = (),
     ignore_sessions: tuple[str, ...] = (),
     session_provided: bool = True,
+    bus_listener: Any = None,
+    bus_topic: str | None = None,
+    bus_enabled: bool = False,
 ) -> int:
     stream = sys.stdout if out is None else out
     lock_path = state_path.with_suffix(".lock")
@@ -755,6 +1069,7 @@ def run_watcher(
 
     effective_sessions = ignore_sessions
     owner_written = False
+    active_bus: Any = None
     try:
         try:
             state = load_state(state_path) or {}
@@ -780,6 +1095,22 @@ def run_watcher(
         except Exception as exc:
             print(f"ERROR board_watch token: {type(exc).__name__}", file=stream, flush=True)
             return 2
+        if not once:
+            if bus_listener is not None:
+                try:
+                    if bus_listener.start():
+                        active_bus = bus_listener
+                except Exception:
+                    active_bus = None
+            elif bus_enabled and is_bus_configured():
+                resolved_topic = (
+                    bus_topic
+                    or os.environ.get("AGENT_BUS_TOPIC", "").strip()
+                    or default_bus_topic(repo, issue)
+                )
+                candidate = AzureBusWakeListener(topic=resolved_topic, state_path=state_path)
+                if candidate.start():
+                    active_bus = candidate
         deadline = clock_fn() + max_seconds
         consecutive_errors = 0
 
@@ -832,8 +1163,71 @@ def run_watcher(
             remaining = deadline - clock_fn()
             if remaining <= 0:
                 return 0
-            sleep_fn(min(interval, remaining))
+            wait_budget = min(interval, remaining)
+            if active_bus is not None:
+                wait_until = clock_fn() + wait_budget
+                while True:
+                    slice_wait = wait_until - clock_fn()
+                    if slice_wait <= 0:
+                        break
+                    try:
+                        events = active_bus.wait(slice_wait)
+                    except Exception:
+                        # Seamless automatic fallback to GitHub polling.
+                        try:
+                            active_bus.close()
+                        except Exception:
+                            pass
+                        active_bus = None
+                        rem = wait_until - clock_fn()
+                        if rem > 0:
+                            sleep_fn(rem)
+                        break
+                    if not events:
+                        break
+                    bus_posts: list[BoardPost] = []
+                    trigger_poll = False
+                    state_dirty = False
+                    for ev in events:
+                        ev_posts, ev_trigger, next_state = evaluate_bus_wake(
+                            ev,
+                            state,
+                            repo=repo,
+                            issue=issue,
+                            ignore_prefixes=ignore_prefixes,
+                            now_iso=now_fn(),
+                            only_to=only_to,
+                            ignore_sessions=effective_sessions,
+                        )
+                        if effective_sessions and next_state != state:
+                            next_state["session_tag"] = effective_sessions[0]
+                        if next_state != state:
+                            state = next_state
+                            state_dirty = True
+                        bus_posts.extend(ev_posts)
+                        if ev_trigger:
+                            trigger_poll = True
+                    if bus_posts:
+                        for post in bus_posts:
+                            print(
+                                f"{post.kind} {post.comment_id} {post.created_at} {post.first_line}",
+                                file=stream,
+                                flush=True,
+                            )
+                        save_state(state_path, state)
+                        return 1
+                    if state_dirty:
+                        save_state(state_path, state)
+                    if trigger_poll:
+                        break
+            else:
+                sleep_fn(wait_budget)
     finally:
+        if active_bus is not None:
+            try:
+                active_bus.close()
+            except Exception:
+                pass
         try:
             if owner_written:
                 write_lock_owner(lock_handle, owner_session, clean_exit=True)
@@ -1064,6 +1458,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Parent session URI for --print-child-prompts.",
     )
+    parser.add_argument(
+        "--bus-topic",
+        default=None,
+        help="Override Plane 1 Azure Web PubSub bus topic (defaults to AGENT_BUS_TOPIC or board.<repo>.<issue>).",
+    )
+    parser.add_argument(
+        "--no-bus",
+        action="store_true",
+        help="Disable Plane 1 Azure Web PubSub fast-wake even when AGENT_BUS_* env vars are set.",
+    )
+    parser.add_argument(
+        "--publish-wake",
+        action="store_true",
+        help="Best-effort publish a content-free wake event to the Plane 1 bus and exit 0.",
+    )
+    parser.add_argument(
+        "--comment-id",
+        type=int,
+        default=None,
+        help="Optional GitHub comment ID to attach to --publish-wake.",
+    )
+    parser.add_argument(
+        "--first-line",
+        default=None,
+        help="Optional sanitized board header line to attach to --publish-wake.",
+    )
+    parser.add_argument(
+        "--sender",
+        default="board-watch",
+        help="Sender tag for --publish-wake envelopes.",
+    )
     args = parser.parse_args(argv)
     if args.interval < MIN_INTERVAL_SECONDS:
         parser.error(f"--interval must be at least {MIN_INTERVAL_SECONDS} seconds")
@@ -1113,6 +1538,17 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(json.dumps(payloads, indent=2), flush=True)
         return 0
+    if args.publish_wake:
+        publish_board_wake(
+            repo=args.repo,
+            issue=args.issue,
+            sender=args.sender,
+            comment_id=args.comment_id,
+            created_at=utc_now(),
+            first_line=args.first_line,
+            topic=args.bus_topic,
+        )
+        return 0
     if args.check_liveness:
         if args.sleep:
             time.sleep(args.sleep)
@@ -1139,6 +1575,8 @@ def main(argv: list[str] | None = None) -> int:
         only_to=tuple(args.only_to or ()),
         ignore_sessions=sessions,
         session_provided=bool(args.sessions),
+        bus_topic=args.bus_topic,
+        bus_enabled=not args.no_bus,
     )
 
 

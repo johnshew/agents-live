@@ -72,11 +72,12 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   Labels are scoped to one role on one receiving board (`<owner>/<repo>#<issue>`);
   the next label is at least the highest seen there for that role plus one.
   **Immediately before each post, check recent live board comments** using
-  `gh api 'repos/<owner>/<repo>/issues/<issue>/comments?since=<ISO-UTC>&per_page=100' --paginate --jq '.[].body'`
+  `python .agents/tools/board_read.py --repo <owner>/<repo> --issue <issue> --since <ISO-UTC>`
+  (or `--tail 20` when no watermark is set)
   with the repository and issue of the board receiving the post, not always
-  the executive board. Use section 6's per-process authentication and a
-  concrete UTC timestamp covering the interval since the last reconciliation
-  of that same board. Manually reconcile that role's highest recent label
+  the executive board. Do not hand-roll ad-hoc `gh api .../comments` one-liners
+  with `sort`/`direction` (GitHub ignores those params and returns the oldest
+  comments). Manually reconcile that role's highest recent label
   with that board's `STATE` and persisted sequence, then reserve a label with
   `board_post_check.py --next-label <role> --seq-file .local/board-seq-<owner>-<repo>-<issue>.json --min-next <N>`
   where `<N>` is at least the reconciled maximum plus one. Keep a separate
@@ -361,22 +362,38 @@ turns and an independent sweep can still surface it.
   bind the verified candidate in that process (not the stored-only snippets
   above); never silently reuse a different inherited token. See the
   [Copilot CLI container runbook](harness-copilot.md#linux-token-only-containers).
-- **No unfiltered pagination during coordinator turns:** Always query
-  `repos/<owner>/<repo>/issues/<issue>/comments?since=<ISO-UTC>&per_page=100`
-  for the receiving board, using a concrete UTC timestamp or that board's
+- **Deterministic ad-hoc reads and reply waits (`board_read.py`):** Never
+  hand-roll ad-hoc `gh api .../issues/<n>/comments` one-liners (GitHub's REST
+  issue-comments endpoint silently ignores `sort` and `direction` and returns
+  the oldest comments). Use `python .agents/tools/board_read.py` instead:
+  - Latest N comments: `python .agents/tools/board_read.py --tail 10`
+    (defaults to `--repo johnshew/life --issue 426`; uses GraphQL backward
+    pagination so even boards with hundreds of comments return the actual
+    newest posts in one request).
+  - Strictly newer comments: `--since-id <comment_id>` or `--since <ISO8601>`.
+  - Header filters: `--from <role>`, `--to <recipient>`, `--re <msg_id>`.
+  - Wait for a reply: `--wait-for <msg_id> --timeout 300 --interval 15`
+    (exits `0` on match, `1` on timeout).
+  - Output modes: compact 1-line summary by default, `--full` for full bodies,
+    or `--json` for structured records.
+- **No unfiltered pagination during coordinator turns:** Always bound board
+  reads with `board_read.py --tail N`, `--since-id <id>`, or `--since <ISO-UTC>`
+  (or `repos/<owner>/<repo>/issues/<issue>/comments?since=<ISO-UTC>&per_page=100`
+  when invoking REST directly), using a concrete UTC timestamp or that board's
   saved watermark. `--paginate` is allowed only with that filter; never
   start at page 1 of all comments on any board.
   Fetch known `STATE` comments directly by comment ID instead of rescanning
   history, and leave full-history reconciliation to a worker.
 - **Fresh-session reads:** When joining a board cold, read only (1) the issue
   body, (2) each active role's editable `STATE` comment, and (3) comments from
-  the last 24–48 hours using `?since=<ISO-UTC>&per_page=100`. Never dump the
+  the last 24–48 hours using `board_read.py --since <ISO-UTC>`. Never dump the
   entire comment history into context.
 - **Board rollover (~500 comments or monthly):** When the board approaches
   ~500 comments or at the start of a new month, `cos` opens a fresh pinned
   board issue carrying over only active `STATE` summaries and open `ASK`s,
   posts a pointer link on the old issue and closes/locks it, and updates
-  `DEFAULT_ISSUE` in `agent-standards` (`tools/board_watch.py`).
+  `DEFAULT_ISSUE` in `agent-standards` (`tools/board_watch.py` and
+  `tools/board_read.py`).
 
 ## 7. Multi-board topology and routing
 

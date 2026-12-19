@@ -67,7 +67,7 @@ so its on-demand link resolves.
 | [UPSTREAM.json](UPSTREAM.json) | Manifest | Tool-only | Upstream repo, synced commit SHA, repo-relative paths, per-file SHA-256 hashes |
 
 Shared deterministic tools shipped alongside Wave 1: `board_watch.py`,
-`board_post_check.py`, `sync_common.py`, and `heartbeat.py`.
+`board_read.py`, `board_post_check.py`, `sync_common.py`, and `heartbeat.py`.
 Vendor [the model policy](delegation-models.json) and
 [its checker](../tools/delegation_models.py) with `board_watch.py` and the
 delegation runbooks. Use their existing `common/` and `tools/` layout and
