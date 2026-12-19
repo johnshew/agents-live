@@ -1564,5 +1564,292 @@ class EditAndFilterTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
 
 
+class _FakeBusListener:
+    def __init__(
+        self,
+        responses: list[list[dict[str, object]] | BaseException],
+        *,
+        start_ok: bool = True,
+        start_error: BaseException | None = None,
+    ) -> None:
+        self._responses = list(responses)
+        self._start_ok = start_ok
+        self._start_error = start_error
+        self.started = False
+        self.closed = False
+        self.wait_calls = 0
+
+    def start(self) -> bool:
+        if self._start_error is not None:
+            raise self._start_error
+        self.started = self._start_ok
+        return self._start_ok
+
+    def wait(self, timeout: float) -> list[dict[str, object]]:
+        self.wait_calls += 1
+        if not self._responses:
+            return []
+        item = self._responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class BusWakeAndFallbackTests(unittest.TestCase):
+    def test_is_bus_configured_and_default_topic(self) -> None:
+        self.assertEqual(bw.default_bus_topic("johnshew/life", 426), "board.johnshew.life.426")
+        self.assertFalse(bw.is_bus_configured({}))
+        self.assertFalse(bw.is_bus_configured({"AGENT_BUS_API_URL": "https://x/api", "AGENT_BUS_TOKEN": "t"}))
+        self.assertTrue(
+            bw.is_bus_configured(
+                {
+                    "AGENT_BUS_API_URL": "https://x/api",
+                    "AGENT_BUS_TOKEN": "t",
+                    "AGENT_BUS_KEY": "k",
+                }
+            )
+        )
+        self.assertTrue(
+            bw.is_bus_configured(
+                {
+                    "AGENT_BUS_API_URL": "https://x/api",
+                    "AGENT_BUS_TOKEN": "t",
+                    "AGENT_BUS_KEY_FILE": "/tmp/key",
+                }
+            )
+        )
+
+    def test_bus_structured_wake_emits_immediately_and_dedups_against_fallback_poll(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            bw.save_state(sp, {"last_comment_id": 100, "since": "2026-12-18T12:00:00Z"})
+
+            sleeps: list[float] = []
+            bus = _FakeBusListener(
+                [
+                    [
+                        {
+                            "repo": "johnshew/life",
+                            "issue": 426,
+                            "comment_id": 102,
+                            "created_at": "2026-12-18T12:01:00Z",
+                            "first_line": "[wc @ copilot | host-aaaaaaaa | s-bbbb2222] HANDOFF (TO: cos): ready",
+                            "kind": "BOARD",
+                        }
+                    ]
+                ]
+            )
+            out = io.StringIO()
+            rc = bw.run_watcher(
+                repo="johnshew/life",
+                issue=426,
+                state_path=sp,
+                ignore_prefixes=(),
+                interval=60,
+                max_seconds=300,
+                once=False,
+                seed_id=None,
+                fetcher=lambda *a, **kw: bw.FetchResult(304, '"e1"', []),
+                token_provider=lambda: "tok",
+                sleep_fn=sleeps.append,
+                clock_fn=lambda: 0.0,
+                now_fn=lambda: "2026-12-18T12:01:01Z",
+                out=out,
+                only_to=("cos",),
+                ignore_sessions=("s-aaaa1111",),
+                bus_listener=bus,
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(sleeps, [])
+            self.assertTrue(bus.started)
+            self.assertTrue(bus.closed)
+            self.assertEqual(
+                out.getvalue().strip(),
+                "BOARD 102 2026-12-18T12:01:00Z [wc @ copilot | host-aaaaaaaa | s-bbbb2222] HANDOFF (TO: cos): ready",
+            )
+
+            # Subsequent fallback poll returns BOTH comment 101 (missed by bus) and 102 (already woken via bus).
+            # Comment 102 must NOT be emitted twice; comment 101 MUST still be emitted.
+            rc2, out2 = _poll(
+                sp,
+                [
+                    _c(101, "[legacy @ copilot] STATUS (TO: cos): missed bus", created="2026-12-18T12:00:30Z"),
+                    _c(102, "[wc @ copilot | host-aaaaaaaa | s-bbbb2222] HANDOFF (TO: cos): ready", created="2026-12-18T12:01:00Z"),
+                ],
+                only_to=("cos",),
+                ignore_sessions=("s-aaaa1111",),
+            )
+            self.assertEqual(rc2, 1)
+            self.assertIn("BOARD 101 ", out2)
+            self.assertNotIn("BOARD 102 ", out2)
+
+            # Later in-place edit of comment 102 still wakes as EDIT.
+            rc3, out3 = _poll(
+                sp,
+                [
+                    _c(
+                        102,
+                        "[wc @ copilot | host-aaaaaaaa | s-bbbb2222] HANDOFF (TO: cos): updated",
+                        created="2026-12-18T12:01:00Z",
+                        updated="2026-12-18T12:05:00Z",
+                    )
+                ],
+                only_to=("cos",),
+                ignore_sessions=("s-aaaa1111",),
+            )
+            self.assertEqual(rc3, 1)
+            self.assertTrue(out3.startswith("EDIT 102 2026-12-18T12:05:00Z "))
+
+    def test_bus_bare_wake_triggers_immediate_poll_without_sleeping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            bw.save_state(sp, {"last_comment_id": 100, "since": "2026-12-18T12:00:00Z"})
+
+            polls = iter(
+                [
+                    bw.FetchResult(304, '"e1"', []),
+                    bw.FetchResult(
+                        200,
+                        '"e2"',
+                        [_c(101, "[wc @ copilot] STATUS (TO: cos): fast poll", created="2026-12-18T12:00:10Z")],
+                    ),
+                ]
+            )
+            sleeps: list[float] = []
+            bus = _FakeBusListener([[{"repo": "johnshew/life", "issue": 426}]])
+            out = io.StringIO()
+            rc = bw.run_watcher(
+                repo="johnshew/life",
+                issue=426,
+                state_path=sp,
+                ignore_prefixes=(),
+                interval=60,
+                max_seconds=300,
+                once=False,
+                seed_id=None,
+                fetcher=lambda *a, **kw: next(polls),
+                token_provider=lambda: "tok",
+                sleep_fn=sleeps.append,
+                clock_fn=lambda: 0.0,
+                now_fn=lambda: "2026-12-18T12:00:11Z",
+                out=out,
+                bus_listener=bus,
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(sleeps, [])
+            self.assertIn("BOARD 101 ", out.getvalue())
+
+    def test_bus_disconnect_falls_back_seamlessly_to_github_polling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            bw.save_state(sp, {"last_comment_id": 100, "since": "2026-12-18T12:00:00Z"})
+
+            polls = iter(
+                [
+                    bw.FetchResult(304, '"e1"', []),
+                    bw.FetchResult(
+                        200,
+                        '"e2"',
+                        [_c(101, "[wc @ copilot] STATUS (TO: cos): via fallback poll", created="2026-12-18T12:01:00Z")],
+                    ),
+                ]
+            )
+            sleeps: list[float] = []
+            bus = _FakeBusListener([bw.BusFallbackError("ws disconnected")])
+            out = io.StringIO()
+            rc = bw.run_watcher(
+                repo="johnshew/life",
+                issue=426,
+                state_path=sp,
+                ignore_prefixes=(),
+                interval=60,
+                max_seconds=300,
+                once=False,
+                seed_id=None,
+                fetcher=lambda *a, **kw: next(polls),
+                token_provider=lambda: "tok",
+                sleep_fn=sleeps.append,
+                clock_fn=lambda: 0.0,
+                now_fn=lambda: "2026-12-18T12:01:01Z",
+                out=out,
+                bus_listener=bus,
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(sleeps, [60.0])
+            self.assertTrue(bus.closed)
+            self.assertIn("BOARD 101 ", out.getvalue())
+            self.assertNotIn("ERROR", out.getvalue())
+
+    def test_bus_start_failure_and_unconfigured_bus_fall_back_to_polling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            bw.save_state(sp, {"last_comment_id": 100, "since": "2026-12-18T12:00:00Z"})
+
+            for case, bus in (
+                ("start_false", _FakeBusListener([], start_ok=False)),
+                ("start_raises", _FakeBusListener([], start_error=RuntimeError("boom"))),
+                ("unconfigured", None),
+            ):
+                with self.subTest(case=case):
+                    bw.save_state(sp, {"last_comment_id": 100, "since": "2026-12-18T12:00:00Z"})
+                    polls = iter(
+                        [
+                            bw.FetchResult(304, '"e1"', []),
+                            bw.FetchResult(
+                                200,
+                                '"e2"',
+                                [_c(101, "[wc @ copilot] STATUS: polled", created="2026-12-18T12:01:00Z")],
+                            ),
+                        ]
+                    )
+                    sleeps: list[float] = []
+                    out = io.StringIO()
+                    with mock.patch.dict(os.environ, {}, clear=True):
+                        rc = bw.run_watcher(
+                            repo="johnshew/life",
+                            issue=426,
+                            state_path=sp,
+                            ignore_prefixes=(),
+                            interval=60,
+                            max_seconds=300,
+                            once=False,
+                            seed_id=None,
+                            fetcher=lambda *a, **kw: next(polls),
+                            token_provider=lambda: "tok",
+                            sleep_fn=sleeps.append,
+                            clock_fn=lambda: 0.0,
+                            now_fn=lambda: "2026-12-18T12:01:01Z",
+                            out=out,
+                            bus_listener=bus,
+                            bus_enabled=(bus is None),
+                        )
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(sleeps, [60.0])
+                    self.assertIn("BOARD 101 ", out.getvalue())
+
+    def test_delayed_bus_wake_for_already_polled_comment_is_ignored(self) -> None:
+        state = {"last_comment_id": 105, "since": "2026-12-18T12:05:00Z"}
+        posts, trigger, next_state = bw.evaluate_bus_wake(
+            {
+                "repo": "johnshew/life",
+                "issue": 426,
+                "comment_id": 105,
+                "created_at": "2026-12-18T12:05:00Z",
+                "first_line": "[wc @ copilot] STATUS: already seen",
+            },
+            state,
+            repo="johnshew/life",
+            issue=426,
+            ignore_prefixes=(),
+            now_iso="2026-12-18T12:05:05Z",
+        )
+        self.assertEqual(posts, [])
+        self.assertFalse(trigger)
+        self.assertEqual(next_state, state)
+
+
 if __name__ == "__main__":
     unittest.main()

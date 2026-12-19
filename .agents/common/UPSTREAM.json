@@ -1,12 +1,12 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "e4a04d45649b6c5f0f9f13e058844fdce08bd992",
-  "synced_at_utc": "2026-12-15T14:53:14Z",
+  "synced_sha": "413e28646f64886dc0c92b654b8e658363ebfd13",
+  "synced_at_utc": "2026-12-19T04:31:14Z",
   "wave": 1,
   "files": {
     "common/README.md": {
       "local_path": ".agents/common/README.md",
-      "sha256": "7fea6d11e09f364015d22fba0f2c1bbfac5e4d277faa2b2ea153d3c7d845fb12"
+      "sha256": "ce97d7035c8a50059568cc3d6ed9530426e77d41da04e658a29f602f10dad4e3"
     },
     "common/core-principles.md": {
       "local_path": ".agents/common/core-principles.md",
@@ -18,7 +18,7 @@
     },
     "common/board.md": {
       "local_path": ".agents/common/board.md",
-      "sha256": "959d9ad65cec6c004b6ce5d8c494b345c659d4160a8ebf16dbb48ade379e6834"
+      "sha256": "af0e233e01be45fe13ab9ff7136a108712017bf719385603d095db0f1388f62a"
     },
     "common/delegation-and-slices.md": {
       "local_path": ".agents/common/delegation-and-slices.md",
@@ -50,7 +50,7 @@
     },
     "tools/board_watch.py": {
       "local_path": ".agents/tools/board_watch.py",
-      "sha256": "9c90b118e07a0551acda572a8e7c7e428f94c71a65bf5d0fc7a27163f8f1194e"
+      "sha256": "ed791593541f5b0b185f30f148826f384cdc82c0fa38a01f04e306068443e3bf"
     },
     "tools/board_post_check.py": {
       "local_path": ".agents/tools/board_post_check.py",
@@ -66,7 +66,7 @@
     },
     "tools/test_board_watch.py": {
       "local_path": ".agents/tools/test_board_watch.py",
-      "sha256": "ce6fd72dd622ecbe513720b714732854be6fadf1ced2d132116ddaf558c855ab"
+      "sha256": "0401ee2cfb933823dc45029d99f70bf695c3dd5318eddc423a2d47850ce48765"
     },
     "tools/test_board_post_check.py": {
       "local_path": ".agents/tools/test_board_post_check.py",
@@ -115,6 +115,110 @@
     "tools/test_delegation_models.py": {
       "local_path": ".agents/tools/test_delegation_models.py",
       "sha256": "f08ac19074d64987a1ac9386c90b2931210a344c74605f0bd3637564e0b1df52"
+    },
+    "tools/board_read.py": {
+      "local_path": ".agents/tools/board_read.py",
+      "sha256": "6e82aac5eaef1f11af9afce0d9a7636bfb3dcb6a5167151855f06ab8449c7107"
+    },
+    "tools/test_board_read.py": {
+      "local_path": ".agents/tools/test_board_read.py",
+      "sha256": "a1018d93e861e1c9ddfecddce26f5bbb463b47ede66d2c75208f29c96e95f870"
+    },
+    "tools/bus/__init__.py": {
+      "local_path": ".agents/tools/bus/__init__.py",
+      "sha256": "2e143abfcbf00ec95118188813561945ec70691003c135dbce32140b3e2000a4"
+    },
+    "tools/bus/__main__.py": {
+      "local_path": ".agents/tools/bus/__main__.py",
+      "sha256": "4b7b7d5a8ee76442c3e732988755dec834eeba91252861480695116789707778"
+    },
+    "tools/bus/azure_webpubsub.py": {
+      "local_path": ".agents/tools/bus/azure_webpubsub.py",
+      "sha256": "5833df4c004c2082b057a37e79b80b361b378dc76d57708cf03e8c8f479fb13b"
+    },
+    "tools/bus/bus.py": {
+      "local_path": ".agents/tools/bus/bus.py",
+      "sha256": "32709618a54009ecf3a7d94d227ec51bc87bda5811c5352718b4377341a4f761"
+    },
+    "tools/bus/cli.py": {
+      "local_path": ".agents/tools/bus/cli.py",
+      "sha256": "82fb8de93ca250497a5f1053a03738c04d9343266b7349b81f1b83372ef2d117"
+    },
+    "tools/bus/crypto.py": {
+      "local_path": ".agents/tools/bus/crypto.py",
+      "sha256": "4d8f7e477a654a25679c77929732902dbe9cfc2b720e0561d8391be0b7684684"
+    },
+    "tools/bus/envelope.py": {
+      "local_path": ".agents/tools/bus/envelope.py",
+      "sha256": "a4b6b0e245b118a27bea72b8bdd716baf0cd79088c4e7e8910a4ceedbbd70c16"
+    },
+    "tools/bus/functions/__init__.py": {
+      "local_path": ".agents/tools/bus/functions/__init__.py",
+      "sha256": "654149882f926cd863049cc2c9167285f616c550c3481b6eaa6f60d7897eaec9"
+    },
+    "tools/bus/functions/auth.py": {
+      "local_path": ".agents/tools/bus/functions/auth.py",
+      "sha256": "27fae2b9e59db6560cce44b5fe1ef99261cdce4ca89ed9f8348b50fd4969da64"
+    },
+    "tools/bus/functions/function_app.py": {
+      "local_path": ".agents/tools/bus/functions/function_app.py",
+      "sha256": "f6351142e276f1624875288bf1569fd9601f580d8c9f016d5b4437c7d1ade437"
+    },
+    "tools/bus/functions/handlers.py": {
+      "local_path": ".agents/tools/bus/functions/handlers.py",
+      "sha256": "4e2743c61795895a2350dcb50468c78fe599085dfb758f637a8a57fd4a1af8cf"
+    },
+    "tools/bus/functions/host.json": {
+      "local_path": ".agents/tools/bus/functions/host.json",
+      "sha256": "13afb1d31f4e36fd52c51479aaff6b088cfb01d95aa42ffbd2d58ca1d24784f4"
+    },
+    "tools/bus/functions/local.settings.example.json": {
+      "local_path": ".agents/tools/bus/functions/local.settings.example.json",
+      "sha256": "409dde013d56b10358d38e3de38403c30299ba78c3dab4da08bd63e61b3a9cd6"
+    },
+    "tools/bus/functions/pubsub.py": {
+      "local_path": ".agents/tools/bus/functions/pubsub.py",
+      "sha256": "f05f619e1329f2a28a530c837005b0b15d5537ed1c0b32a3a44b019f8c85a1a3"
+    },
+    "tools/bus/functions/requirements.txt": {
+      "local_path": ".agents/tools/bus/functions/requirements.txt",
+      "sha256": "c5b6d917dcedc7f521447721c6576279308f86e6c5340252b1336f6679dfa0a0"
+    },
+    "tools/bus/functions/store.py": {
+      "local_path": ".agents/tools/bus/functions/store.py",
+      "sha256": "2cdb743e8eaa9ee30a4b924df1556e50fe18e64edd92d1fba7e96fabc18f8a90"
+    },
+    "tools/bus/tests/conftest.py": {
+      "local_path": ".agents/tools/bus/tests/conftest.py",
+      "sha256": "5916f033f00a8ab1602cf721e5e17db13c61c9ce2cbdbfc6f8ebe39f09025ab8"
+    },
+    "tools/bus/tests/test_azure_transport.py": {
+      "local_path": ".agents/tools/bus/tests/test_azure_transport.py",
+      "sha256": "04ee2cc2d45e94cc4e6f9c62a39c1fb4d9d2eb67da2004681dbb2fe5e18eac2a"
+    },
+    "tools/bus/tests/test_board_watch_bus.py": {
+      "local_path": ".agents/tools/bus/tests/test_board_watch_bus.py",
+      "sha256": "8b38d8461f1187d44b464843730f4f974f2367060cde369da5e8e815d6286fda"
+    },
+    "tools/bus/tests/test_bus.py": {
+      "local_path": ".agents/tools/bus/tests/test_bus.py",
+      "sha256": "f868eb11876433382eda868fd2411e2005bf4c26bf626bf4cd7bade17dcb68ec"
+    },
+    "tools/bus/tests/test_crypto.py": {
+      "local_path": ".agents/tools/bus/tests/test_crypto.py",
+      "sha256": "e5ae9e149f9b222b6dca4d108abf4a92f3102cd7903b3825bcdd08e33622ca0f"
+    },
+    "tools/bus/tests/test_envelope.py": {
+      "local_path": ".agents/tools/bus/tests/test_envelope.py",
+      "sha256": "ec65815e77a604424a3da8a7d309ef31a56b25e421cc5e4afc4c382f77aaf40c"
+    },
+    "tools/bus/tests/test_functions.py": {
+      "local_path": ".agents/tools/bus/tests/test_functions.py",
+      "sha256": "22e84d3791cbb4920f66f718b58f72745ab1e564998b2e19c45459c5b963e7e7"
+    },
+    "tools/bus/transport.py": {
+      "local_path": ".agents/tools/bus/transport.py",
+      "sha256": "b4c1aa359d6b5c9c2ddc6ed1f8b3df83626ca36e17fdf26133873b204d3bfc0c"
     }
   }
 }
