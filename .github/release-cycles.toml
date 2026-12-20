@@ -3,9 +3,17 @@ development_branch = "main"
 default_cycle = "6.9.6"
 
 [cycles."6.9.6"]
-branch = "main"
+branch = "release/6.9.6"
+selected_rc = "6.9.6rc4"
 next_rc = "6.9.6rc5"
-recommendation = "6.9.6rc4 passed all cold-path preparation gates, isolated acceptance (accepted=true, operational=true), and live Windows host activation on host-bce24f2e (verifying #691, #692, and #696 live, doctor --all-repos green, and two consecutive on-time 5-minute maintenance launches plus clock and watcher runs). 6.9.6rc4 is ready for developer review; PyPI publication remains held for explicit developer approval."
+recommendation = "Developer approved 6.9.6rc4 for stable 6.9.6 publication on 2026-12-20 (Decision 114A). Finalize and publish from retained 6.9.6rc4 on release/6.9.6."
+
+[cycles."6.9.6".approval]
+decision = "approved"
+attempt = "6.9.6rc4"
+commit = "7bf70597c2096bb373bda64df01bfc88a120a6c8"
+wheel_sha256 = "556dc3d9b98edf66f4c4d8bd9c95331d6bb1d05687aeeb7ddc952d3cc671fa9e"
+decided_on = "2026-12-20"
 
 [cycles."6.9.6".issues]
 delivered = [622, 656, 668, 671, 681, 683, 691, 692, 696]
