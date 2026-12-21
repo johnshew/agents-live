@@ -4018,6 +4018,194 @@ class TestRuntimeProcessPolicy(unittest.TestCase):
             self.assertTrue(aged.acquire(), "an aged unreadable lock is taken")
             aged.release()
 
+    def test_run_lock_retries_windows_sharing_violation_on_acquire_and_release(self) -> None:
+        from agents_live import paths as paths_module
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            lock = _RunLock(root, "sample")
+            lock.path.parent.mkdir(parents=True)
+            lock.path.write_text(
+                json.dumps({"created": 0, "pid": 2**30}),
+                encoding="ascii",
+            )
+            original_unlink = Path.unlink
+            attempts = {"count": 0}
+
+            def flaky_unlink(self_path: Path, missing_ok: bool = False) -> None:
+                if self_path == lock.path and attempts["count"] in (0, 2):
+                    attempts["count"] += 1
+                    raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+                attempts["count"] += 1
+                original_unlink(self_path, missing_ok=missing_ok)
+
+            with (
+                mock.patch.object(Path, "unlink", flaky_unlink),
+                mock.patch.object(paths_module.time, "sleep"),
+            ):
+                self.assertTrue(lock.acquire())
+                lock.release()
+            self.assertFalse(lock.path.exists())
+            self.assertEqual(4, attempts["count"])
+
+            # Persistent sharing violation on release must not crash the watcher
+            # and must mark the lock stale so the next run can proceed.
+            self.assertTrue(lock.acquire())
+            with (
+                mock.patch.object(paths_module, "_REPLACE_DEADLINE_SECONDS", 0.0),
+                mock.patch.object(
+                    Path, "unlink",
+                    side_effect=PermissionError(13, "still held by another process"),
+                ),
+            ):
+                lock.release()
+            self.assertEqual(0, json.loads(lock.path.read_text(encoding="ascii"))["pid"])
+            self.assertTrue(lock._stale())
+            next_lock = _RunLock(root, "sample")
+            self.assertTrue(next_lock.acquire())
+            next_lock.release()
+
+    def test_run_lock_acquire_handles_persistent_sharing_violation_as_busy(self) -> None:
+        from agents_live import paths as paths_module
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            lock = _RunLock(root, "sample")
+            lock.path.parent.mkdir(parents=True)
+            lock.path.write_text(
+                json.dumps({"created": 0, "pid": 2**30}),
+                encoding="ascii",
+            )
+            with (
+                mock.patch.object(paths_module, "_REPLACE_DEADLINE_SECONDS", 0.0),
+                mock.patch.object(
+                    Path, "unlink",
+                    side_effect=PermissionError(13, "still held by another process"),
+                ),
+            ):
+                self.assertFalse(lock.acquire())
+
+    def test_convergence_commit_skips_duplicate_watcher_stop_for_exited_or_sole_watcher(self) -> None:
+        from agents_live.runtime import convergence, watcher
+        from agents_live.runtime.hosts import system
+        from agents_live.runtime.values import Operation
+
+        launcher = ProcessRef(4100, 100.0, "agents-live.exe", "watcher", "k1", "fp1")
+        interpreter = ProcessRef(4101, 100.1, "python.exe", "watcher", "k1", "fp1")
+        extra = ProcessRef(4200, 105.0, "agents-live.exe", "watcher", "k1", "fp1")
+
+        class FakeSupervisor:
+            def __init__(self, live: list[ProcessRef]) -> None:
+                self.live = list(live)
+                self.terminated: list[int] = []
+
+            def owned(self, role: str | None = None) -> list[ProcessRef]:
+                return [item for item in self.live if role is None or item.role == role]
+
+            def alive(self, ref: ProcessRef) -> bool:
+                return any(item.pid == ref.pid for item in self.live)
+
+            def terminate(self, ref: ProcessRef) -> None:
+                self.terminated.append(ref.pid)
+                self.live = [item for item in self.live if item.pid != ref.pid]
+
+            def watcher_health(self, ref: ProcessRef) -> str:
+                return "watching" if self.alive(ref) else "not-watching"
+
+        # Case 1: target already exited -> no bogus watcher.stop or terminate.
+        host = MemoryHost()
+        host.supervisor = FakeSupervisor([])
+        plan = convergence.Plan(
+            host,
+            (Operation("stop-watcher", "k1", "duplicate watcher", process=extra),),
+            (("k1", "/repo", "sample"),),
+        )
+        with mock.patch.object(watcher, "stop") as stop_event:
+            result = convergence.commit(plan, prepare=False)
+        self.assertEqual((), result.failed)
+        self.assertEqual("stop not needed: watcher already exited", result.done[0].detail)
+        stop_event.assert_not_called()
+        self.assertEqual([], host.supervisor.terminated)
+
+        # Case 2: only one live watcher tree remains (launcher + interpreter) -> do not kill it.
+        host = MemoryHost()
+        host.supervisor = FakeSupervisor([launcher, interpreter])
+        plan = convergence.Plan(
+            host,
+            (Operation("stop-watcher", "k1", "duplicate watcher", process=interpreter),),
+            (("k1", "/repo", "sample"),),
+        )
+        with (
+            mock.patch.object(system, "process_parent_ids", return_value={4100: 1, 4101: 4100}),
+            mock.patch.object(watcher, "stop") as stop_event,
+        ):
+            result = convergence.commit(plan, prepare=False)
+        self.assertEqual((), result.failed)
+        self.assertEqual("stop not needed: sole live watcher", result.done[0].detail)
+        stop_event.assert_not_called()
+        self.assertEqual([], host.supervisor.terminated)
+
+        # Case 3: two genuinely distinct watcher trees are live -> stop the extra one.
+        host = MemoryHost()
+        host.supervisor = FakeSupervisor([launcher, interpreter, extra])
+        plan = convergence.Plan(
+            host,
+            (Operation("stop-watcher", "k1", "duplicate watcher", process=extra),),
+            (("k1", "/repo", "sample"),),
+        )
+        with (
+            mock.patch.object(system, "process_parent_ids", return_value={4100: 1, 4101: 4100, 4200: 1}),
+            mock.patch.object(watcher, "stop") as stop_event,
+        ):
+            result = convergence.commit(plan, prepare=False)
+        self.assertEqual((), result.failed)
+        self.assertEqual("duplicate watcher", result.done[0].detail)
+        stop_event.assert_called_once()
+        self.assertEqual([4200], host.supervisor.terminated)
+
+    def test_convergence_plan_snapshots_parents_immediately_after_watchers(self) -> None:
+        from agents_live.runtime import convergence, handoff
+        from agents_live.runtime.hosts import system
+
+        order: list[str] = []
+        host = MemoryHost()
+        subscription = Subscription.create(
+            scope="repo:/tmp/sample", target="agent:sample",
+            kind="watch", trigger="notes/*.md",
+        )
+        rendered = host.render(subscription)
+        launcher = ProcessRef(5100, 100.0, "agents-live.exe", "watcher", rendered.key, rendered.fingerprint)
+        interpreter = ProcessRef(5101, 100.1, "python.exe", "watcher", rendered.key, rendered.fingerprint)
+
+        original_list = host.trigger_store.list
+
+        def record_list():
+            order.append("installed")
+            return original_list()
+
+        def record_owned(role=None):
+            order.append("owned")
+            return [launcher, interpreter]
+
+        def record_parents():
+            order.append("parents")
+            return {5100: 1, 5101: 5100}
+
+        def record_running(processes):
+            order.append("running")
+            return set()
+
+        with (
+            mock.patch.object(host.trigger_store, "list", side_effect=record_list),
+            mock.patch.object(host.supervisor, "owned", side_effect=record_owned),
+            mock.patch.object(host.supervisor, "watcher_health", return_value="watching"),
+            mock.patch.object(system, "process_parent_ids", side_effect=record_parents),
+            mock.patch.object(handoff, "running_watchers", side_effect=record_running),
+        ):
+            prepared = convergence.plan((subscription,), _host=host)
+        self.assertEqual(["installed", "owned", "parents", "running"], order)
+        self.assertFalse(any(op.detail == "duplicate watcher" for op in prepared.operations))
+
 
 class RecordingRunner:
     def __init__(self, outputs: list[ChildResult]) -> None:

@@ -6,6 +6,36 @@ from collections.abc import Collection, Mapping, Sequence
 from .values import InstalledTrigger, Operation, ProcessRef, RenderedSubscription
 
 
+def watcher_trees(
+    processes: Sequence[ProcessRef],
+    process_parents: Mapping[int, int] | None = None,
+) -> dict[int, tuple[int, ProcessRef]]:
+    """Collapse each watcher launcher and its Python children to one root PID."""
+    candidates = {
+        item.pid: item for item in processes if item.role == "watcher" and item.key
+    }
+    parents = process_parents or {}
+    trees: dict[int, tuple[int, ProcessRef]] = {}
+    # A console launcher and its Python child represent one watch loop.
+    for process in candidates.values():
+        root = process.pid
+        depth = 0
+        distance = 0
+        parent = parents.get(process.pid, 0)
+        visited = {process.pid}
+        while parent > 0 and parent not in visited:
+            visited.add(parent)
+            distance += 1
+            if parent in candidates and candidates[parent].key == process.key:
+                root = parent
+                depth = distance
+            parent = parents.get(parent, 0)
+        if root not in trees or depth > trees[root][0]:
+            # Interpreter children identify the generation; launchers may use current.
+            trees[root] = (depth, process)
+    return trees
+
+
 def diff(
     desired: Sequence[RenderedSubscription],
     actual: Sequence[InstalledTrigger],
@@ -30,26 +60,8 @@ def diff(
     candidates = {
         item.pid: item for item in processes if item.role == "watcher" and item.key
     }
-    parents = process_parents or {}
     health = watcher_health or {}
-    trees: dict[int, tuple[int, ProcessRef]] = {}
-    # A console launcher and its Python child represent one watch loop.
-    for process in candidates.values():
-        root = process.pid
-        depth = 0
-        distance = 0
-        parent = parents.get(process.pid, 0)
-        visited = {process.pid}
-        while parent > 0 and parent not in visited:
-            visited.add(parent)
-            distance += 1
-            if parent in candidates and candidates[parent].key == process.key:
-                root = parent
-                depth = distance
-            parent = parents.get(parent, 0)
-        if root not in trees or depth > trees[root][0]:
-            # Interpreter children identify the generation; launchers may use current.
-            trees[root] = (depth, process)
+    trees = watcher_trees(processes, process_parents)
     watchers: dict[str, list[ProcessRef]] = {}
     for pid in trees:
         process = candidates[pid]

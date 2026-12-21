@@ -7,7 +7,7 @@ from threading import RLock
 
 from ..obs import timing
 
-from .diff import diff
+from .diff import diff, watcher_trees
 from . import handoff, watcher
 from .protocols import HostAdapter
 from .values import Converged, Health, InstalledTrigger, Operation, ProcessRef, Subscription
@@ -57,14 +57,14 @@ def plan(
 
     host = _host or current()
     rendered = tuple(host.render(item) for item in subscriptions)
+    installed = tuple(host.trigger_store.list() if installed is None else installed)
     processes = tuple(host.supervisor.owned(role="watcher") if watchers is None else watchers)
+    keys = [item.key for item in processes if item.key]
+    parents = system.process_parent_ids() if len(set(keys)) != len(keys) else {}
     running = handoff.running_watchers(processes) if processes else set()
     watcher_health = {
         item.pid: "busy" if item.pid in running else host.supervisor.watcher_health(item)
         for item in processes}
-    installed = tuple(host.trigger_store.list() if installed is None else installed)
-    keys = [item.key for item in processes if item.key]
-    parents = system.process_parent_ids() if len(set(keys)) != len(keys) else {}
     try:
         preferred_generation = pointer.read().generation
     except (pointer.PointerError, OSError):
@@ -161,6 +161,29 @@ def commit(prepared: Plan, *, prepare: bool = True) -> Converged:
                         done.append(replace(
                             operation, detail="stop deferred: watcher has an active run"))
                         continue
+                    if not host.supervisor.alive(operation.process):
+                        done.append(replace(
+                            operation, detail="stop not needed: watcher already exited"))
+                        continue
+                    if operation.detail == "duplicate watcher":
+                        from .hosts import system
+
+                        live_owners = [
+                            item for item in host.supervisor.owned(role="watcher")
+                            if item.key == operation.key
+                        ]
+                        if not any(item.pid == operation.process.pid for item in live_owners):
+                            done.append(replace(
+                                operation, detail="stop not needed: watcher already exited"))
+                            continue
+                        parents = (
+                            system.process_parent_ids()
+                            if len(live_owners) > 1 else {}
+                        )
+                        if len(watcher_trees(live_owners, parents)) <= 1:
+                            done.append(replace(
+                                operation, detail="stop not needed: sole live watcher"))
+                            continue
                     if operation.detail == "watcher is not watching" and (
                         host.supervisor.watcher_health(operation.process) in {"watching", "starting"}
                     ):

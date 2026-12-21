@@ -159,17 +159,7 @@ def pause_watchers():
         try:
             yield
         finally:
-            deadline = monotonic() + 2.0
-            delay = 0.005
-            while True:
-                try:
-                    marker.unlink(missing_ok=True)
-                    break
-                except PermissionError:
-                    if monotonic() >= deadline:
-                        raise
-                    sleep(delay)
-                    delay = min(delay * 2, 0.05)
+            paths.unlink_when_windows_lets_go(marker, missing_ok=True)
 
 
 def paused() -> bool:

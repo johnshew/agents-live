@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .. import paths
 from ..obs import timing
 
 @dataclass(frozen=True)
@@ -29,7 +30,7 @@ def claim(path: Path, *, limit: int = 60, window_s: float = 60.0, now: float | N
             return _claim(path, limit=limit, window_s=window_s, instant=instant)
         finally:
             try:
-                lock.unlink(missing_ok=True)
+                paths.unlink_when_windows_lets_go(lock, missing_ok=True)
             finally:
                 if held is not None:
                     held.finish()
@@ -60,7 +61,7 @@ def _claim(
             json.dump(timestamps, stream, separators=(",", ":"))
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        paths.replace_when_windows_lets_go(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -79,7 +80,7 @@ def _acquire(path: Path, *, timeout_s: float = 2.0) -> None:
             except OSError:
                 stale = False
             if stale:
-                path.unlink(missing_ok=True)
+                paths.unlink_when_windows_lets_go(path, missing_ok=True)
                 continue
             if time.monotonic() >= deadline:
                 raise TimeoutError("dispatch budget lock is busy")
