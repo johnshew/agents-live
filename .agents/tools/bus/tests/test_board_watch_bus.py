@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import threading
 import time
@@ -220,4 +221,1355 @@ def test_build_default_agent_bus_loads_key_from_agent_bus_key_file(tmp_path: Pat
         assert bus is not None
         assert bus._key == decode_key(key_b64)
         bus.close()
+
+
+def _wait_until(predicate, *, timeout: float = 3.0, interval: float = 0.02) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return bool(predicate())
+
+
+def test_persistent_bus_spool_delivers_burst_across_watcher_restarts_with_zero_poll_fallback(
+    tmp_path: Path,
+) -> None:
+    """Burst replies published while board_watch.py exits and restarts all arrive via source=bus."""
+    transport = InMemoryTransport()
+    key = decode_key(generate_key())
+    topic = bw.default_bus_topic("johnshew/life", 426)
+
+    state_path = tmp_path / "board-watch-state.json"
+    timing_log = tmp_path / "board-timing.jsonl"
+    bw.save_state(state_path, {"last_comment_id": 500, "since": "2026-12-21T10:00:00Z"})
+
+    daemon_stop = threading.Event()
+    daemon_thread = threading.Thread(
+        target=bw.run_bus_spool_daemon,
+        kwargs={
+            "state_path": state_path,
+            "topic": topic,
+            "idle_seconds": 0,
+            "bus_factory": lambda: AgentBus(
+                transport, key, state_path=tmp_path / "bus-state.json"
+            ),
+            "stop_event": daemon_stop,
+            "poll_interval": 0.02,
+        },
+        daemon=True,
+    )
+    daemon_thread.start()
+
+    try:
+        status_path = bw.bus_spool_status_path(state_path)
+        assert _wait_until(
+            lambda: (bw._read_json_file(status_path) or {}).get("status") == "connected"
+        )
+
+        def _publish_reply(cid: int, role: str) -> None:
+            now_iso = bw.utc_now_ms()
+            ok = bw.publish_board_wake(
+                repo="johnshew/life",
+                issue=426,
+                sender=f"{role}-host",
+                comment_id=cid,
+                created_at=now_iso,
+                first_line=f"[{role} @ copilot | host-11112222 | s-22222222] STATUS (TO: cos): reply {cid}",
+                body=f"[{role} @ copilot | host-11112222 | s-22222222] STATUS (TO: cos): reply {cid}\nAll good.",
+                topic=topic,
+                bus_factory=lambda: AgentBus(transport, key),
+            )
+            assert ok is True
+
+        def _make_spool_listener() -> bw.SpoolBusWakeListener:
+            saved = bw.load_state(state_path) or {}
+            return bw.SpoolBusWakeListener(
+                topic=topic,
+                state_path=state_path,
+                initial_offset=int(saved.get("bus_spool_offset") or 0),
+                initial_spool_id=int(saved.get("bus_spool_last_id") or 0),
+                daemon_starter=lambda **kw: (True, None),
+                poll_interval=0.01,
+            )
+
+        # Watcher run #1: receives reply 501 live over the persistent spool and exits 1.
+        poll_calls_run1 = 0
+
+        def _fetcher_run1(*a, **kw):
+            nonlocal poll_calls_run1
+            poll_calls_run1 += 1
+            return bw.FetchResult(304, '"e1"', [])
+
+        pub1 = threading.Thread(
+            target=lambda: (time.sleep(0.05), _publish_reply(501, "alpha")),
+            daemon=True,
+        )
+        pub1.start()
+        out1 = io.StringIO()
+        rc1 = bw.run_watcher(
+            repo="johnshew/life",
+            issue=426,
+            state_path=state_path,
+            ignore_prefixes=(),
+            interval=60,
+            max_seconds=30,
+            once=False,
+            seed_id=None,
+            fetcher=_fetcher_run1,
+            token_provider=lambda: "tok",
+            out=out1,
+            only_to=("cos",),
+            ignore_sessions=("s-11111111",),
+            bus_listener=_make_spool_listener(),
+            timing_log=timing_log,
+        )
+        pub1.join(timeout=2.0)
+        assert rc1 == 1
+        assert "BOARD 501 " in out1.getvalue()
+        assert "source=bus" in out1.getvalue()
+
+        # Simulate watcher restart blind window: NO board_watch.py is running while
+        # burst replies 502, 503, 504 arrive spaced apart.
+        for cid, role in ((502, "beta"), (503, "gamma"), (504, "delta")):
+            time.sleep(0.06)
+            _publish_reply(cid, role)
+
+        assert _wait_until(
+            lambda: (bw._read_json_file(status_path) or {}).get("spool_seq", 0) >= 4
+        )
+
+        # Watcher run #2: restarts and MUST drain 502, 503, 504 from the spool
+        # BEFORE any GitHub poll (zero poll fallback!).
+        poll_calls_run2 = 0
+
+        def _fetcher_must_not_run(*a, **kw):
+            nonlocal poll_calls_run2
+            poll_calls_run2 += 1
+            raise AssertionError("GitHub poll must not run while unread bus spool events exist")
+
+        out2 = io.StringIO()
+        rc2 = bw.run_watcher(
+            repo="johnshew/life",
+            issue=426,
+            state_path=state_path,
+            ignore_prefixes=(),
+            interval=60,
+            max_seconds=30,
+            once=False,
+            seed_id=None,
+            fetcher=_fetcher_must_not_run,
+            token_provider=lambda: "tok",
+            out=out2,
+            only_to=("cos",),
+            ignore_sessions=("s-11111111",),
+            bus_listener=_make_spool_listener(),
+            timing_log=timing_log,
+        )
+        assert rc2 == 1
+        assert poll_calls_run2 == 0
+        text2 = out2.getvalue()
+        for cid in (502, 503, 504):
+            assert f"BOARD {cid} " in text2
+        assert "source=poll" not in text2
+
+        # Watcher run #3: spool is now caught up; reply 505 arrives live while waiting.
+        pub5 = threading.Thread(
+            target=lambda: (time.sleep(0.05), _publish_reply(505, "epsilon")),
+            daemon=True,
+        )
+        pub5.start()
+        out3 = io.StringIO()
+        rc3 = bw.run_watcher(
+            repo="johnshew/life",
+            issue=426,
+            state_path=state_path,
+            ignore_prefixes=(),
+            interval=60,
+            max_seconds=30,
+            once=False,
+            seed_id=None,
+            fetcher=lambda *a, **kw: bw.FetchResult(304, '"e2"', []),
+            token_provider=lambda: "tok",
+            out=out3,
+            only_to=("cos",),
+            ignore_sessions=("s-11111111",),
+            bus_listener=_make_spool_listener(),
+            timing_log=timing_log,
+        )
+        pub5.join(timeout=2.0)
+        assert rc3 == 1
+        assert "BOARD 505 " in out3.getvalue()
+        assert "source=bus" in out3.getvalue()
+
+        # Verify timing log proves all 5 replies arrived via source=bus with sub-second
+        # bus receipt latency and zero polling fallback.
+        records = [
+            json.loads(line)
+            for line in timing_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert [r["comment_id"] for r in records] == [501, 502, 503, 504, 505]
+        for rec in records:
+            assert rec["source"] == "bus"
+            assert isinstance(rec.get("bus_received_utc"), str)
+            assert rec.get("bus_receipt_latency_ms") is not None
+            assert rec["bus_receipt_latency_ms"] < 1000
+
+        # Subsequent GitHub poll seeing all 5 comments produces zero duplicates.
+        out_poll = io.StringIO()
+        rc_poll = bw.run_watcher(
+            repo="johnshew/life",
+            issue=426,
+            state_path=state_path,
+            ignore_prefixes=(),
+            interval=60,
+            max_seconds=30,
+            once=True,
+            seed_id=None,
+            fetcher=lambda *a, **kw: bw.FetchResult(
+                200,
+                '"e3"',
+                [
+                    _comment(
+                        cid,
+                        f"[r @ copilot | host-11112222 | s-22222222] STATUS (TO: cos): reply {cid}",
+                    )
+                    for cid in (501, 502, 503, 504, 505)
+                ],
+            ),
+            token_provider=lambda: "tok",
+            out=out_poll,
+            only_to=("cos",),
+            ignore_sessions=("s-11111111",),
+        )
+        assert rc_poll == 0
+        assert out_poll.getvalue() == ""
+        saved = bw.load_state(state_path)
+        assert saved is not None
+        assert saved["last_comment_id"] == 505
+        assert saved["bus_wake_count"] >= 3
+        assert saved["poll_wake_count"] == 0
+    finally:
+        daemon_stop.set()
+        daemon_thread.join(timeout=3.0)
+
+
+def test_bus_spool_daemon_single_instance_locking_and_topic_check(tmp_path: Path) -> None:
+    """Only one spool daemon holds the lock; ensure_bus_spool_daemon reuses live owner."""
+    transport = InMemoryTransport()
+    key = decode_key(generate_key())
+    topic = "board.johnshew.life.426"
+    state_path = tmp_path / "board-watch-state.json"
+
+    stop_ev = threading.Event()
+    t1 = threading.Thread(
+        target=bw.run_bus_spool_daemon,
+        kwargs={
+            "state_path": state_path,
+            "topic": topic,
+            "idle_seconds": 0,
+            "bus_factory": lambda: AgentBus(transport, key),
+            "stop_event": stop_ev,
+            "poll_interval": 0.02,
+        },
+        daemon=True,
+    )
+    t1.start()
+    try:
+        status_path = bw.bus_spool_status_path(state_path)
+        assert _wait_until(
+            lambda: (bw._read_json_file(status_path) or {}).get("status") == "connected"
+        )
+
+        # A second daemon on the same state_path exits 0 immediately without calling bus_factory.
+        second_bus_called = False
+
+        def _should_not_build():
+            nonlocal second_bus_called
+            second_bus_called = True
+            return AgentBus(transport, key)
+
+        rc_dup = bw.run_bus_spool_daemon(
+            state_path=state_path,
+            topic=topic,
+            idle_seconds=0,
+            bus_factory=_should_not_build,
+        )
+        assert rc_dup == 0
+        assert second_bus_called is False
+
+        # ensure_bus_spool_daemon reuses the live daemon without spawning a subprocess.
+        popen_calls: list[object] = []
+        ok, err = bw.ensure_bus_spool_daemon(
+            state_path=state_path,
+            topic=topic,
+            popen_fn=lambda *a, **kw: popen_calls.append(a),
+        )
+        assert ok is True
+        assert err is None
+        assert popen_calls == []
+
+        # Mismatched topic is rejected cleanly so caller falls back to in-process bus.
+        ok_bad, err_bad = bw.ensure_bus_spool_daemon(
+            state_path=state_path,
+            topic="board.other.999",
+            popen_fn=lambda *a, **kw: popen_calls.append(a),
+        )
+        assert ok_bad is False
+        assert err_bad == "bus_spool_topic_mismatch"
+        assert popen_calls == []
+    finally:
+        stop_ev.set()
+        t1.join(timeout=3.0)
+
+
+def test_bus_spool_compaction_preserves_cursor_and_avoids_duplicates(tmp_path: Path) -> None:
+    """When the JSONL spool compacts to fewer bytes, SpoolBusWakeListener rescans safely."""
+    transport = InMemoryTransport()
+    key = decode_key(generate_key())
+    topic = "board.johnshew.life.426"
+    state_path = tmp_path / "board-watch-state.json"
+
+    stop_ev = threading.Event()
+    daemon = threading.Thread(
+        target=bw.run_bus_spool_daemon,
+        kwargs={
+            "state_path": state_path,
+            "topic": topic,
+            "idle_seconds": 0,
+            "bus_factory": lambda: AgentBus(transport, key),
+            "stop_event": stop_ev,
+            "max_spool_lines": 4,
+            "keep_spool_lines": 2,
+            "poll_interval": 0.02,
+        },
+        daemon=True,
+    )
+    daemon.start()
+    try:
+        status_path = bw.bus_spool_status_path(state_path)
+        assert _wait_until(
+            lambda: (bw._read_json_file(status_path) or {}).get("status") == "connected"
+        )
+
+        listener = bw.SpoolBusWakeListener(
+            topic=topic,
+            state_path=state_path,
+            daemon_starter=lambda **kw: (True, None),
+            poll_interval=0.01,
+        )
+        assert listener.start() is True
+
+        # Publish 3 events and drain them.
+        for cid in (10, 11, 12):
+            bw.publish_board_wake(
+                comment_id=cid,
+                first_line=f"[a @ b] STATUS: msg {cid}",
+                topic=topic,
+                bus_factory=lambda: AgentBus(transport, key),
+            )
+        assert _wait_until(
+            lambda: (bw._read_json_file(status_path) or {}).get("spool_seq", 0) >= 3
+        )
+        batch1 = listener.drain_pending()
+        assert [ev["comment_id"] for ev in batch1] == [10, 11, 12]
+        offset_before, last_id_before, gen_before = listener.cursor_state()
+        assert offset_before > 0
+        assert last_id_before == 3
+        assert gen_before is not None
+
+        # 4th event triggers compaction (4 -> 2 lines), shrinking the file below offset_before.
+        bw.publish_board_wake(
+            comment_id=13,
+            first_line="[a @ b] STATUS: msg 13",
+            topic=topic,
+            bus_factory=lambda: AgentBus(transport, key),
+        )
+        assert _wait_until(
+            lambda: (bw._read_json_file(status_path) or {}).get("spool_seq", 0) >= 4
+        )
+        batch2 = listener.drain_pending()
+        assert [ev["comment_id"] for ev in batch2] == [13]
+        offset_after, last_id_after, gen_after = listener.cursor_state()
+        assert last_id_after == 4
+        assert gen_after is not None and gen_after != gen_before
+    finally:
+        stop_ev.set()
+        daemon.join(timeout=3.0)
+
+
+def test_bus_spool_error_triggers_automatic_poll_fallback(tmp_path: Path) -> None:
+    """When the spool daemon records status=error, run_watcher falls back to GitHub polling."""
+
+    class _CrashingBus:
+        def subscribe(self, topics, handler, *, catch_up=True, stop_event=None, on_connected=None):
+            time.sleep(0.02)
+            raise ConnectionError("WebSocket dropped")
+
+        def close(self) -> None:
+            pass
+
+    topic = "board.johnshew.life.426"
+    state_path = tmp_path / "board-watch-state.json"
+    bw.save_state(state_path, {"last_comment_id": 600, "since": "2026-12-21T10:00:00Z"})
+
+    rc_daemon = bw.run_bus_spool_daemon(
+        state_path=state_path,
+        topic=topic,
+        idle_seconds=0,
+        bus_factory=_CrashingBus,
+        poll_interval=0.02,
+    )
+    assert rc_daemon == 1
+
+    listener = bw.SpoolBusWakeListener(
+        topic=topic,
+        state_path=state_path,
+        daemon_starter=lambda **kw: (True, None),
+        poll_interval=0.01,
+    )
+    polls = iter(
+        [
+            bw.FetchResult(304, '"e1"', []),
+            bw.FetchResult(
+                200,
+                '"e2"',
+                [_comment(601, "[aspire @ copilot] STATUS (TO: cos): fallback poll ok")],
+            ),
+        ]
+    )
+    sleeps: list[float] = []
+    out = io.StringIO()
+    rc = bw.run_watcher(
+        repo="johnshew/life",
+        issue=426,
+        state_path=state_path,
+        ignore_prefixes=(),
+        interval=15,
+        max_seconds=60,
+        once=False,
+        seed_id=None,
+        fetcher=lambda *a, **kw: next(polls),
+        token_provider=lambda: "tok",
+        sleep_fn=sleeps.append,
+        now_fn=lambda: "2026-12-21T10:01:00Z",
+        out=out,
+        bus_listener=listener,
+    )
+    assert rc == 1
+    assert len(sleeps) == 1
+    assert "BOARD 601 " in out.getvalue()
+    assert "ERROR" not in out.getvalue()
+    saved = bw.load_state(state_path)
+    assert saved is not None
+    assert saved["bus_status"] == "fallback_poll"
+
+
+def test_bus_spool_daemon_idle_shutdown_and_clean_restart(tmp_path: Path) -> None:
+    """Idle spool daemon exits cleanly, clears lock PID, and ensure_bus_spool_daemon resets status."""
+    transport = InMemoryTransport()
+    key = decode_key(generate_key())
+    topic = "board.johnshew.life.426"
+    state_path = tmp_path / "board-watch-state.json"
+    bw.save_state(state_path, {"last_comment_id": 700, "since": "2026-12-21T10:00:00Z"})
+
+    rc = bw.run_bus_spool_daemon(
+        state_path=state_path,
+        topic=topic,
+        idle_seconds=1,
+        bus_factory=lambda: AgentBus(transport, key),
+        poll_interval=0.05,
+    )
+    assert rc == 0
+
+    status = bw._read_json_file(bw.bus_spool_status_path(state_path))
+    assert status is not None
+    assert status["status"] == "stopped"
+    owner = bw.read_lock_owner(bw.bus_spool_lock_path(state_path))
+    assert owner["pid"] is None
+
+    spawned: list[list[str]] = []
+    ok, err = bw.ensure_bus_spool_daemon(
+        state_path=state_path,
+        topic=topic,
+        idle_seconds=300,
+        popen_fn=lambda cmd, **kw: spawned.append(list(cmd)),
+    )
+    assert ok is True
+    assert err is None
+    assert len(spawned) == 1
+    assert "--bus-spool-daemon" in spawned[0]
+    reset_status = bw._read_json_file(bw.bus_spool_status_path(state_path))
+    assert reset_status is not None
+    assert reset_status["status"] == "connecting"
+
+
+def test_bus_spool_cli_flags_parse() -> None:
+    args = bw.parse_args(
+        ["--no-bus-spool", "--bus-spool-daemon", "--bus-spool-idle-seconds", "600"]
+    )
+    assert args.no_bus_spool is True
+    assert args.bus_spool_daemon is True
+    assert args.bus_spool_idle_seconds == 600
+
+
+def test_bus_spool_compaction_equal_and_larger_replacement_including_line_boundary(
+    tmp_path: Path,
+) -> None:
+    """Compaction to an equal/larger file (or with offset on a line boundary) never skips IDs."""
+    topic = "board.johnshew.life.426"
+    state_path = tmp_path / "board-watch-state.json"
+    spool_path = bw.bus_spool_path(state_path)
+
+    def _rec(sid: int, gen: str, body: str) -> str:
+        return (
+            json.dumps(
+                {
+                    "spool_id": sid,
+                    "spool_gen": gen,
+                    "received_utc": "2026-12-21T10:00:00.100Z",
+                    "topic": topic,
+                    "payload": {
+                        "comment_id": 100 + sid,
+                        "first_line": f"[a @ b] STATUS: msg {sid}",
+                        "body": body,
+                    },
+                },
+                separators=(",", ":"),
+            )
+            + "\n"
+        )
+
+    # Case 1: Read IDs 1, 2 (small bodies), then compact retaining ID 3 (500-char body) + ID 4
+    # so the compacted file is strictly LARGER than offset_before.
+    spool_path.write_text(_rec(1, "gen-a", "b1") + _rec(2, "gen-a", "b2"), encoding="utf-8")
+    listener = bw.SpoolBusWakeListener(
+        topic=topic,
+        state_path=state_path,
+        daemon_starter=lambda **kw: (True, None),
+    )
+    assert listener.start() is True
+    batch1 = listener.drain_pending()
+    assert [ev["comment_id"] for ev in batch1] == [101, 102]
+    offset_after_2, last_id_after_2, gen_after_2 = listener.cursor_state()
+    assert last_id_after_2 == 2
+    assert gen_after_2 == "gen-a"
+
+    # Compact to gen-b with ID 3 (500-char body) and ID 4 -> file size > offset_after_2.
+    compacted_larger = _rec(3, "gen-b", "x" * 500) + _rec(4, "gen-b", "b4")
+    spool_path.write_text(compacted_larger, encoding="utf-8")
+    assert spool_path.stat().st_size > offset_after_2
+
+    batch2 = listener.drain_pending()
+    assert [ev["comment_id"] for ev in batch2] == [103, 104]
+    offset_after_4, last_id_after_4, gen_after_4 = listener.cursor_state()
+    assert last_id_after_4 == 4
+    assert gen_after_4 == "gen-b"
+
+    # Case 2: Equal-size / exact line-boundary replacement (offset_after_4 lands on a line
+    # boundary between ID 5 and ID 6, and total file size >= offset_after_4).
+    rec5_base = _rec(5, "gen-c", "")
+    pad_len = max(0, offset_after_4 - len(rec5_base.encode("utf-8")))
+    rec5_exact = _rec(5, "gen-c", "p" * pad_len)
+    assert len(rec5_exact.encode("utf-8")) == offset_after_4
+    rec6 = _rec(6, "gen-c", "b6")
+    spool_path.write_text(rec5_exact + rec6, encoding="utf-8")
+    assert spool_path.stat().st_size > offset_after_4
+
+    batch3 = listener.drain_pending()
+    assert [ev["comment_id"] for ev in batch3] == [105, 106]
+    assert listener.cursor_state()[1] == 6
+    assert listener.cursor_state()[2] == "gen-c"
+
+    # Case 3: Normal append of ID 7 in gen-c yields only ID 7.
+    with spool_path.open("a", encoding="utf-8") as fh:
+        fh.write(_rec(7, "gen-c", "b7"))
+    batch4 = listener.drain_pending()
+    assert [ev["comment_id"] for ev in batch4] == [107]
+
+
+def test_bus_spool_steady_traffic_reconciles_github_only_comment_when_poll_due(
+    tmp_path: Path,
+) -> None:
+    """Under steady bus traffic, periodic GitHub reconciliation still delivers poll-only posts."""
+    transport = InMemoryTransport()
+    key = decode_key(generate_key())
+    topic = "board.johnshew.life.426"
+    state_path = tmp_path / "board-watch-state.json"
+    bw.save_state(
+        state_path,
+        {
+            "last_comment_id": 800,
+            "since": "2026-12-21T10:00:00Z",
+            "last_check_utc": "2026-12-21T10:00:00Z",
+            "last_poll_utc": "2026-12-21T10:00:00Z",
+        },
+    )
+
+    stop_ev = threading.Event()
+    daemon = threading.Thread(
+        target=bw.run_bus_spool_daemon,
+        kwargs={
+            "state_path": state_path,
+            "topic": topic,
+            "idle_seconds": 0,
+            "bus_factory": lambda: AgentBus(transport, key),
+            "stop_event": stop_ev,
+            "poll_interval": 0.02,
+        },
+        daemon=True,
+    )
+    daemon.start()
+    try:
+        status_path = bw.bus_spool_status_path(state_path)
+        assert _wait_until(
+            lambda: (bw._read_json_file(status_path) or {}).get("status") == "connected"
+        )
+
+        poll_calls = 0
+
+        def _fetcher(repo, issue, token, *, since=None, etag=None):
+            nonlocal poll_calls
+            poll_calls += 1
+            return bw.FetchResult(
+                200,
+                f'"etag-{poll_calls}"',
+                [
+                    _comment(801, "[aspire @ copilot] STATUS (TO: cos): bus wake 1\nbody 1"),
+                    _comment(802, "[aspire @ copilot] STATUS (TO: cos): bus wake 2\nbody 2"),
+                    _comment(803, "[aspire @ copilot] STATUS (TO: cos): bus wake 3\nbody 3"),
+                    _comment(804, "[human @ web] STATUS (TO: cos): github-only post\nbody 4"),
+                ],
+            )
+
+        def _run_one(now_iso: str) -> tuple[int, str]:
+            st = bw.load_state(state_path) or {}
+            listener = bw.SpoolBusWakeListener(
+                topic=topic,
+                state_path=state_path,
+                initial_offset=st.get("bus_spool_offset", 0),
+                initial_spool_id=st.get("bus_spool_last_id", 0),
+                initial_spool_gen=st.get("bus_spool_gen"),
+                daemon_starter=lambda **kw: (True, None),
+                poll_interval=0.01,
+            )
+            out = io.StringIO()
+            rc = bw.run_watcher(
+                repo="johnshew/life",
+                issue=426,
+                state_path=state_path,
+                ignore_prefixes=(),
+                interval=60,
+                max_seconds=30,
+                once=False,
+                seed_id=None,
+                fetcher=_fetcher,
+                token_provider=lambda: "tok",
+                sleep_fn=lambda _: None,
+                now_fn=lambda: now_iso,
+                out=out,
+                bus_listener=listener,
+            )
+            return rc, out.getvalue()
+
+        # Restart 1 (+10s) and Restart 2 (+25s): within 60s interval -> zero GitHub polls.
+        for cid, seq, ts in ((801, 1, "2026-12-21T10:00:10Z"), (802, 2, "2026-12-21T10:00:25Z")):
+            bw.publish_board_wake(
+                comment_id=cid,
+                first_line=f"[aspire @ copilot] STATUS (TO: cos): bus wake {seq}",
+                body=f"[aspire @ copilot] STATUS (TO: cos): bus wake {seq}\nbody {seq}",
+                created_at=ts,
+                topic=topic,
+                bus_factory=lambda: AgentBus(transport, key),
+            )
+            assert _wait_until(
+                lambda s=seq: (bw._read_json_file(status_path) or {}).get("spool_seq", 0) >= s
+            )
+            rc, output = _run_one(ts)
+            assert rc == 1
+            assert f"BOARD {cid} " in output
+            assert "source=bus" in output
+            assert poll_calls == 0
+
+        # Restart 3 (+65s >= 60s interval): drains bus wake 803 (source=bus) AND runs
+        # one GitHub reconciliation poll delivering GitHub-only post 804 (source=poll).
+        bw.publish_board_wake(
+            comment_id=803,
+            first_line="[aspire @ copilot] STATUS (TO: cos): bus wake 3",
+            body="[aspire @ copilot] STATUS (TO: cos): bus wake 3\nbody 3",
+            created_at="2026-12-21T10:01:05Z",
+            topic=topic,
+            bus_factory=lambda: AgentBus(transport, key),
+        )
+        assert _wait_until(
+            lambda: (bw._read_json_file(status_path) or {}).get("spool_seq", 0) >= 3
+        )
+        rc3, out3 = _run_one("2026-12-21T10:01:05Z")
+        assert rc3 == 1
+        assert poll_calls == 1
+        assert "BOARD 803 " in out3 and "id=803 source=bus" in out3
+        assert "BOARD 804 " in out3 and "id=804 source=poll" in out3
+
+        saved = bw.load_state(state_path)
+        assert saved is not None
+        assert saved["last_poll_utc"] == "2026-12-21T10:01:05Z"
+        assert saved["last_comment_id"] == 804
+
+        # Restart 4 (+70s, only 5s after last_poll_utc): back to zero GitHub polls.
+        bw.publish_board_wake(
+            comment_id=805,
+            first_line="[aspire @ copilot] STATUS (TO: cos): bus wake 4",
+            body="[aspire @ copilot] STATUS (TO: cos): bus wake 4\nbody 4",
+            created_at="2026-12-21T10:01:10Z",
+            topic=topic,
+            bus_factory=lambda: AgentBus(transport, key),
+        )
+        assert _wait_until(
+            lambda: (bw._read_json_file(status_path) or {}).get("spool_seq", 0) >= 4
+        )
+        rc4, out4 = _run_one("2026-12-21T10:01:10Z")
+        assert rc4 == 1
+        assert poll_calls == 1
+        assert "BOARD 805 " in out4 and "source=bus" in out4
+    finally:
+        stop_ev.set()
+        daemon.join(timeout=3.0)
+
+
+def test_bus_spool_daemon_idle_shutdown_ignores_incoming_bus_traffic(tmp_path: Path) -> None:
+    """With no running watcher, continuing incoming bus traffic must not keep the daemon alive."""
+    import os
+    import stat
+
+    transport = InMemoryTransport()
+    key = decode_key(generate_key())
+    topic = "board.johnshew.life.426"
+    state_path = tmp_path / "board-watch-state.json"
+    bw.save_state(state_path, {"last_comment_id": 750, "since": "2026-12-21T10:00:00Z"})
+
+    stop_pub = threading.Event()
+    published = 0
+
+    def _spammer() -> None:
+        nonlocal published
+        cid = 751
+        while not stop_pub.is_set():
+            bw.publish_board_wake(
+                comment_id=cid,
+                first_line=f"[a @ b] STATUS: traffic {cid}",
+                body=f"[a @ b] STATUS: traffic {cid}",
+                topic=topic,
+                bus_factory=lambda: AgentBus(transport, key),
+            )
+            published += 1
+            cid += 1
+            stop_pub.wait(0.15)
+
+    pub_thread = threading.Thread(target=_spammer, daemon=True)
+    pub_thread.start()
+    try:
+        t0 = time.monotonic()
+        rc = bw.run_bus_spool_daemon(
+            state_path=state_path,
+            topic=topic,
+            idle_seconds=1,
+            bus_factory=lambda: AgentBus(transport, key),
+            poll_interval=0.05,
+        )
+        elapsed = time.monotonic() - t0
+    finally:
+        stop_pub.set()
+        pub_thread.join(timeout=2.0)
+
+    assert rc == 0
+    assert published >= 3
+    assert elapsed < 4.0
+    status = bw._read_json_file(bw.bus_spool_status_path(state_path))
+    assert status is not None
+    assert status["status"] == "stopped"
+    spool_path = bw.bus_spool_path(state_path)
+    assert spool_path.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(spool_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(bw.bus_spool_status_path(state_path).stat().st_mode) == 0o600
+
+
+def test_bus_spool_real_detached_daemon_survives_process_exits_with_multi_second_burst(
+    tmp_path: Path,
+) -> None:
+    """Real detached --bus-spool-daemon survives board_watch.py process exits across 2s bursts."""
+    import http.server
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    from websockets.sync.server import serve as ws_serve
+
+    from tools.bus.azure_webpubsub import WEBPUBSUB_SUBPROTOCOL, AzureWebPubSubConfig, AzureWebPubSubTransport
+
+    key_b64 = generate_key()
+    key_bytes = decode_key(key_b64)
+    topic = "board.johnshew.life.426"
+
+    ws_lock = threading.Lock()
+    ws_clients: list[Any] = []
+    log_lock = threading.Lock()
+    envelopes: list[dict[str, Any]] = []
+    seq_counter = 0
+
+    def _ws_handler(websocket: Any) -> None:
+        with ws_lock:
+            ws_clients.append(websocket)
+        try:
+            for raw in websocket:
+                msg = json.loads(raw)
+                if msg.get("type") == "joinGroup":
+                    websocket.send(
+                        json.dumps({"type": "ack", "ackId": msg.get("ackId", 1), "success": True})
+                    )
+        except Exception:
+            pass
+        finally:
+            with ws_lock:
+                if websocket in ws_clients:
+                    ws_clients.remove(websocket)
+
+    ws_server = ws_serve(
+        _ws_handler,
+        "127.0.0.1",
+        0,
+        subprotocols=[WEBPUBSUB_SUBPROTOCOL],
+    )
+    ws_port = ws_server.socket.getsockname()[1]
+    ws_thread = threading.Thread(target=ws_server.serve_forever, daemon=True)
+    ws_thread.start()
+
+    class _BusHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            nonlocal seq_counter
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            if self.path.endswith("/negotiate"):
+                resp = {"url": f"ws://127.0.0.1:{ws_port}", "topics": body.get("topics", [])}
+                self._send_json(resp)
+                return
+            if self.path.endswith("/publish"):
+                with log_lock:
+                    seq_counter += 1
+                    body["seq"] = seq_counter
+                    envelopes.append(dict(body))
+                frame = json.dumps(
+                    {
+                        "type": "message",
+                        "from": "group",
+                        "group": body.get("topic", topic),
+                        "dataType": "json",
+                        "data": body,
+                    }
+                )
+                with ws_lock:
+                    clients = list(ws_clients)
+                for cli in clients:
+                    try:
+                        cli.send(frame)
+                    except Exception:
+                        pass
+                self._send_json({"seq": body["seq"], "envelope": body})
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            if "/replay" in self.path:
+                with log_lock:
+                    items = list(envelopes)
+                self._send_json({"envelopes": items})
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def _send_json(self, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    http_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BusHandler)
+    http_port = http_server.server_address[1]
+    http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+    http_thread.start()
+
+    state_path = tmp_path / "board-watch-state.json"
+    timing_log = tmp_path / "board-timing.jsonl"
+    call_log = tmp_path / "stub-calls.jsonl"
+    now_iso = bw.utc_now()
+    bw.save_state(
+        state_path,
+        {
+            "last_comment_id": 900,
+            "since": now_iso,
+            "last_check_utc": now_iso,
+            "last_poll_utc": now_iso,
+        },
+    )
+    repo_root = Path(__file__).resolve().parents[3]
+    harness = tmp_path / "run_watch_isolated.py"
+    harness.write_text(
+        "\n".join(
+            [
+                "import json, os, sys",
+                "from pathlib import Path",
+                "sys.path.insert(0, os.environ['REPO_ROOT'])",
+                "from tools import board_watch as bw",
+                "log_path = Path(os.environ['STUB_CALL_LOG'])",
+                "def _log(kind):",
+                "    with log_path.open('a', encoding='utf-8') as fh:",
+                "        fh.write(json.dumps({'kind': kind, 'run': os.environ['RUN_LABEL']}) + '\\n')",
+                "def _stub_token(gh_user=None):",
+                "    _log('token')",
+                "    return 'stub-token'",
+                "def _stub_fetch(*args, **kwargs):",
+                "    _log('fetch')",
+                "    return bw.FetchResult(304, '\"stub-etag\"', [])",
+                "bw.resolve_gh_token = _stub_token",
+                "bw.fetch_comments_http = _stub_fetch",
+                "raise SystemExit(bw.main(sys.argv[1:]))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN")
+    }
+    base_env["AGENT_BUS_API_URL"] = f"http://127.0.0.1:{http_port}"
+    base_env["AGENT_BUS_TOKEN"] = "test-tok"
+    base_env["AGENT_BUS_KEY"] = key_b64
+    base_env["REPO_ROOT"] = str(repo_root)
+    base_env["STUB_CALL_LOG"] = str(call_log)
+
+    status_path = bw.bus_spool_status_path(state_path)
+    lock_path = bw.bus_spool_lock_path(state_path)
+
+    def _watch_cmd() -> list[str]:
+        return [
+            sys.executable,
+            str(harness),
+            "--repo",
+            "johnshew/life",
+            "--issue",
+            "426",
+            "--state",
+            str(state_path),
+            "--timing-log",
+            str(timing_log),
+            "--interval",
+            "60",
+            "--max-seconds",
+            "15",
+            "--bus-spool-idle-seconds",
+            "30",
+        ]
+
+    def _pub(cid: int, text: str) -> None:
+        transport = AzureWebPubSubTransport(
+            AzureWebPubSubConfig(
+                api_base_url=f"http://127.0.0.1:{http_port}",
+                auth_token="test-tok",
+            )
+        )
+        bus = AgentBus(transport, key_bytes, sender="test-sender")
+        bw.publish_board_wake(
+            comment_id=cid,
+            first_line=f"[aspire @ copilot] STATUS (TO: cos): {text}",
+            body=f"[aspire @ copilot] STATUS (TO: cos): {text}\ndetail {cid}",
+            created_at=bw.utc_now_ms(),
+            topic=topic,
+            bus_factory=lambda: bus,
+        )
+
+    daemon_pid: int | None = None
+    try:
+        # Process #1 launches the real detached tools/board_watch.py --bus-spool-daemon
+        # via ensure_bus_spool_daemon (real subprocess.Popen) with GitHub calls stubbed.
+        env1 = dict(base_env, RUN_LABEL="run1")
+        proc1 = subprocess.Popen(
+            _watch_cmd(),
+            env=env1,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert _wait_until(
+                lambda: (bw._read_json_file(status_path) or {}).get("status") == "connected",
+                timeout=8.0,
+            )
+            daemon_pid = bw.read_lock_owner(lock_path).get("pid")
+            assert isinstance(daemon_pid, int) and daemon_pid > 0
+            assert bw.process_is_alive(daemon_pid)
+
+            _pub(901, "burst reply 1")
+            out1, err1 = proc1.communicate(timeout=10)
+            assert proc1.returncode == 1, f"rc={proc1.returncode} err={err1}"
+            assert "BOARD 901 " in out1
+            assert "id=901 source=bus" in out1
+        finally:
+            if proc1.poll() is None:
+                proc1.kill()
+                proc1.wait(timeout=3)
+
+        # Process #1 has exited; the detached daemon must STILL be alive and connected.
+        assert daemon_pid is not None and bw.process_is_alive(daemon_pid)
+
+        # Multi-second burst gaps (2.0s each) while NO board_watch.py process is running:
+        # publish 902 -> run proc2; wait 2.0s -> publish 903 -> run proc3.
+        for run_label, cid, seq in (("run2", 902, 2), ("run3", 903, 3)):
+            time.sleep(2.0)
+            _pub(cid, f"burst reply {seq} after 2s gap")
+            assert _wait_until(
+                lambda s=seq: (bw._read_json_file(status_path) or {}).get("spool_seq", 0) >= s,
+                timeout=3.0,
+            )
+            res = subprocess.run(
+                _watch_cmd(),
+                env=dict(base_env, RUN_LABEL=run_label),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert res.returncode == 1, f"rc={res.returncode} err={res.stderr}"
+            assert f"BOARD {cid} " in res.stdout
+            assert f"id={cid} source=bus" in res.stdout
+            assert "source=poll" not in res.stdout
+            assert bw.read_lock_owner(lock_path).get("pid") == daemon_pid
+
+        # Verify zero GitHub fetch calls occurred during run2 / run3 (and run1 used only stub).
+        stub_calls = [
+            json.loads(line)
+            for line in call_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert not [c for c in stub_calls if c["run"] in ("run2", "run3") and c["kind"] == "fetch"]
+
+        # Verify per-event sub-second delivery (< 1000ms) in the timing log for every burst reply.
+        timing_records = [
+            json.loads(line)
+            for line in timing_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        by_cid = {rec["comment_id"]: rec for rec in timing_records}
+        assert set(by_cid.keys()) == {901, 902, 903}
+        for cid in (901, 902, 903):
+            rec = by_cid[cid]
+            assert rec["source"] == "bus"
+            assert isinstance(rec.get("bus_receipt_latency_ms"), int)
+            assert rec["bus_receipt_latency_ms"] < 1000
+            assert isinstance(rec.get("wake_latency_ms"), int)
+            assert rec["wake_latency_ms"] < 1000
+    finally:
+        if daemon_pid is not None and bw.process_is_alive(daemon_pid):
+            try:
+                os.kill(daemon_pid, signal.SIGTERM)
+            except OSError:
+                pass
+        http_server.shutdown()
+        http_server.server_close()
+        ws_server.shutdown()
+
+
+def test_bus_spool_legacy_state_without_last_poll_utc_reconciles_github_only_comment(
+    tmp_path: Path,
+) -> None:
+    """Legacy checkpoints lacking last_poll_utc still reconcile GitHub even on a busy restart."""
+    transport = InMemoryTransport()
+    key = decode_key(generate_key())
+    topic = "board.johnshew.life.426"
+    state_path = tmp_path / "board-watch-state.json"
+    # Legacy state: has fresh last_check_utc but NO last_poll_utc key.
+    bw.save_state(
+        state_path,
+        {
+            "last_comment_id": 850,
+            "since": "2026-12-21T10:00:00Z",
+            "last_check_utc": "2026-12-21T10:00:00Z",
+        },
+    )
+
+    stop_ev = threading.Event()
+    daemon = threading.Thread(
+        target=bw.run_bus_spool_daemon,
+        kwargs={
+            "state_path": state_path,
+            "topic": topic,
+            "idle_seconds": 0,
+            "bus_factory": lambda: AgentBus(transport, key),
+            "stop_event": stop_ev,
+            "poll_interval": 0.02,
+        },
+        daemon=True,
+    )
+    daemon.start()
+    try:
+        status_path = bw.bus_spool_status_path(state_path)
+        assert _wait_until(
+            lambda: (bw._read_json_file(status_path) or {}).get("status") == "connected"
+        )
+
+        poll_calls = 0
+
+        def _fetcher(repo, issue, token, *, since=None, etag=None):
+            nonlocal poll_calls
+            poll_calls += 1
+            return bw.FetchResult(
+                200,
+                f'"etag-{poll_calls}"',
+                [
+                    _comment(851, "[aspire @ copilot] STATUS (TO: cos): bus wake 1\nbody 1"),
+                    _comment(852, "[human @ web] STATUS (TO: cos): github-only legacy\nbody 2"),
+                ],
+            )
+
+        bw.publish_board_wake(
+            comment_id=851,
+            first_line="[aspire @ copilot] STATUS (TO: cos): bus wake 1",
+            body="[aspire @ copilot] STATUS (TO: cos): bus wake 1\nbody 1",
+            created_at="2026-12-21T10:00:05Z",
+            topic=topic,
+            bus_factory=lambda: AgentBus(transport, key),
+        )
+        assert _wait_until(
+            lambda: (bw._read_json_file(status_path) or {}).get("spool_seq", 0) >= 1
+        )
+
+        listener1 = bw.SpoolBusWakeListener(
+            topic=topic,
+            state_path=state_path,
+            daemon_starter=lambda **kw: (True, None),
+            poll_interval=0.01,
+        )
+        out1 = io.StringIO()
+        rc1 = bw.run_watcher(
+            repo="johnshew/life",
+            issue=426,
+            state_path=state_path,
+            ignore_prefixes=(),
+            interval=60,
+            max_seconds=30,
+            once=False,
+            seed_id=None,
+            fetcher=_fetcher,
+            token_provider=lambda: "tok",
+            sleep_fn=lambda _: None,
+            now_fn=lambda: "2026-12-21T10:00:05Z",
+            out=out1,
+            bus_listener=listener1,
+        )
+        assert rc1 == 1
+        # Missing last_poll_utc triggered one reconciliation poll despite fresh last_check_utc.
+        assert poll_calls == 1
+        assert "id=851 source=bus" in out1.getvalue()
+        assert "id=852 source=poll" in out1.getvalue()
+
+        saved = bw.load_state(state_path)
+        assert saved is not None
+        assert saved["last_poll_utc"] == "2026-12-21T10:00:05Z"
+        assert saved["last_comment_id"] == 852
+
+        # Next restart (+10s, within interval=60) now has last_poll_utc and does 0 polls.
+        bw.publish_board_wake(
+            comment_id=853,
+            first_line="[aspire @ copilot] STATUS (TO: cos): bus wake 2",
+            body="[aspire @ copilot] STATUS (TO: cos): bus wake 2\nbody 3",
+            created_at="2026-12-21T10:00:15Z",
+            topic=topic,
+            bus_factory=lambda: AgentBus(transport, key),
+        )
+        assert _wait_until(
+            lambda: (bw._read_json_file(status_path) or {}).get("spool_seq", 0) >= 2
+        )
+        listener2 = bw.SpoolBusWakeListener(
+            topic=topic,
+            state_path=state_path,
+            initial_offset=saved.get("bus_spool_offset", 0),
+            initial_spool_id=saved.get("bus_spool_last_id", 0),
+            initial_spool_gen=saved.get("bus_spool_gen"),
+            daemon_starter=lambda **kw: (True, None),
+            poll_interval=0.01,
+        )
+        out2 = io.StringIO()
+        rc2 = bw.run_watcher(
+            repo="johnshew/life",
+            issue=426,
+            state_path=state_path,
+            ignore_prefixes=(),
+            interval=60,
+            max_seconds=30,
+            once=False,
+            seed_id=None,
+            fetcher=_fetcher,
+            token_provider=lambda: "tok",
+            sleep_fn=lambda _: None,
+            now_fn=lambda: "2026-12-21T10:00:15Z",
+            out=out2,
+            bus_listener=listener2,
+        )
+        assert rc2 == 1
+        assert poll_calls == 1
+        assert "id=853 source=bus" in out2.getvalue()
+    finally:
+        stop_ev.set()
+        daemon.join(timeout=3.0)
+
+
+def test_open_owner_only_enforces_0600_and_surfaces_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_open_owner_only opens at 0600, repairs existing files before write, and surfaces errors."""
+    import os
+    import stat
+
+    target = tmp_path / "spool.jsonl"
+    with bw._open_owner_only(
+        target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, "a"
+    ) as fh:
+        fh.write("line1\n")
+    assert target.read_text(encoding="utf-8") == "line1\n"
+    if os.name != "nt":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+        os.chmod(target, 0o644)
+        with bw._open_owner_only(
+            target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, "a"
+        ) as fh:
+            fh.write("line2\n")
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+    # Verify permission enforcement failure prevents writing and surfaces cleanly.
+    def _fail_enforce(_fd: int, _path: Path) -> None:
+        raise PermissionError("chmod denied")
+
+    monkeypatch.setattr(bw, "_enforce_fd_owner_permissions", _fail_enforce)
+    with pytest.raises(PermissionError, match="chmod denied"):
+        bw._open_owner_only(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, "a")
+
+
+def test_ensure_bus_spool_daemon_win32_creationflags_never_uses_detached_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows daemon spawn follows run_hidden.py: CREATE_NO_WINDOW + breakaway, never DETACHED_PROCESS."""
+    monkeypatch.setattr(bw.sys, "platform", "win32")
+    state_path = tmp_path / "board-watch-state.json"
+    captured: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> object:
+        captured.append((list(cmd), dict(kwargs)))
+        return object()
+
+    ok, err = bw.ensure_bus_spool_daemon(
+        state_path=state_path,
+        topic="board.johnshew.life.426",
+        idle_seconds=300,
+        popen_fn=_fake_popen,
+    )
+    assert ok is True
+    assert err is None
+    assert len(captured) == 1
+    cmd, kwargs = captured[0]
+    assert cmd[0] == bw.sys.executable
+    assert "--bus-spool-daemon" in cmd
+    assert "start_new_session" not in kwargs
+    expected = (
+        bw._WIN32_CREATE_NO_WINDOW
+        | bw._WIN32_CREATE_NEW_PROCESS_GROUP
+        | bw._WIN32_CREATE_BREAKAWAY_FROM_JOB
+    )
+    assert kwargs["creationflags"] == expected
+    assert (kwargs["creationflags"] & 0x00000008) == 0  # DETACHED_PROCESS must never be set
+
+
+def test_ensure_bus_spool_daemon_win32_breakaway_winerror5_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WinError 5 on CREATE_BREAKAWAY_FROM_JOB retries without breakaway; other OSErrors fail fast."""
+    monkeypatch.setattr(bw.sys, "platform", "win32")
+    state_path = tmp_path / "board-watch-state.json"
+    seen_flags: list[int] = []
+
+    def _access_denied_once(cmd: list[str], **kwargs: Any) -> object:
+        seen_flags.append(int(kwargs["creationflags"]))
+        if len(seen_flags) == 1:
+            exc = OSError("Access is denied")
+            exc.winerror = 5  # type: ignore[attr-defined]
+            raise exc
+        return object()
+
+    ok, err = bw.ensure_bus_spool_daemon(
+        state_path=state_path,
+        topic="board.johnshew.life.426",
+        idle_seconds=300,
+        popen_fn=_access_denied_once,
+    )
+    assert ok is True
+    assert err is None
+    assert seen_flags == [
+        bw._WIN32_CREATE_NO_WINDOW
+        | bw._WIN32_CREATE_NEW_PROCESS_GROUP
+        | bw._WIN32_CREATE_BREAKAWAY_FROM_JOB,
+        bw._WIN32_CREATE_NO_WINDOW | bw._WIN32_CREATE_NEW_PROCESS_GROUP,
+    ]
+    assert all((f & 0x00000008) == 0 for f in seen_flags)
+
+    # Non-WinError-5 OSError must not retry.
+    other_calls = 0
+
+    def _other_os_error(cmd: list[str], **kwargs: Any) -> object:
+        nonlocal other_calls
+        other_calls += 1
+        exc = OSError("File not found")
+        exc.winerror = 2  # type: ignore[attr-defined]
+        raise exc
+
+    ok2, err2 = bw.ensure_bus_spool_daemon(
+        state_path=state_path,
+        topic="board.johnshew.life.426",
+        idle_seconds=300,
+        popen_fn=_other_os_error,
+    )
+    assert ok2 is False
+    assert err2 is not None
+    assert other_calls == 1
+
+
+def test_ensure_bus_spool_daemon_posix_uses_start_new_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POSIX daemon spawn keeps start_new_session=True and omits Windows creationflags."""
+    monkeypatch.setattr(bw.sys, "platform", "linux")
+    state_path = tmp_path / "board-watch-state.json"
+    captured: list[dict[str, Any]] = []
+
+    ok, err = bw.ensure_bus_spool_daemon(
+        state_path=state_path,
+        topic="board.johnshew.life.426",
+        idle_seconds=300,
+        popen_fn=lambda cmd, **kwargs: captured.append(dict(kwargs)),
+    )
+    assert ok is True
+    assert err is None
+    assert len(captured) == 1
+    assert captured[0].get("start_new_session") is True
+    assert "creationflags" not in captured[0]
+
+
+
 

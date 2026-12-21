@@ -198,10 +198,17 @@ Limits: if the host closes, the child sessions stop; step 4 restores them.
   `SSL_CERT_FILE` to an approved PEM CA bundle before launching both loops.
   `python -m certifi` prints certifi's bundle path; enterprise interception
   may require an approved bundle containing the enterprise CA instead.
-- Without system Python, use `uv run --no-project --python 3.12 --with certifi` in place
-  of `python` in both commands. This also supplies certifi to uv-managed
-  Python on Windows without syncing the consumer repository's environment;
-  do not bypass certificate checks to repair trust.
+- Use `uv run` by default for shared Python tools (for example
+  `uv run --no-project --python 3.12 --with certifi` in place of `python` in
+  both watcher commands); never create repo-local virtual environments (`venv`)
+  or run `pip install`. This supplies `certifi` to `uv`-managed Python on
+  Windows without syncing the consumer repository's environment; do not bypass
+  certificate checks to repair trust.
+- On Windows, launch background or detached commands silently via
+  `.agents/tools/run_hidden.py` or
+  `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB`
+  (falling back to `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` on
+  `WinError 5`), and **never** `DETACHED_PROCESS`.
 - Dead processes release their OS lock automatically. Reuse the same state
   path after a restart; never delete a lock file to evict a live watcher.
   Liveness checks detect dead recorded PIDs, and optional `--session`
