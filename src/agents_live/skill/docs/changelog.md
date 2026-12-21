@@ -1,7 +1,7 @@
 ---
 title: Changelog
 description: Reverse-chronological log of significant Agents Live changes
-ms.date: 2026-12-14
+ms.date: 2026-12-21
 ms.topic: reference
 ---
 
@@ -10,6 +10,12 @@ changelog starts at the initial public release; earlier development
 history is retained in the source repository.
 
 ## Unreleased
+
+- fix: retry transient Windows lock-file sharing violations and verify live watcher trees before stopping duplicate watchers. ([#702](https://github.com/johnshew/agents-live/issues/702))
+  Cleanup of run-lock, budget, handoff, and watcher PID index files retries
+  transient `WinError 32` sharing violations instead of crashing active
+  watchers, and convergence rechecks live watcher trees before issuing a
+  duplicate-watcher stop.
 
 ## 6.9.6 - 2026-12-20
 
