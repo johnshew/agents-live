@@ -172,11 +172,46 @@ delivery filtering:
   (emitted or auto-pong-handled), `board_watch.py` appends a content-free JSONL
   record (`direction: "receive"`, `comment_id`, `source`, `event_created_utc`,
   `received_utc`, `emit_utc`, `wake_latency_ms`, `fetch_body_ms`,
-  `auto_pong_ms` when `--auto-pong` ran, and `total_handle_ms`) to
+  `auto_pong_ms` when `--auto-pong` ran, `bus_received_utc` and
+  `bus_receipt_latency_ms` for Plane 1 bus wakes, and `total_handle_ms`) to
   `--timing-log <path>` (defaulting to `BOARD_TIMING_LOG` or sibling
   `board-timing.jsonl` next to `--state`, capped at 1,000 lines; never logs
   comment bodies or secrets). Output delimiters also surface `latency_ms=<N>`
   alongside `id=` and `source=`.
+- **Persistent Plane 1 bus spool (burst fast-wake):** When Plane 1 bus env vars
+  are configured, `board_watch.py` automatically ensures a single-instance
+  detached local bus spool receiver (`--bus-spool-daemon`, locked via
+  `<state>.bus-spool.lock`) holds the Web PubSub WebSocket open across watcher
+  exits and restarts, appending decrypted wake payloads (including full comment
+  bodies needed for zero-poll fast-wake delivery) to `<state>.bus-spool.jsonl`
+  with sub-second `bus_received_utc` timestamps. Spool files and status/cursor
+  metadata are created with owner-only permissions (`0600` on POSIX) and
+  compacted automatically (retaining the latest 250 records once 1,000 records
+  accumulate); treat `<state>.bus-spool.jsonl` with the same local sensitivity
+  as the watcher state directory. On each restart, `board_watch.py` drains
+  unread spool records before running its initial GitHub poll so burst replies
+  stay on `source=bus` with zero polling fallback, while still running a GitHub
+  reconciliation poll whenever `--interval` seconds have elapsed since
+  `last_poll_utc` so poll-only posts and edits are never starved. Idle shutdown
+  (`--bus-spool-idle-seconds`, default `1800`; `0` disables) tracks **consumer
+  (`board_watch.py`) activity only** (never incoming bus traffic), so a stopped
+  watcher on a busy board will not leave a daemon collecting payloads
+  indefinitely; pass `--no-bus-spool` to use an in-process subscriber instead,
+  and GitHub polling remains the automatic fallback if the bus or spool
+  disconnects.
+- **Python invocation (`uv run`) & Windows silent background launch:** Run
+  shared Python tools with `uv run` by default (for example
+  `uv run --no-project --python 3.12 --with certifi ...`); never create
+  repo-local virtual environments (`venv`) or run `pip install`. On Windows,
+  launch background or detached helpers silently via
+  `.agents/tools/run_hidden.py` (`tools/run_hidden.py`) or with
+  `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB`
+  (retrying with `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` on `WinError 5`
+  access denied) and **never** `DETACHED_PROCESS`. `DETACHED_PROCESS` and
+  `CREATE_NO_WINDOW` are mutually exclusive in Win32 `CreateProcess`; omitting
+  `DETACHED_PROCESS` gives the child and all its descendants (`uv`, `uvx`,
+  `python.exe` trampolines) an inherited hidden console so no terminal window
+  pops up.
 - **No-reply semantics:** A stopped watcher cannot self-report; callers report
   `no_reply_by_deadline` via `format_ping_no_reply(...)` instead of claiming
   `"agent offline"`.

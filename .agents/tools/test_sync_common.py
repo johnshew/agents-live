@@ -183,6 +183,51 @@ class SyncCommonTests(unittest.TestCase):
         self.assertEqual(code3, 1)
         self.assertTrue(any("MISPLACED" in m for m in msgs3))
 
+    def test_board_watch_requires_run_hidden_companion_file(self) -> None:
+        root, manifest = self._setup_repo("1111222233334444")
+        tools_dir = root / ".agents" / "tools"
+        tools_dir.mkdir(parents=True)
+        common_dir = root / ".agents" / "common"
+        bw_file = tools_dir / "board_watch.py"
+        bw_file.write_bytes(b"# board_watch\n")
+        dm_file = tools_dir / "delegation_models.py"
+        dm_file.write_bytes(b"# delegation_models\n")
+        dm_json = common_dir / "delegation-models.json"
+        dm_json.write_bytes(b"{}\n")
+
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["files"]["tools/board_watch.py"] = {
+            "local_path": ".agents/tools/board_watch.py",
+            "sha256": normalized_sha256(bw_file.read_bytes()),
+        }
+        data["files"]["tools/delegation_models.py"] = {
+            "local_path": ".agents/tools/delegation_models.py",
+            "sha256": normalized_sha256(dm_file.read_bytes()),
+        }
+        data["files"]["common/delegation-models.json"] = {
+            "local_path": ".agents/common/delegation-models.json",
+            "sha256": normalized_sha256(dm_json.read_bytes()),
+        }
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+
+        code, msgs = check_sync(manifest, repo_root=root, check_remote=False)
+        self.assertEqual(code, 1)
+        self.assertTrue(
+            any("run_hidden.py" in m and "MISSING" in m for m in msgs),
+            f"Expected missing run_hidden.py companion error, got: {msgs}",
+        )
+
+        rh_file = tools_dir / "run_hidden.py"
+        rh_file.write_bytes(b"# run_hidden\n")
+        data["files"]["tools/run_hidden.py"] = {
+            "local_path": ".agents/tools/run_hidden.py",
+            "sha256": normalized_sha256(rh_file.read_bytes()),
+        }
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        code2, msgs2 = check_sync(manifest, repo_root=root, check_remote=False)
+        self.assertEqual(code2, 0)
+        self.assertEqual(msgs2, [])
+
     def test_knowledge_is_never_installed_by_default_or_by_audit(self) -> None:
         root, _ = self._setup_repo()
         (root / "AGENTS.md").write_text(AuditAgentsMdTests.COMPLIANT_AGENTS_MD, encoding="utf-8")

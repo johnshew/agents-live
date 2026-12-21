@@ -62,6 +62,7 @@ import io
 import json
 import os
 import re
+import signal
 import ssl
 import subprocess
 import sys
@@ -70,6 +71,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections import deque
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -102,6 +104,11 @@ DEFAULT_PING_GLOBAL_MAX = 5
 DEFAULT_TIMING_LOG_MAX_LINES = 1000
 MAX_TRACKED_PING_IDS = 200
 MAX_UNANSWERED_ADDRESSED = 200
+DEFAULT_BUS_SPOOL_IDLE_SECONDS = 1800
+DEFAULT_BUS_SPOOL_POLL_INTERVAL = 0.05
+DEFAULT_BUS_SPOOL_STARTUP_GRACE_SECONDS = 15.0
+MAX_BUS_SPOOL_LINES = 1000
+BUS_SPOOL_KEEP_LINES = 250
 TLS_REMEDIATION = (
     "set SSL_CERT_FILE to a trusted CA bundle (python -m certifi), or make "
     "certifi importable in the watcher interpreter. TLS verification remains enabled."
@@ -690,10 +697,10 @@ def load_state(state_path: Path) -> dict[str, Any] | None:
 
 
 def save_state(state_path: Path, state: dict[str, Any]) -> None:
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = state_path.with_suffix(state_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(state_path)
+    _write_text_owner_only_atomic(
+        state_path,
+        json.dumps(state, indent=2, sort_keys=True) + "\n",
+    )
 
 
 def evaluate_poll(
@@ -1100,9 +1107,21 @@ class AzureBusWakeListener:
         payload.setdefault("envelope_ts", getattr(envelope, "ts", ""))
         payload.setdefault("envelope_sender", getattr(envelope, "sender", ""))
         payload.setdefault("envelope_kind", getattr(envelope, "kind", "wake"))
+        payload.setdefault("bus_received_utc", utc_now_ms())
         with self._cond:
             self._events.append(payload)
             self._cond.notify_all()
+
+    def drain_pending(self) -> list[dict[str, Any]]:
+        """Return any already-buffered bus events without blocking."""
+        with self._cond:
+            if self._events:
+                batch = list(self._events)
+                self._events.clear()
+                return batch
+            if self._failed:
+                raise BusFallbackError(self.last_error or "bus disconnected")
+            return []
 
     def _run(self) -> None:
         try:
@@ -1165,16 +1184,817 @@ class AzureBusWakeListener:
             self._thread.join(timeout=1.0)
 
 
+def bus_spool_path(state_path: Path) -> Path:
+    """Return the persistent Plane 1 bus JSONL spool path for ``state_path``."""
+    return state_path.with_suffix(".bus-spool.jsonl")
+
+
+def bus_spool_lock_path(state_path: Path) -> Path:
+    """Return the single-instance OS lock path for the bus spool daemon."""
+    return state_path.with_suffix(".bus-spool.lock")
+
+
+def bus_spool_status_path(state_path: Path) -> Path:
+    """Return the status JSON path written by the persistent bus spool daemon."""
+    return state_path.with_suffix(".bus-spool.status.json")
+
+
+def bus_spool_consumer_path(state_path: Path) -> Path:
+    """Return the consumer heartbeat path touched by active ``board_watch.py`` runs."""
+    return state_path.with_suffix(".bus-spool.consumer")
+
+
+def _new_spool_gen() -> str:
+    return uuid.uuid4().hex[:16]
+
+
+def _enforce_fd_owner_permissions(fd: int, path: Path) -> None:
+    """Enforce owner-only (0600) permissions on an open descriptor on POSIX before writing."""
+    if os.name == "nt":
+        return
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)
+    else:
+        os.chmod(path, 0o600)
+
+
+def _open_owner_only(path: Path, flags: int, mode: str) -> Any:
+    """Open ``path`` at mode 0600 atomically on POSIX and repair existing mode before writing."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        _enforce_fd_owner_permissions(fd, path)
+    except Exception:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, mode, encoding="utf-8")
+
+
+def _write_text_owner_only_atomic(
+    path: Path, content: str, *, retries: int = 1
+) -> None:
+    """Write ``content`` to a 0600 temp file and atomically replace ``path``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
+    try:
+        with _open_owner_only(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, "w"
+        ) as fh:
+            fh.write(content)
+            fh.flush()
+        attempts = max(1, int(retries))
+        for attempt in range(attempts):
+            try:
+                tmp.replace(path)
+                return
+            except PermissionError:
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(0.01)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _touch_consumer_heartbeat(path: Path) -> None:
+    """Update the consumer heartbeat mtime so the spool daemon tracks watcher liveness."""
+    try:
+        if not path.exists():
+            with _open_owner_only(
+                path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, "a"
+            ):
+                pass
+        else:
+            os.utime(path, None)
+    except OSError:
+        pass
+
+
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    encoded = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    _write_text_owner_only_atomic(path, encoded, retries=3)
+
+
+def _read_json_file(path: Path) -> dict[str, Any] | None:
+    try:
+        raw = path.read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def _read_spool_tail_meta(spool_path: Path) -> tuple[int, int, str | None]:
+    """Return ``(highest_spool_id, line_count, first_spool_gen)`` for an existing JSONL spool."""
+    if not spool_path.is_file():
+        return 0, 0, None
+    highest = 0
+    count = 0
+    first_gen: str | None = None
+    try:
+        with spool_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                count += 1
+                try:
+                    rec = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict):
+                    if first_gen is None:
+                        raw_gen = rec.get("spool_gen")
+                        if isinstance(raw_gen, str) and raw_gen.strip():
+                            first_gen = raw_gen.strip()
+                    sid = rec.get("spool_id")
+                    if isinstance(sid, int) and not isinstance(sid, bool) and sid > highest:
+                        highest = sid
+    except OSError:
+        return highest, count, first_gen
+    return highest, count, first_gen
+
+
+def _compact_spool_file(
+    spool_path: Path, keep_lines: int, *, new_gen: str
+) -> int | None:
+    """Keep only the newest ``keep_lines`` JSONL lines stamped with ``new_gen``."""
+    try:
+        with spool_path.open("r", encoding="utf-8", errors="replace") as fh:
+            lines = [line for line in fh if line.strip()]
+        if len(lines) <= keep_lines:
+            return len(lines)
+        kept_raw = lines[-keep_lines:]
+        rewritten: list[str] = []
+        for raw_line in kept_raw:
+            try:
+                rec = json.loads(raw_line)
+                if isinstance(rec, dict):
+                    rec["spool_gen"] = new_gen
+                    rewritten.append(
+                        json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n"
+                    )
+                    continue
+            except json.JSONDecodeError:
+                pass
+            rewritten.append(raw_line if raw_line.endswith("\n") else raw_line + "\n")
+        _write_text_owner_only_atomic(spool_path, "".join(rewritten))
+        return len(rewritten)
+    except OSError:
+        return None
+
+
+def run_bus_spool_daemon(
+    *,
+    state_path: Path,
+    topic: str,
+    idle_seconds: int = DEFAULT_BUS_SPOOL_IDLE_SECONDS,
+    bus_factory: Callable[[], Any] | None = None,
+    stop_event: threading.Event | None = None,
+    now_fn: Callable[[], str] = utc_now,
+    now_ms_fn: Callable[[], str] = utc_now_ms,
+    clock_fn: Callable[[], float] = time.monotonic,
+    max_spool_lines: int = MAX_BUS_SPOOL_LINES,
+    keep_spool_lines: int = BUS_SPOOL_KEEP_LINES,
+    heartbeat_interval: float = 30.0,
+    poll_interval: float = 0.25,
+) -> int:
+    """Run the single-instance persistent Plane 1 bus subscriber and JSONL spool writer.
+
+    Holds the Web PubSub WebSocket open across ``board_watch.py`` restarts so burst
+    replies are captured with sub-second receipt latency and zero blind window.
+    Exits 0 silently if another live spool daemon already holds the lock.
+    """
+    lock_path = bus_spool_lock_path(state_path)
+    spool_path = bus_spool_path(state_path)
+    status_path = bus_spool_status_path(state_path)
+    consumer_path = bus_spool_consumer_path(state_path)
+    watcher_lock_path = state_path.with_suffix(".lock")
+
+    try:
+        lock_cm = exclusive_file_lock(lock_path)
+        lock_handle = lock_cm.__enter__()
+    except LockHeldError:
+        return 0
+    except OSError:
+        return 2
+
+    local_stop = stop_event if stop_event is not None else threading.Event()
+    owner_written = False
+    bus: Any = None
+    status_lock = threading.Lock()
+    started_wall = time.time()
+    last_heartbeat_mono = clock_fn()
+    prev_status = _read_json_file(status_path) or {}
+    tail_id, line_count, existing_gen = _read_spool_tail_meta(spool_path)
+    spool_gen = existing_gen or _new_spool_gen()
+    prev_seq = prev_status.get("spool_seq")
+    spool_seq = max(
+        tail_id,
+        prev_seq if isinstance(prev_seq, int) and not isinstance(prev_seq, bool) else 0,
+    )
+    status_state: dict[str, Any] = {
+        "pid": os.getpid(),
+        "topic": topic,
+        "status": "connecting",
+        "connected_at_utc": None,
+        "last_error": None,
+        "last_heartbeat_utc": now_fn(),
+        "last_event_utc": None,
+        "spool_seq": spool_seq,
+        "spool_gen": spool_gen,
+    }
+
+    def _flush_status() -> None:
+        try:
+            _write_json_atomic(status_path, dict(status_state))
+        except OSError:
+            pass
+
+    prev_sigterm: Any = None
+    prev_sigint: Any = None
+    installed_signals = False
+    if threading.current_thread() is threading.main_thread():
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            local_stop.set()
+
+        try:
+            prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+            if hasattr(signal, "SIGTERM"):
+                prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+            installed_signals = True
+        except (ValueError, OSError):
+            installed_signals = False
+
+    try:
+        try:
+            write_lock_owner(lock_handle, topic)
+            owner_written = True
+        except OSError:
+            return 2
+
+        _flush_status()
+
+        try:
+            bus = (
+                bus_factory()
+                if bus_factory is not None
+                else _build_default_agent_bus(state_path)
+            )
+        except Exception as exc:
+            with status_lock:
+                status_state["status"] = "error"
+                status_state["last_error"] = sanitize_bus_error(exc)
+                status_state["last_heartbeat_utc"] = now_fn()
+                _flush_status()
+            return 1
+
+        if bus is None:
+            with status_lock:
+                status_state["status"] = "error"
+                status_state["last_error"] = "bus_unavailable"
+                status_state["last_heartbeat_utc"] = now_fn()
+                _flush_status()
+            return 1
+
+        spool_path.parent.mkdir(parents=True, exist_ok=True)
+        sub_error: list[str] = []
+
+        def _on_connected() -> None:
+            with status_lock:
+                status_state["status"] = "connected"
+                status_state["connected_at_utc"] = now_fn()
+                status_state["last_error"] = None
+                status_state["last_heartbeat_utc"] = now_fn()
+                _flush_status()
+
+        def _on_envelope(envelope: Any) -> None:
+            nonlocal spool_seq, line_count, spool_gen
+            received_utc = now_ms_fn()
+            payload = (
+                dict(envelope.payload)
+                if isinstance(getattr(envelope, "payload", None), dict)
+                else {}
+            )
+            payload.setdefault("envelope_ts", getattr(envelope, "ts", ""))
+            payload.setdefault("envelope_sender", getattr(envelope, "sender", ""))
+            payload.setdefault("envelope_kind", getattr(envelope, "kind", "wake"))
+            payload["bus_received_utc"] = received_utc
+            with status_lock:
+                spool_seq += 1
+                sid = spool_seq
+                payload["spool_id"] = sid
+                record = {
+                    "spool_id": sid,
+                    "spool_gen": spool_gen,
+                    "received_utc": received_utc,
+                    "topic": topic,
+                    "seq": getattr(envelope, "seq", None),
+                    "envelope_id": getattr(envelope, "id", None),
+                    "payload": payload,
+                }
+                line = json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n"
+                with _open_owner_only(
+                    spool_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, "a"
+                ) as fh:
+                    fh.write(line)
+                    fh.flush()
+                line_count += 1
+                if max_spool_lines > 0 and line_count >= max_spool_lines:
+                    next_gen = _new_spool_gen()
+                    compacted = _compact_spool_file(
+                        spool_path, keep_spool_lines, new_gen=next_gen
+                    )
+                    if compacted is not None:
+                        line_count = compacted
+                        spool_gen = next_gen
+                        status_state["spool_gen"] = spool_gen
+                status_state["last_event_utc"] = received_utc
+                status_state["last_heartbeat_utc"] = now_fn()
+                status_state["spool_seq"] = spool_seq
+                _flush_status()
+
+        def _sub_runner() -> None:
+            try:
+                kwargs: dict[str, Any] = {
+                    "catch_up": True,
+                    "stop_event": local_stop,
+                }
+                try:
+                    sig = inspect.signature(bus.subscribe)
+                    if "on_connected" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    ):
+                        kwargs["on_connected"] = _on_connected
+                except (TypeError, ValueError):
+                    pass
+                bus.subscribe([topic], _on_envelope, **kwargs)
+            except Exception as exc:
+                err_label = sanitize_bus_error(exc)
+                sub_error.append(err_label)
+                with status_lock:
+                    status_state["status"] = "error"
+                    status_state["last_error"] = err_label
+                    status_state["last_heartbeat_utc"] = now_fn()
+                    _flush_status()
+                local_stop.set()
+
+        sub_thread = threading.Thread(
+            target=_sub_runner,
+            name=f"board-watch-spool-{topic}",
+            daemon=True,
+        )
+        sub_thread.start()
+
+        while not local_stop.is_set():
+            if not sub_thread.is_alive():
+                break
+            now_mono = clock_fn()
+            if now_mono - last_heartbeat_mono >= heartbeat_interval:
+                last_heartbeat_mono = now_mono
+                with status_lock:
+                    status_state["last_heartbeat_utc"] = now_fn()
+                    _flush_status()
+            if idle_seconds > 0:
+                # Base idle shutdown strictly on consumer (board_watch.py) activity,
+                # never on incoming bus traffic, so a stopped watcher on a busy board
+                # does not leave a detached daemon collecting payloads indefinitely.
+                last_consumer_activity = started_wall
+                for candidate in (consumer_path, state_path, watcher_lock_path):
+                    try:
+                        mtime = candidate.stat().st_mtime
+                        if mtime > last_consumer_activity:
+                            last_consumer_activity = mtime
+                    except OSError:
+                        pass
+                if (time.time() - last_consumer_activity) >= idle_seconds:
+                    local_stop.set()
+                    break
+            local_stop.wait(timeout=poll_interval)
+
+        local_stop.set()
+        try:
+            bus.close()
+        except Exception:
+            pass
+        if sub_thread.is_alive():
+            sub_thread.join(timeout=2.0)
+
+        with status_lock:
+            if not sub_error:
+                status_state["status"] = "stopped"
+            status_state["last_heartbeat_utc"] = now_fn()
+            _flush_status()
+        return 1 if sub_error else 0
+    finally:
+        if bus is not None:
+            try:
+                bus.close()
+            except Exception:
+                pass
+        if installed_signals:
+            try:
+                if prev_sigint is not None:
+                    signal.signal(signal.SIGINT, prev_sigint)
+                if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError):
+                pass
+        try:
+            if owner_written:
+                write_lock_owner(lock_handle, topic, clean_exit=True)
+        except OSError:
+            pass
+        finally:
+            lock_cm.__exit__(None, None, None)
+
+
+_WIN32_CREATE_NO_WINDOW = 0x08000000
+_WIN32_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_WIN32_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+_WIN32_ERROR_ACCESS_DENIED = 5
+
+
+def _win32_detached_creationflags(*, breakaway: bool = True) -> int:
+    """Windows creationflags for a silent detached daemon (never DETACHED_PROCESS)."""
+    flags = int(getattr(subprocess, "CREATE_NO_WINDOW", _WIN32_CREATE_NO_WINDOW))
+    flags |= int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", _WIN32_CREATE_NEW_PROCESS_GROUP))
+    if breakaway:
+        flags |= int(
+            getattr(
+                subprocess,
+                "CREATE_BREAKAWAY_FROM_JOB",
+                _WIN32_CREATE_BREAKAWAY_FROM_JOB,
+            )
+        )
+    return flags
+
+
+def ensure_bus_spool_daemon(
+    *,
+    state_path: Path,
+    topic: str,
+    idle_seconds: int = DEFAULT_BUS_SPOOL_IDLE_SECONDS,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+) -> tuple[bool, str | None]:
+    """Ensure a single-instance detached bus spool daemon is running for ``(state_path, topic)``."""
+    lock_path = bus_spool_lock_path(state_path)
+    status_path = bus_spool_status_path(state_path)
+    try:
+        owner = read_lock_owner(lock_path)
+    except OSError:
+        owner = {}
+    pid = owner.get("pid")
+    if type(pid) is int and process_is_alive(pid):
+        owner_topic = owner.get("session_tag")
+        if isinstance(owner_topic, str) and owner_topic and owner_topic != topic:
+            return False, "bus_spool_topic_mismatch"
+        status = _read_json_file(status_path)
+        if status is not None:
+            status_topic = status.get("topic")
+            if isinstance(status_topic, str) and status_topic and status_topic != topic:
+                return False, "bus_spool_topic_mismatch"
+            if status.get("status") not in ("error", "stopped"):
+                return True, None
+        else:
+            return True, None
+
+    prev_status = _read_json_file(status_path) or {}
+    if prev_status.get("status") in ("error", "stopped"):
+        prev_seq = prev_status.get("spool_seq")
+        try:
+            _write_json_atomic(
+                status_path,
+                {
+                    "pid": None,
+                    "topic": topic,
+                    "status": "connecting",
+                    "connected_at_utc": None,
+                    "last_error": None,
+                    "last_heartbeat_utc": utc_now(),
+                    "last_event_utc": prev_status.get("last_event_utc"),
+                    "spool_seq": (
+                        prev_seq
+                        if isinstance(prev_seq, int) and not isinstance(prev_seq, bool)
+                        else 0
+                    ),
+                },
+            )
+        except OSError:
+            pass
+
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--bus-spool-daemon",
+        "--state",
+        str(state_path),
+        "--bus-topic",
+        topic,
+        "--bus-spool-idle-seconds",
+        str(max(0, int(idle_seconds))),
+    ]
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        # Follow the run_hidden.py silent-launch pattern (never DETACHED_PROCESS):
+        # CREATE_NO_WINDOW gives the child and all descendants (uv, uvx, python.exe
+        # trampolines) an inherited hidden console so no terminal window pops up.
+        flags = _win32_detached_creationflags(breakaway=True)
+        popen_kwargs["creationflags"] = flags
+        try:
+            popen_fn(cmd, **popen_kwargs)
+        except OSError as exc:
+            fallback = _win32_detached_creationflags(breakaway=False)
+            if getattr(exc, "winerror", None) != _WIN32_ERROR_ACCESS_DENIED or fallback == flags:
+                return False, sanitize_bus_error(exc)
+            popen_kwargs["creationflags"] = fallback
+            try:
+                popen_fn(cmd, **popen_kwargs)
+            except Exception as retry_exc:
+                return False, sanitize_bus_error(retry_exc)
+        except Exception as exc:
+            return False, sanitize_bus_error(exc)
+    else:
+        popen_kwargs["start_new_session"] = True
+        try:
+            popen_fn(cmd, **popen_kwargs)
+        except Exception as exc:
+            return False, sanitize_bus_error(exc)
+    return True, None
+
+
+class SpoolBusWakeListener:
+    """Reads Plane 1 bus wake events from the persistent local JSONL spool.
+
+    Because the detached spool daemon holds the Web PubSub WebSocket open across
+    ``board_watch.py`` restarts, calling ``close()`` leaves the daemon running and
+    ``drain_pending()`` immediately yields any burst events received during restart.
+    """
+
+    def __init__(
+        self,
+        *,
+        topic: str,
+        state_path: Path,
+        initial_offset: int = 0,
+        initial_spool_id: int = 0,
+        initial_spool_gen: str | None = None,
+        daemon_starter: Callable[..., tuple[bool, str | None]] | None = None,
+        poll_interval: float = DEFAULT_BUS_SPOOL_POLL_INTERVAL,
+        startup_grace_seconds: float = DEFAULT_BUS_SPOOL_STARTUP_GRACE_SECONDS,
+        idle_seconds: int = DEFAULT_BUS_SPOOL_IDLE_SECONDS,
+        now_fn: Callable[[], str] = utc_now,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.topic = topic
+        self._state_path = state_path
+        self._spool_path = bus_spool_path(state_path)
+        self._lock_path = bus_spool_lock_path(state_path)
+        self._status_path = bus_spool_status_path(state_path)
+        self._consumer_path = bus_spool_consumer_path(state_path)
+        self._offset = max(0, int(initial_offset))
+        self._last_spool_id = max(0, int(initial_spool_id))
+        self._spool_gen: str | None = (
+            initial_spool_gen.strip()
+            if isinstance(initial_spool_gen, str) and initial_spool_gen.strip()
+            else None
+        )
+        self._daemon_starter = daemon_starter or ensure_bus_spool_daemon
+        self._poll_interval = max(0.01, float(poll_interval))
+        self._startup_grace_seconds = max(0.0, float(startup_grace_seconds))
+        self._idle_seconds = max(0, int(idle_seconds))
+        self._now_fn = now_fn
+        self._clock_fn = clock_fn
+        self._started_mono: float | None = None
+        self._last_status_key: tuple[str, str | None, str | None] | None = None
+        self._last_health_check_mono = 0.0
+        self._last_consumer_touch_mono = 0.0
+        self.last_error: str | None = None
+
+    def _touch_consumer(self, *, force: bool = False) -> None:
+        now_mono = self._clock_fn()
+        if not force and (now_mono - self._last_consumer_touch_mono) < 5.0:
+            return
+        self._last_consumer_touch_mono = now_mono
+        _touch_consumer_heartbeat(self._consumer_path)
+
+    def start(self) -> bool:
+        self._touch_consumer(force=True)
+        ok, err = self._daemon_starter(
+            state_path=self._state_path,
+            topic=self.topic,
+            idle_seconds=self._idle_seconds,
+        )
+        if not ok:
+            self.last_error = sanitize_bus_error(err or "bus_spool_start_failed")
+            return False
+        self._started_mono = self._clock_fn()
+        self.last_error = None
+        return True
+
+    def cursor_state(self) -> tuple[int, int, str | None]:
+        """Return ``(byte_offset, last_spool_id, spool_gen)`` for persistence in watcher state."""
+        return self._offset, self._last_spool_id, self._spool_gen
+
+    def drain_pending(self) -> list[dict[str, Any]]:
+        """Read any unread complete JSONL records from the local spool without blocking.
+
+        Detects spool compaction/replacement independently of file size by checking
+        line 0's ``spool_gen`` against ``self._spool_gen`` and rescanning from byte 0
+        with ``spool_id`` deduplication whenever the generation changes.
+        """
+        self._touch_consumer()
+        if not self._spool_path.is_file():
+            return []
+        try:
+            file_size = self._spool_path.stat().st_size
+        except OSError:
+            return []
+        if file_size == 0:
+            self._offset = 0
+            return []
+
+        events: list[dict[str, Any]] = []
+        try:
+            with self._spool_path.open("rb") as fh:
+                first_raw = fh.readline()
+                if not first_raw or not first_raw.endswith(b"\n"):
+                    return []
+                first_gen: str | None = None
+                try:
+                    first_rec = json.loads(
+                        first_raw.decode("utf-8", errors="replace").strip()
+                    )
+                    if isinstance(first_rec, dict):
+                        raw_gen = first_rec.get("spool_gen")
+                        if isinstance(raw_gen, str) and raw_gen.strip():
+                            first_gen = raw_gen.strip()
+                except json.JSONDecodeError:
+                    first_gen = None
+
+                replaced = file_size < self._offset or (
+                    self._offset > 0
+                    and (first_gen is None or first_gen != self._spool_gen)
+                )
+                if replaced:
+                    self._offset = 0
+                if first_gen is not None:
+                    self._spool_gen = first_gen
+
+                if not replaced and file_size == self._offset:
+                    return []
+
+                fh.seek(self._offset)
+                while True:
+                    line_start = fh.tell()
+                    raw = fh.readline()
+                    if not raw:
+                        break
+                    if not raw.endswith(b"\n"):
+                        # Partial write in progress; leave offset at line_start for next tick.
+                        fh.seek(line_start)
+                        break
+                    self._offset = fh.tell()
+                    text = raw.decode("utf-8", errors="replace").strip()
+                    if not text:
+                        continue
+                    try:
+                        rec = json.loads(text)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    rec_gen = rec.get("spool_gen")
+                    if isinstance(rec_gen, str) and rec_gen.strip():
+                        self._spool_gen = rec_gen.strip()
+                    rec_topic = rec.get("topic")
+                    if isinstance(rec_topic, str) and rec_topic != self.topic:
+                        continue
+                    sid = rec.get("spool_id")
+                    if isinstance(sid, int) and not isinstance(sid, bool):
+                        if sid <= self._last_spool_id:
+                            continue
+                        self._last_spool_id = sid
+                    payload = rec.get("payload")
+                    if isinstance(payload, dict):
+                        enriched = dict(payload)
+                        rec_received = rec.get("received_utc")
+                        if isinstance(rec_received, str) and rec_received.strip():
+                            enriched.setdefault("bus_received_utc", rec_received)
+                        events.append(enriched)
+        except OSError:
+            return events
+        return events
+
+    def status_snapshot(self) -> tuple[str, str | None, str | None, bool]:
+        """Return ``(bus_status, connected_at_utc, last_error, status_dirty)``."""
+        data = _read_json_file(self._status_path)
+        if data is None:
+            status = "connecting" if self._started_mono is not None else "disabled"
+            connected_at: str | None = None
+            last_err = self.last_error
+        else:
+            raw_status = str(data.get("status") or "connecting")
+            if raw_status in ("error", "stopped"):
+                status = "fallback_poll"
+            elif raw_status == "connected":
+                status = "connected"
+            else:
+                status = "connecting"
+            raw_conn = data.get("connected_at_utc")
+            connected_at = str(raw_conn) if isinstance(raw_conn, str) and raw_conn.strip() else None
+            raw_err = data.get("last_error")
+            last_err = str(raw_err) if isinstance(raw_err, str) and raw_err.strip() else self.last_error
+        key = (status, connected_at, last_err)
+        dirty = self._last_status_key is not None and key != self._last_status_key
+        if self._last_status_key is None and status == "connected":
+            dirty = True
+        self._last_status_key = key
+        return status, connected_at, last_err, dirty
+
+    def _check_daemon_health(self) -> None:
+        now_mono = self._clock_fn()
+        if now_mono - self._last_health_check_mono < 0.25:
+            return
+        self._last_health_check_mono = now_mono
+        data = _read_json_file(self._status_path)
+        if data is not None:
+            raw_status = str(data.get("status") or "")
+            if raw_status == "error":
+                err_msg = str(data.get("last_error") or "bus_spool_error")
+                self.last_error = sanitize_bus_error(err_msg)
+                raise BusFallbackError(self.last_error)
+            if raw_status == "stopped":
+                self.last_error = "bus_spool_stopped"
+                raise BusFallbackError(self.last_error)
+        if (
+            self._started_mono is not None
+            and (now_mono - self._started_mono) >= self._startup_grace_seconds
+        ):
+            try:
+                owner = read_lock_owner(self._lock_path)
+            except OSError:
+                owner = {}
+            pid = owner.get("pid")
+            if type(pid) is not int or not process_is_alive(pid):
+                self.last_error = "bus_spool_disconnected"
+                raise BusFallbackError(self.last_error)
+
+    def wait(self, timeout: float) -> list[dict[str, Any]]:
+        deadline = self._clock_fn() + max(0.0, timeout)
+        while True:
+            events = self.drain_pending()
+            if events:
+                return events
+            self._check_daemon_health()
+            _status, _conn, _err, dirty = self.status_snapshot()
+            if dirty:
+                return []
+            remaining = deadline - self._clock_fn()
+            if remaining <= 0:
+                return []
+            time.sleep(min(self._poll_interval, remaining))
+
+    def close(self) -> None:
+        # Leave the persistent spool daemon running so Web PubSub stays connected
+        # across board_watch.py exits and restarts.
+        return None
+
+
 def _sync_bus_telemetry(
     state: dict[str, Any],
     active_bus: Any,
     *,
     now_fn: Callable[[], str],
 ) -> bool:
-    """Sync live bus connection telemetry into ``state``; return True if updated."""
+    """Sync live bus connection telemetry and spool cursor into ``state``; return True if updated."""
     if active_bus is None:
         return False
     changed = False
+    cursor_fn = getattr(active_bus, "cursor_state", None)
+    if callable(cursor_fn):
+        cursor = cursor_fn()
+        spool_offset = cursor[0]
+        spool_last_id = cursor[1]
+        spool_gen = cursor[2] if len(cursor) >= 3 else None
+        if state.get("bus_spool_offset") != spool_offset:
+            state["bus_spool_offset"] = spool_offset
+            changed = True
+        if state.get("bus_spool_last_id") != spool_last_id:
+            state["bus_spool_last_id"] = spool_last_id
+            changed = True
+        if spool_gen is not None and state.get("bus_spool_gen") != spool_gen:
+            state["bus_spool_gen"] = spool_gen
+            changed = True
     snapshot_fn = getattr(active_bus, "status_snapshot", None)
     if callable(snapshot_fn):
         status, connected_at, last_err, dirty = snapshot_fn()
@@ -1953,6 +2773,229 @@ def handle_auto_pong(
     }
 
 
+def _process_bus_events(
+    events: list[dict[str, Any]],
+    state: dict[str, Any],
+    *,
+    active_bus: Any,
+    state_path: Path,
+    repo: str,
+    issue: int,
+    ignore_prefixes: tuple[str, ...],
+    only_to: tuple[str, ...],
+    effective_sessions: tuple[str, ...],
+    owner_session: str | None,
+    now_fn: Callable[[], str],
+    stream: Any,
+    max_body_chars: int,
+    auto_pong: bool,
+    pong_for: tuple[str, ...],
+    reply_role: str | None,
+    reply_host: str | None,
+    ping_rate_limit: int,
+    ping_global_max: int,
+    bus_topic: str | None,
+    pong_poster: Callable[..., dict[str, Any]] | None,
+    resolved_timing_log: Path,
+    err: Any,
+    bus_status_changed: bool = False,
+) -> tuple[bool, bool, str | None, dict[str, Any]]:
+    """Evaluate, optionally auto-pong, emit, and persist a batch of Plane 1 bus events.
+
+    Returns ``(emitted_and_saved, trigger_poll, trigger_event_ts, state)``.
+    """
+    t_bus_handle_start = time.monotonic()
+    bus_received_utc = utc_now_ms()
+    bus_wake_iso = now_fn()
+    bus_wake_dt = (
+        datetime.now(UTC) if now_fn is utc_now else _parse_iso_utc(bus_wake_iso)
+    )
+    bus_posts: list[tuple[BoardPost, str | None, str | None]] = []
+    trigger_poll = False
+    trigger_event_ts: str | None = None
+    state_dirty = bus_status_changed
+
+    for ev in events:
+        ev_posts, ev_trigger, next_state = evaluate_bus_wake(
+            ev,
+            state,
+            repo=repo,
+            issue=issue,
+            ignore_prefixes=ignore_prefixes,
+            now_iso=bus_wake_iso,
+            only_to=only_to,
+            ignore_sessions=effective_sessions,
+        )
+        if effective_sessions and next_state != state:
+            next_state["session_tag"] = effective_sessions[0]
+        if next_state != state:
+            state = next_state
+            state_dirty = True
+        ev_ts = (
+            ev.get("envelope_ts")
+            or ev.get("updated_at")
+            or ev.get("created_at")
+        )
+        raw_bus_recv = ev.get("bus_received_utc")
+        ev_bus_recv = (
+            str(raw_bus_recv)
+            if isinstance(raw_bus_recv, str) and raw_bus_recv.strip()
+            else None
+        )
+        for post in ev_posts:
+            post_ev_ts = (
+                str(ev_ts)
+                if isinstance(ev_ts, str) and ev_ts.strip()
+                else post.created_at
+            )
+            post_latency = compute_wake_latency_ms(
+                post_ev_ts, bus_wake_dt if bus_wake_dt is not None else bus_wake_iso
+            )
+            enriched = BoardPost(
+                comment_id=post.comment_id,
+                created_at=post.created_at,
+                first_line=post.first_line,
+                kind=post.kind,
+                body=post.body,
+                body_truncated=post.body_truncated,
+                delivery_source="bus",
+                wake_latency_ms=post_latency,
+                routing_line=post.routing_line,
+            )
+            bus_posts.append((enriched, post_ev_ts, ev_bus_recv))
+        if ev_trigger:
+            trigger_poll = True
+            if isinstance(ev_ts, str) and ev_ts.strip():
+                trigger_event_ts = ev_ts
+
+    bus_pong_ms_by_id: dict[int, int] = {}
+    if bus_posts and auto_pong:
+        remaining_bus_posts: list[tuple[BoardPost, str | None, str | None]] = []
+        for post, ev_ts, ev_bus_recv in bus_posts:
+            t_pong_start = time.monotonic()
+            handled, next_state, _info = handle_auto_pong(
+                post,
+                state,
+                repo=repo,
+                issue=issue,
+                only_to=only_to,
+                pong_for=pong_for,
+                now_iso=bus_wake_iso,
+                now_dt=bus_wake_dt,
+                reply_role=reply_role,
+                reply_host=reply_host,
+                session_tag=owner_session,
+                ping_rate_limit=ping_rate_limit,
+                ping_global_max=ping_global_max,
+                bus_topic=bus_topic,
+                poster=pong_poster,
+                err=err,
+            )
+            pong_ms = int(round((time.monotonic() - t_pong_start) * 1000))
+            bus_pong_ms_by_id[post.comment_id] = pong_ms
+            if next_state != state:
+                state = next_state
+                state_dirty = True
+            if handled:
+                rec: dict[str, Any] = {
+                    "direction": "receive",
+                    "comment_id": post.comment_id,
+                    "repo": repo,
+                    "issue": issue,
+                    "source": "bus",
+                    "kind": post.kind,
+                    "event_created_utc": ev_ts or post.created_at,
+                    "received_utc": bus_received_utc,
+                    "emit_utc": utc_now_ms(),
+                    "wake_latency_ms": post.wake_latency_ms,
+                    "fetch_body_ms": None,
+                    "auto_pong_ms": pong_ms,
+                    "total_handle_ms": int(
+                        round((time.monotonic() - t_bus_handle_start) * 1000)
+                    ),
+                }
+                if ev_bus_recv is not None:
+                    rec["bus_received_utc"] = ev_bus_recv
+                    rec["bus_receipt_latency_ms"] = compute_wake_latency_ms(
+                        ev_ts or post.created_at, ev_bus_recv
+                    )
+                append_timing_log(resolved_timing_log, rec)
+            else:
+                remaining_bus_posts.append((post, ev_ts, ev_bus_recv))
+        bus_posts = remaining_bus_posts
+
+    if _sync_bus_telemetry(state, active_bus, now_fn=now_fn):
+        state_dirty = True
+
+    if bus_posts:
+        last_post, last_ev_ts, _last_bus_recv = bus_posts[-1]
+        state = record_wake_telemetry(
+            state,
+            source="bus",
+            wake_utc=bus_wake_iso,
+            comment_id=last_post.comment_id,
+            event_ts=last_ev_ts,
+            wake_dt=bus_wake_dt,
+        )
+        for post, ev_ts, ev_bus_recv in bus_posts:
+            print(
+                format_board_post(post, max_body_chars=max_body_chars),
+                file=stream,
+                flush=True,
+            )
+            rec = {
+                "direction": "receive",
+                "comment_id": post.comment_id,
+                "repo": repo,
+                "issue": issue,
+                "source": "bus",
+                "kind": post.kind,
+                "event_created_utc": ev_ts or post.created_at,
+                "received_utc": bus_received_utc,
+                "emit_utc": utc_now_ms(),
+                "wake_latency_ms": post.wake_latency_ms,
+                "fetch_body_ms": None,
+                "total_handle_ms": int(
+                    round((time.monotonic() - t_bus_handle_start) * 1000)
+                ),
+            }
+            if ev_bus_recv is not None:
+                rec["bus_received_utc"] = ev_bus_recv
+                rec["bus_receipt_latency_ms"] = compute_wake_latency_ms(
+                    ev_ts or post.created_at, ev_bus_recv
+                )
+            if post.comment_id in bus_pong_ms_by_id:
+                rec["auto_pong_ms"] = bus_pong_ms_by_id[post.comment_id]
+            append_timing_log(resolved_timing_log, rec)
+        save_state(state_path, state)
+        return True, False, None, state
+
+    if state_dirty:
+        save_state(state_path, state)
+    return False, trigger_poll, trigger_event_ts, state
+
+
+def _is_poll_due(
+    state: Mapping[str, Any],
+    interval: int,
+    now_dt: datetime | None,
+) -> bool:
+    """Return True when periodic GitHub reconciliation is due (prevents poll starvation).
+
+    Legacy checkpoints without ``last_poll_utc`` are treated as immediately due so
+    bus-only updates to ``last_check_utc`` can never mask an overdue GitHub poll.
+    """
+    if interval <= 0 or now_dt is None:
+        return False
+    raw_last = state.get("last_poll_utc")
+    if not isinstance(raw_last, str) or not raw_last.strip():
+        return True
+    last_dt = _parse_iso_utc(raw_last)
+    if last_dt is None:
+        return True
+    return (now_dt - last_dt).total_seconds() >= interval
+
+
 def run_watcher(
     *,
     repo: str,
@@ -1975,6 +3018,8 @@ def run_watcher(
     bus_listener: Any = None,
     bus_topic: str | None = None,
     bus_enabled: bool = False,
+    bus_spool: bool = True,
+    bus_spool_idle_seconds: int = DEFAULT_BUS_SPOOL_IDLE_SECONDS,
     max_body_chars: int = DEFAULT_MAX_BODY_CHARS,
     auto_pong: bool = False,
     pong_for: tuple[str, ...] = (),
@@ -2081,19 +3126,47 @@ def run_watcher(
                 )
                 state["bus_enabled"] = True
                 state["bus_topic"] = resolved_topic
-                candidate = AzureBusWakeListener(
-                    topic=resolved_topic,
-                    state_path=state_path,
-                    now_fn=now_fn,
-                )
-                if candidate.start():
-                    active_bus = candidate
+                started_bus: Any = None
+                start_err: str | None = None
+                if bus_spool:
+                    raw_gen = state.get("bus_spool_gen")
+                    spool_candidate = SpoolBusWakeListener(
+                        topic=resolved_topic,
+                        state_path=state_path,
+                        initial_offset=_coerce_non_negative_int(
+                            state.get("bus_spool_offset"), 0
+                        ),
+                        initial_spool_id=_coerce_non_negative_int(
+                            state.get("bus_spool_last_id"), 0
+                        ),
+                        initial_spool_gen=raw_gen if isinstance(raw_gen, str) else None,
+                        idle_seconds=bus_spool_idle_seconds,
+                        now_fn=now_fn,
+                        clock_fn=clock_fn,
+                    )
+                    if spool_candidate.start():
+                        started_bus = spool_candidate
+                    else:
+                        start_err = spool_candidate.last_error
+                if started_bus is None:
+                    candidate = AzureBusWakeListener(
+                        topic=resolved_topic,
+                        state_path=state_path,
+                        now_fn=now_fn,
+                    )
+                    if candidate.start():
+                        started_bus = candidate
+                        start_err = None
+                    else:
+                        start_err = candidate.last_error or start_err
+                if started_bus is not None:
+                    active_bus = started_bus
                     state["bus_status"] = "connecting"
                     state["bus_last_error"] = None
                 else:
                     state["bus_status"] = "error"
                     state["bus_last_error"] = sanitize_bus_error(
-                        candidate.last_error or "bus_start_failed"
+                        start_err or "bus_start_failed"
                     )
             else:
                 state["bus_enabled"] = False
@@ -2115,6 +3188,74 @@ def run_watcher(
             if timing_log is not None
             else (Path(env_timing) if env_timing else state_path.parent / "board-timing.jsonl")
         )
+
+        # Drain any unread Plane 1 bus events (e.g. burst replies captured by the
+        # persistent local spool while board_watch.py was restarting) BEFORE the
+        # initial GitHub poll so bursts stay on source="bus" with zero poll fallback.
+        # If periodic GitHub reconciliation is due (elapsed >= interval since
+        # last_poll_utc), fall through for one reconciliation poll after emitting
+        # the bus batch so poll-only comments/edits are never starved.
+        emitted_bus_before_poll = False
+        if (
+            not once
+            and active_bus is not None
+            and seed_id is None
+            and state.get("last_comment_id") is not None
+        ):
+            drain_fn = getattr(active_bus, "drain_pending", None)
+            if callable(drain_fn):
+                try:
+                    initial_events = drain_fn()
+                except Exception as exc:
+                    try:
+                        active_bus.close()
+                    except Exception:
+                        pass
+                    active_bus = None
+                    state["bus_status"] = "fallback_poll"
+                    state["bus_last_error"] = sanitize_bus_error(exc)
+                    save_state(state_path, state)
+                    initial_events = []
+                if initial_events:
+                    emitted, trig_poll, trig_ts, state = _process_bus_events(
+                        initial_events,
+                        state,
+                        active_bus=active_bus,
+                        state_path=state_path,
+                        repo=repo,
+                        issue=issue,
+                        ignore_prefixes=ignore_prefixes,
+                        only_to=only_to,
+                        effective_sessions=effective_sessions,
+                        owner_session=owner_session,
+                        now_fn=now_fn,
+                        stream=stream,
+                        max_body_chars=max_body_chars,
+                        auto_pong=auto_pong,
+                        pong_for=pong_for,
+                        reply_role=reply_role,
+                        reply_host=reply_host,
+                        ping_rate_limit=ping_rate_limit,
+                        ping_global_max=ping_global_max,
+                        bus_topic=bus_topic,
+                        pong_poster=pong_poster,
+                        resolved_timing_log=resolved_timing_log,
+                        err=err,
+                    )
+                    if emitted:
+                        drain_now_iso = now_fn()
+                        drain_now_dt = (
+                            datetime.now(UTC)
+                            if now_fn is utc_now
+                            else _parse_iso_utc(drain_now_iso)
+                        )
+                        if _is_poll_due(state, interval, drain_now_dt):
+                            emitted_bus_before_poll = True
+                        else:
+                            return 1
+                    elif trig_poll:
+                        pending_bus_wake = True
+                        pending_bus_wake_ts = trig_ts
 
         while True:
             try:
@@ -2143,6 +3284,7 @@ def run_watcher(
                     only_to=only_to,
                     ignore_sessions=effective_sessions,
                 )
+                next_state["last_poll_utc"] = poll_now_iso
                 if effective_sessions:
                     next_state["session_tag"] = effective_sessions[0]
                 _sync_bus_telemetry(next_state, active_bus, now_fn=now_fn)
@@ -2269,7 +3411,11 @@ def run_watcher(
                 pending_bus_wake_ts = None
                 state = next_state
                 save_state(state_path, state)
+                if emitted_bus_before_poll:
+                    return 1
             except Exception as exc:
+                if emitted_bus_before_poll:
+                    return 1
                 consecutive_errors += 1
                 if once or consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                     error = type(exc).__name__ if isinstance(exc, OSError) else str(exc)
@@ -2314,157 +3460,34 @@ def run_watcher(
                             save_state(state_path, state)
                             continue
                         break
-                    t_bus_handle_start = time.monotonic()
-                    bus_received_utc = utc_now_ms()
-                    bus_wake_iso = now_fn()
-                    bus_wake_dt = (
-                        datetime.now(UTC)
-                        if now_fn is utc_now
-                        else _parse_iso_utc(bus_wake_iso)
+                    emitted, trigger_poll, trigger_event_ts, state = _process_bus_events(
+                        events,
+                        state,
+                        active_bus=active_bus,
+                        state_path=state_path,
+                        repo=repo,
+                        issue=issue,
+                        ignore_prefixes=ignore_prefixes,
+                        only_to=only_to,
+                        effective_sessions=effective_sessions,
+                        owner_session=owner_session,
+                        now_fn=now_fn,
+                        stream=stream,
+                        max_body_chars=max_body_chars,
+                        auto_pong=auto_pong,
+                        pong_for=pong_for,
+                        reply_role=reply_role,
+                        reply_host=reply_host,
+                        ping_rate_limit=ping_rate_limit,
+                        ping_global_max=ping_global_max,
+                        bus_topic=bus_topic,
+                        pong_poster=pong_poster,
+                        resolved_timing_log=resolved_timing_log,
+                        err=err,
+                        bus_status_changed=bus_status_changed,
                     )
-                    bus_posts: list[tuple[BoardPost, str | None]] = []
-                    trigger_poll = False
-                    trigger_event_ts: str | None = None
-                    state_dirty = bus_status_changed
-                    for ev in events:
-                        ev_posts, ev_trigger, next_state = evaluate_bus_wake(
-                            ev,
-                            state,
-                            repo=repo,
-                            issue=issue,
-                            ignore_prefixes=ignore_prefixes,
-                            now_iso=bus_wake_iso,
-                            only_to=only_to,
-                            ignore_sessions=effective_sessions,
-                        )
-                        if effective_sessions and next_state != state:
-                            next_state["session_tag"] = effective_sessions[0]
-                        if next_state != state:
-                            state = next_state
-                            state_dirty = True
-                        ev_ts = (
-                            ev.get("envelope_ts")
-                            or ev.get("updated_at")
-                            or ev.get("created_at")
-                        )
-                        for post in ev_posts:
-                            post_ev_ts = (
-                                str(ev_ts)
-                                if isinstance(ev_ts, str) and ev_ts.strip()
-                                else post.created_at
-                            )
-                            post_latency = compute_wake_latency_ms(
-                                post_ev_ts, bus_wake_dt if bus_wake_dt is not None else bus_wake_iso
-                            )
-                            enriched = BoardPost(
-                                comment_id=post.comment_id,
-                                created_at=post.created_at,
-                                first_line=post.first_line,
-                                kind=post.kind,
-                                body=post.body,
-                                body_truncated=post.body_truncated,
-                                delivery_source="bus",
-                                wake_latency_ms=post_latency,
-                                routing_line=post.routing_line,
-                            )
-                            bus_posts.append((enriched, post_ev_ts))
-                        if ev_trigger:
-                            trigger_poll = True
-                            if isinstance(ev_ts, str) and ev_ts.strip():
-                                trigger_event_ts = ev_ts
-                    bus_pong_ms_by_id: dict[int, int] = {}
-                    if bus_posts and auto_pong:
-                        remaining_bus_posts: list[tuple[BoardPost, str | None]] = []
-                        for post, ev_ts in bus_posts:
-                            t_pong_start = time.monotonic()
-                            handled, next_state, _info = handle_auto_pong(
-                                post,
-                                state,
-                                repo=repo,
-                                issue=issue,
-                                only_to=only_to,
-                                pong_for=pong_for,
-                                now_iso=bus_wake_iso,
-                                now_dt=bus_wake_dt,
-                                reply_role=reply_role,
-                                reply_host=reply_host,
-                                session_tag=owner_session,
-                                ping_rate_limit=ping_rate_limit,
-                                ping_global_max=ping_global_max,
-                                bus_topic=bus_topic,
-                                poster=pong_poster,
-                                err=err,
-                            )
-                            pong_ms = int(round((time.monotonic() - t_pong_start) * 1000))
-                            bus_pong_ms_by_id[post.comment_id] = pong_ms
-                            if next_state != state:
-                                state = next_state
-                                state_dirty = True
-                            if handled:
-                                append_timing_log(
-                                    resolved_timing_log,
-                                    {
-                                        "direction": "receive",
-                                        "comment_id": post.comment_id,
-                                        "repo": repo,
-                                        "issue": issue,
-                                        "source": "bus",
-                                        "kind": post.kind,
-                                        "event_created_utc": ev_ts or post.created_at,
-                                        "received_utc": bus_received_utc,
-                                        "emit_utc": utc_now_ms(),
-                                        "wake_latency_ms": post.wake_latency_ms,
-                                        "fetch_body_ms": None,
-                                        "auto_pong_ms": pong_ms,
-                                        "total_handle_ms": int(
-                                            round(
-                                                (time.monotonic() - t_bus_handle_start) * 1000
-                                            )
-                                        ),
-                                    },
-                                )
-                            else:
-                                remaining_bus_posts.append((post, ev_ts))
-                        bus_posts = remaining_bus_posts
-                    if bus_posts:
-                        last_post, last_ev_ts = bus_posts[-1]
-                        state = record_wake_telemetry(
-                            state,
-                            source="bus",
-                            wake_utc=bus_wake_iso,
-                            comment_id=last_post.comment_id,
-                            event_ts=last_ev_ts,
-                            wake_dt=bus_wake_dt,
-                        )
-                        for post, ev_ts in bus_posts:
-                            print(
-                                format_board_post(post, max_body_chars=max_body_chars),
-                                file=stream,
-                                flush=True,
-                            )
-                            rec = {
-                                "direction": "receive",
-                                "comment_id": post.comment_id,
-                                "repo": repo,
-                                "issue": issue,
-                                "source": "bus",
-                                "kind": post.kind,
-                                "event_created_utc": ev_ts or post.created_at,
-                                "received_utc": bus_received_utc,
-                                "emit_utc": utc_now_ms(),
-                                "wake_latency_ms": post.wake_latency_ms,
-                                "fetch_body_ms": None,
-                                "total_handle_ms": int(
-                                    round((time.monotonic() - t_bus_handle_start) * 1000)
-                                ),
-                            }
-                            if post.comment_id in bus_pong_ms_by_id:
-                                rec["auto_pong_ms"] = bus_pong_ms_by_id[post.comment_id]
-                            append_timing_log(resolved_timing_log, rec)
-                        save_state(state_path, state)
+                    if emitted:
                         return 1
-                    if state_dirty:
-                        save_state(state_path, state)
                     if trigger_poll:
                         pending_bus_wake = True
                         pending_bus_wake_ts = trigger_event_ts
@@ -2718,6 +3741,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Disable Plane 1 Azure Web PubSub fast-wake even when AGENT_BUS_* env vars are set.",
     )
     parser.add_argument(
+        "--no-bus-spool",
+        action="store_true",
+        help=(
+            "Disable the persistent local Plane 1 bus spool receiver and use an "
+            "in-process WebSocket subscriber instead."
+        ),
+    )
+    parser.add_argument(
+        "--bus-spool-daemon",
+        action="store_true",
+        help=(
+            "Run the persistent single-instance local Plane 1 bus receiver that "
+            "keeps the WebSocket open across board_watch.py restarts and writes "
+            "wakes to <state>.bus-spool.jsonl."
+        ),
+    )
+    parser.add_argument(
+        "--bus-spool-idle-seconds",
+        type=int,
+        default=DEFAULT_BUS_SPOOL_IDLE_SECONDS,
+        help=(
+            f"Seconds of watcher inactivity before --bus-spool-daemon exits cleanly "
+            f"(default: {DEFAULT_BUS_SPOOL_IDLE_SECONDS}; 0 disables idle shutdown)."
+        ),
+    )
+    parser.add_argument(
         "--publish-wake",
         action="store_true",
         help="Best-effort publish a content-free wake event to the Plane 1 bus and exit 0.",
@@ -2817,6 +3866,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--ping-rate-limit must not be negative")
     if args.ping_global_max < 0:
         parser.error("--ping-global-max must not be negative")
+    if args.bus_spool_idle_seconds < 0:
+        parser.error("--bus-spool-idle-seconds must not be negative")
     if args.reply_host is not None and not re.fullmatch(
         r"host-[a-f0-9]{8}", args.reply_host.strip().lower()
     ):
@@ -2897,6 +3948,17 @@ def main(argv: list[str] | None = None) -> int:
             topic=args.bus_topic,
         )
         return 0
+    if args.bus_spool_daemon:
+        resolved_topic = (
+            args.bus_topic
+            or os.environ.get("AGENT_BUS_TOPIC", "").strip()
+            or default_bus_topic(args.repo, args.issue)
+        )
+        return run_bus_spool_daemon(
+            state_path=args.state,
+            topic=resolved_topic,
+            idle_seconds=args.bus_spool_idle_seconds,
+        )
     if args.check_liveness:
         if args.sleep:
             time.sleep(args.sleep)
@@ -2925,6 +3987,8 @@ def main(argv: list[str] | None = None) -> int:
         session_provided=bool(args.sessions),
         bus_topic=args.bus_topic,
         bus_enabled=not args.no_bus,
+        bus_spool=not args.no_bus_spool,
+        bus_spool_idle_seconds=args.bus_spool_idle_seconds,
         max_body_chars=args.max_body_chars,
         auto_pong=args.auto_pong,
         pong_for=tuple(args.pong_for or ()),
