@@ -1,6 +1,14 @@
 schema = 2
 development_branch = "main"
-default_cycle = "6.9.6"
+default_cycle = "6.9.7"
+
+[cycles."6.9.7"]
+branch = "main"
+next_rc = "6.9.7rc1"
+recommendation = "Prepare 6.9.7rc1 from main for operational evaluation."
+
+[cycles."6.9.7".issues]
+delivered = [702]
 
 [cycles."6.9.6"]
 branch = "release/6.9.6"
