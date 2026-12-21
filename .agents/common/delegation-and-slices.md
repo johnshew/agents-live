@@ -35,6 +35,15 @@ ms.date: 2026-12-11
   criteria before execution starts.
 - State each slice's writer authority and exact worktree; reviewers write only when explicitly authorized.
 - For Copilot child sessions, include the [explicit `send_message` callback](harness-copilot.md#4-subagent--slice-hygiene) in the slice prompt.
+- **Auto-archive finished one-shot `ghcpa` child sessions:** `ghcpa`
+  coordinators must automatically call `archive_session` on finished one-shot
+  child sessions immediately after their task or PR is verified merged or
+  closed (when no open PR, ongoing work, or attached automation remains) so
+  idle `copilot` and MCP server processes do not accumulate in memory. Keep
+  persistent utility sessions (for example, `cos-editor`), active
+  watchers/listeners, and automation-backed sessions open (see
+  [harness-copilot.md](harness-copilot.md#4-subagent--slice-hygiene) and
+  [watchers.md](watchers.md#watcher-contract)).
 
 ## 2. Execution slice matrix
 

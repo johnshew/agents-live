@@ -163,6 +163,7 @@ class AgentBus:
         since_seqs: dict[str, int] | None = None,
         replay_limit: int = 100,
         stop_event: threading.Event | None = None,
+        on_connected: Callable[[], None] | None = None,
     ) -> None:
         """Subscribe to topics with automatic decryption, dedup, and reconnect replay."""
         normalized = [validate_topic(t) for t in topics]
@@ -178,6 +179,8 @@ class AgentBus:
                 handler(env)
 
         def _on_connected() -> None:
+            if on_connected is not None:
+                on_connected()
             if not catch_up:
                 return
             for topic in normalized:

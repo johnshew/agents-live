@@ -670,5 +670,33 @@ class AccountIsolationTests(unittest.TestCase):
         )
 
 
+class PingPongPostTypeTests(unittest.TestCase):
+    def test_ping_and_pong_recognized_and_pong_marked_automatic(self) -> None:
+        ping = (
+            "[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-10 (TO: life@host-22222222): liveness probe\n"
+            "- Checking reachability.\n"
+        )
+        pong = (
+            "[life @ watcher | host-22222222 | s-bbbbbbbb] PONG (TO: cos@host-11111111; RE: ping-777): auto-pong for ping-777\n"
+            "- Correlation: ping_id=777, ping_source=bus, auto=true\n"
+            "- Watcher: bus_status=connected, bus_last_connected_utc=2026-12-20T12:00:00Z, tick_age_s=5, liveness=live\n"
+            "- Agent: last_non_auto_post_utc=2026-12-20T11:50:00Z, unanswered_addressed_count=0, oldest_unanswered_age_s=none\n"
+        )
+        self.assertEqual(board_post_check.extract_post_type(ping), "PING")
+        self.assertEqual(board_post_check.extract_post_type(pong), "PONG")
+        self.assertFalse(board_post_check.is_automatic_post(ping))
+        self.assertTrue(board_post_check.is_automatic_post(pong))
+        self.assertEqual(check_post(ping, allow_host_mismatch=True), [])
+        self.assertEqual(check_post(pong, allow_host_mismatch=True), [])
+
+    def test_automatic_pong_forbids_developer_directive(self) -> None:
+        bad_pong = (
+            "[life @ watcher | host-22222222 | s-bbbbbbbb] PONG (TO: cos; RE: ping-777): auto-pong for ping-777\n"
+            "- DEVELOPER DIRECTIVE: do something\n"
+        )
+        errors = check_post(bad_pong, allow_host_mismatch=True)
+        self.assertTrue(any("forbidden in automatic PONG posts" in err for err in errors))
+
+
 if __name__ == "__main__":
     unittest.main()

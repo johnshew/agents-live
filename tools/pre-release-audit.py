@@ -106,6 +106,7 @@ SAFE_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"/Users/example/"),  # Generic doc example paths
     re.compile(r"alice@|bob@|jane@"),  # Common doc example names
     re.compile(r'auth_token\s*=\s*"secret-(?:1|hmac)"'),  # Vendored bus test fixtures
+    re.compile(r"C:\\Users\\alice\\"),  # Vendored board test fixtures
 ]
 
 
