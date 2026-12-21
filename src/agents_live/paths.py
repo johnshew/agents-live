@@ -486,6 +486,29 @@ def replace_when_windows_lets_go(source: str | Path, destination: Path) -> None:
             delay = min(delay * 2, 0.05)
 
 
+def unlink_when_windows_lets_go(path: Path, *, missing_ok: bool = True) -> None:
+    """``Path.unlink``, waiting out a Windows sharing hold on *path*.
+
+    Windows refuses to remove a file with ``PermissionError`` (including
+    ``WinError 32``) while another process holds a handle open without
+    ``FILE_SHARE_DELETE``, such as a concurrent lock reader, antivirus
+    scanner, or search indexer. Retrying up to ``_REPLACE_DEADLINE_SECONDS``
+    absorbs brief holds and re-raises the original error if the hold does
+    not clear.
+    """
+    deadline = time.monotonic() + _REPLACE_DEADLINE_SECONDS
+    delay = 0.005
+    while True:
+        try:
+            path.unlink(missing_ok=missing_ok)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.05)
+
+
 def atomic_write_text(path: Path, content: str, *,
                       mode: int | None = None) -> None:
     """Write-temp-then-rename so readers never observe a partial file.

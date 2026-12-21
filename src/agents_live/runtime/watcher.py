@@ -211,7 +211,10 @@ def supervise(session: Path) -> int:
             for pid in {child.pid, _read(session / "loop.json").get("pid")} - {None}:
                 index = _home() / "pids" / f"{pid}.json"
                 if _read(index).get("session") == str(session):
-                    index.unlink(missing_ok=True)
+                    try:
+                        paths.unlink_when_windows_lets_go(index, missing_ok=True)
+                    except OSError:
+                        pass
         if reader is not None and not reader.is_alive() and child.stderr is not None:
             child.stderr.close()
     return code

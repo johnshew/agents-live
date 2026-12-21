@@ -902,16 +902,36 @@ class _RunLock:
         self._hold = None
 
     def acquire(self) -> bool:
+        from .paths import _REPLACE_DEADLINE_SECONDS, unlink_when_windows_lets_go
+
         started = time.monotonic()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self.path.exists() and self._stale():
-            self.path.unlink(missing_ok=True)
-        try:
-            descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            return False
-        with os.fdopen(descriptor, "w", encoding="ascii") as stream:
-            json.dump({"pid": os.getpid(), "created": time.time()}, stream)
+            try:
+                unlink_when_windows_lets_go(self.path, missing_ok=True)
+            except PermissionError:
+                return False
+        deadline = time.monotonic() + _REPLACE_DEADLINE_SECONDS
+        delay = 0.005
+        while True:
+            try:
+                descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                break
+            except FileExistsError:
+                return False
+            except PermissionError as exc:
+                # On Windows, a just-unlinked file with an open reader enters
+                # DELETE_PENDING and os.open raises PermissionError until the
+                # reader closes its handle.
+                if getattr(exc, "winerror", None) not in (5, 32) and not self.path.exists():
+                    raise
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(delay)
+                delay = min(delay * 2, 0.05)
+        payload = json.dumps({"pid": os.getpid(), "created": time.time()}).encode("ascii")
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(payload)
         self._owned = True
         self._hold = timing.acquired(self.path, "agent-run", started)
         return True
@@ -935,9 +955,21 @@ class _RunLock:
             return False
 
     def release(self) -> None:
+        from .paths import unlink_when_windows_lets_go
+
         if self._owned:
             try:
-                self.path.unlink(missing_ok=True)
+                try:
+                    unlink_when_windows_lets_go(self.path, missing_ok=True)
+                except PermissionError:
+                    # Another process still holds a handle past the retry window.
+                    # Mark the lock stale so this live watcher's PID does not
+                    # block future runs, and do not crash after the run completed.
+                    with contextlib.suppress(OSError):
+                        self.path.write_text(
+                            json.dumps({"pid": 0, "created": 0}),
+                            encoding="ascii",
+                        )
             finally:
                 self._owned = False
                 if self._hold is not None:

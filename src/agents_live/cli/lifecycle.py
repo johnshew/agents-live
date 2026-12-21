@@ -267,12 +267,10 @@ def plan_maintenance() -> MaintenancePlan:
         inputs = _maintenance_inputs()
         host = runtime.current()
         installed = tuple(host.trigger_store.list())
-        watchers = tuple(host.supervisor.owned(role="watcher"))
         collected = collect(persist=False, installed_items=installed)
         prepared = convergence.plan(
             collected.subscriptions,
             installed=installed,
-            watchers=watchers,
             protected_scopes=collected.protected_scopes,
             protected_targets=collected.protected_targets,
             protected_process_keys=collected.protected_process_keys,
