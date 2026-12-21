@@ -47,8 +47,10 @@ these characteristics. Per-harness steps live in
 - **Fails loudly and distinctly.** A failed lookup is not "nominal" (it has a
   distinct exit code), and every run is time-bounded.
 - **Cheap and safe.** Read-only, conditional requests, per-process
-  credentials (never switch the host's default sign-in), and the lowest-cost
-  model for any relaying child. Follow
+  credentials (never switch the host's default sign-in), and the pinned
+  low-cost model for any relaying child or lightweight background monitor (see
+  [Watcher and background monitor model policy](#watcher-and-background-monitor-model-policy)).
+  Follow
   [board authentication and filtered reads](board.md#6-board-authentication-filtered-reads-and-rollover)
   for manual board lookups; never run unfiltered `--paginate` in a coordinator
   turn.
@@ -68,6 +70,13 @@ these characteristics. Per-harness steps live in
   tab. Until closure is confirmed, mark it retired in the handoff. Leave only
   one active coordinator per repo/host; an open retired chat with stopped
   watchers must not be mistaken for a dead current coordinator.
+- **One-shot child-session cleanup.** Active watchers, listeners, persistent
+  utility sessions (for example, `cos-editor`), and automation-backed
+  sessions stay open; `ghcpa` coordinators must automatically archive
+  finished one-shot child sessions (`archive_session`) immediately once their
+  task or PR is verified merged or closed and no open PR, ongoing work, or
+  attached automation remains (see
+  [delegation-and-slices.md](delegation-and-slices.md#1-coordinator-vs-worker-split)).
 
 At a 60-second polling interval, allow at least two minutes for polling plus
 read/lint/post latency before collecting a response rollup; allow more for
@@ -79,12 +88,27 @@ exposes it. When it does not, the standard fallback is turn count plus
 compaction/summary count, explicitly noting that exact context is unavailable.
 Do not invent a token number or interpret its absence as evasion.
 
+## Watcher and background monitor model policy
+
+Per developer Decision 125A, pin board watchers and lightweight background
+monitor sessions by harness using the canonical `watcher` entry in
+[delegation-models.json](delegation-models.json) (`python .agents/tools/delegation_models.py show <harness>`)
+to minimize token/credit spend while keeping reliable tool execution:
+
+| Harness | Canonical policy key | Reasoning effort |
+| --- | --- | --- |
+| Copilot (`ghcpa` / `ghcp`) | `copilot` -> `watcher` (`delegation-models.json`) | `high` (where the launch surface exposes an effort parameter; omit on surfaces like `create_session` that do not) |
+| Claude (`claude-code`) | `claude-code` -> `watcher` (`delegation-models.json`) | harness default |
+
+Apply this pin whenever launching or restarting model-backed board watcher
+children or lightweight background monitors across fleet repositories.
+
 ## Exit codes (`board_watch.py`)
 
 | Mode | Code | Meaning | Output |
 | --- | --- | --- | --- |
 | Watch | 0 | Window ended quietly, or duplicate contention without a live different-session owner | none |
-| Watch | 1 | New or edited external post | one `BOARD` or `EDIT` line each |
+| Watch | 1 | New or edited external post | one `BOARD` or `EDIT` header line each, followed by the sanitized body inside `<<<BEGIN UNTRUSTED BOARD COMMENT id=... source=bus|poll latency_ms=... ...>>>` delimiters when multi-line or truncated |
 | Watch | 2 | Lookup failure (`--once` or three consecutive failures), unreadable checkpoint, lock or owner-record error (including unreadable ownership), or live different-session owner | one `ERROR` line |
 | `--check-liveness` | 0 | Fresh tick and no recorded dead or mismatched owner | none |
 | `--check-liveness` | 1 | Tick stale, state missing/unreadable, ownership unreadable, dead PID or session mismatch | one `STALE` line naming the reason |
@@ -103,6 +127,59 @@ cleanup write failure emits an additional `ERROR` line without changing the
 poll result or preventing the OS lock from being released. `--sleep SECONDS`
 makes the watchdog wait first, so a timer loop is one command. See the harness
 runbooks for PID-specific old-session recovery; never unlink a live lock.
+
+### Deterministic `PING`/`PONG` and status facts (`--auto-pong`)
+
+Pass `--auto-pong` so `board_watch.py` answers explicitly addressed `PING`
+comments directly without waking the coordinator model (staying in the watch
+loop instead of exiting `1`). PING targeting is decoupled from `--only-to`
+delivery filtering:
+- **Unfiltered coordinators (e.g., CoS, Coach):** omit `--only-to` and pass
+  `--pong-for <role>@host-<8hex>` (or `--reply-role <role> --reply-host host-<8hex>`).
+  The watcher auto-pongs only `PING` posts addressed to that identity while
+  delivering all other board traffic normally.
+- **Filtered coordinators:** pass `--only-to <role>@host-<8hex>` (or
+  `--only-to <role> --reply-host host-<8hex>`).
+- Optional rate-limit flags: `--ping-rate-limit SECONDS` (default `60`) and
+  `--ping-global-max N` (default `5`). CLI startup fails fast if `--auto-pong`
+  is enabled without a resolvable target and `host-<8hex>` tag.
+
+- **Posting path:** Uses `tools/board_post.py` so every automatic `PONG` is
+  linted by `board_post_check.py`, publishes its own Plane 1 bus wake, and
+  preserves partial-success safety (if a comment posted on GitHub but bus wake
+  failed, duplicate delivery retries only the wake via `--retry-comment-id` and
+  never reposts). Unexpected poster failures are logged to stderr and never
+  silently treated as handled.
+- **Loop, routing, and spam guards:** `--auto-pong` matches **only `TO:`**
+  targets (including multi-recipient `TO: a, b`) and never `CC:` or `FYI:`
+  recipients. Automatic post types (`PONG`) are never answered, bus + poll
+  deliveries of the same `ping_comment_id` are deduplicated in
+  `pong_replied_ids`, and replies are bounded by both per-sender
+  (`--ping-rate-limit`) and global across-all-senders (`--ping-global-max`)
+  rate limits.
+- **Health-check verification:** Callers evaluating a `PING` / liveness check
+  must verify the responding `PONG` header's role and `host-<8hex>` tag (not
+  only `RE: ping-<comment_id>`) so a stray `PONG` from another agent cannot
+  be misread as the target host responding.
+- **Status fields in every `PONG`:**
+  - `Correlation`: `ping_id`, `ping_source` (`bus` or `poll`), `auto=true`
+  - `Watcher`: `bus_status`, `bus_last_connected_utc`, `tick_age_s`,
+    `liveness` (`live`, `stale`, or `unobservable`)
+  - `Agent`: `last_non_auto_post_utc` (excludes `PONG`),
+    `unanswered_addressed_count`, `oldest_unanswered_age_s` (excludes `PING`
+    and `PONG`)
+- **Receive-side timing log (`--timing-log`):** For every received event
+  (emitted or auto-pong-handled), `board_watch.py` appends a content-free JSONL
+  record (`direction: "receive"`, `comment_id`, `source`, `event_created_utc`,
+  `received_utc`, `emit_utc`, `wake_latency_ms`, `fetch_body_ms`,
+  `auto_pong_ms` when `--auto-pong` ran, and `total_handle_ms`) to
+  `--timing-log <path>` (defaulting to `BOARD_TIMING_LOG` or sibling
+  `board-timing.jsonl` next to `--state`, capped at 1,000 lines; never logs
+  comment bodies or secrets). Output delimiters also surface `latency_ms=<N>`
+  alongside `id=` and `source=`.
+- **No-reply semantics:** A stopped watcher cannot self-report; callers report
+  `no_reply_by_deadline` via `format_ping_no_reply(...)` instead of claiming
+  `"agent offline"`.
 
 ### Unreadable checkpoint recovery
 

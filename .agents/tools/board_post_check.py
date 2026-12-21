@@ -44,6 +44,24 @@ HEADER_HOST_TAG_RE = re.compile(
 LABEL_RE = re.compile(
     r"^\[[^\]]+\]\s+(?:[A-Z]+\s+)?([a-z][a-z0-9_-]*)-(\d+)\b"
 )
+POST_TYPE_RE = re.compile(r"^\[[^\]]+\]\s+([A-Z]+)\b")
+KNOWN_POST_TYPES = frozenset(
+    {
+        "STATUS",
+        "STATE",
+        "JOIN",
+        "CLAIM",
+        "RELEASE",
+        "HANDOFF",
+        "ASK",
+        "ANSWER",
+        "ANNOUNCE",
+        "COACH",
+        "PING",
+        "PONG",
+    }
+)
+AUTOMATIC_POST_TYPES = frozenset({"PONG"})
 EMPTY_HEADLINE_RE = re.compile(
     r"^\[[^\]]+\]\s+[A-Z]+(?:\s+[a-z][a-z0-9_-]*-\d+)?\s+\([^)]*\):\s*$"
 )
@@ -125,6 +143,8 @@ def check_post(
                 )
 
     header_match = HEADER_RE.match(first_line)
+    post_type = extract_post_type(stripped)
+    is_auto = post_type in AUTOMATIC_POST_TYPES
     is_cos = header_match is not None and header_match.group("role") == "cos"
     for idx, line in enumerate(lines, start=1):
         directive = DIRECTIVE_RE.match(line)
@@ -132,7 +152,11 @@ def check_post(
             DIRECTIVE_CANDIDATE_RE.search(INLINE_CODE_RE.sub("", line))
             and (require_header or header_match)
         ):
-            if not is_cos:
+            if is_auto:
+                violations.append(
+                    f"Line {idx}: DEVELOPER DIRECTIVE: is forbidden in automatic {post_type} posts."
+                )
+            elif not is_cos:
                 violations.append(
                     f"Line {idx}: DEVELOPER DIRECTIVE: requires a valid cos header."
                 )
@@ -176,6 +200,21 @@ def check_post(
         )
 
     return violations
+
+
+def extract_post_type(text: str) -> str | None:
+    """Extract the uppercase post TYPE token from line 1, e.g. `PING` or `PONG`."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+    first_line = stripped.splitlines()[0].strip()
+    match = POST_TYPE_RE.match(first_line)
+    return match.group(1) if match else None
+
+
+def is_automatic_post(text: str) -> bool:
+    """Return True if the post uses an automatic post type (e.g. `PONG`)."""
+    return extract_post_type(text) in AUTOMATIC_POST_TYPES
 
 
 def extract_label(text: str) -> tuple[str, int] | None:
