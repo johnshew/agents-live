@@ -239,6 +239,13 @@ launch as described in [delegation evidence](delegation-and-slices.md#delegation
   nested child sessions do not auto-notify the parent on completion, so every
   delegation prompt must include an explicit `send_message` callback to the
   parent session URI.
+- **Auto-archive finished one-shot `ghcpa` child sessions:** Immediately call
+  `archive_session` on finished one-shot child sessions once their task or PR
+  is verified merged or closed and no open PR, ongoing work, or attached
+  automation remains. Keep persistent utility sessions (for example,
+  `cos-editor`), active watchers/listeners, and automation-backed sessions
+  open (see
+  [delegation-and-slices.md](delegation-and-slices.md#1-coordinator-vs-worker-split)).
 - Do not poll idle background agents — wait for completion notifications or
   continue independent work.
 
