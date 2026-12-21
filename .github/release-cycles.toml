@@ -3,9 +3,17 @@ development_branch = "main"
 default_cycle = "6.9.6"
 
 [cycles."6.9.6"]
-branch = "main"
-next_rc = "6.9.6rc5"
-recommendation = "6.9.6rc4 passed all cold-path preparation gates, isolated acceptance (accepted=true, operational=true), and live Windows host activation on host-bce24f2e (verifying #691, #692, and #696 live, doctor --all-repos green, and two consecutive on-time 5-minute maintenance launches plus clock and watcher runs). 6.9.6rc4 is ready for developer review; PyPI publication remains held for explicit developer approval."
+branch = "release/6.9.6"
+source_ref = "7bf70597c2096bb373bda64df01bfc88a120a6c8"
+selected_rc = "6.9.6rc4"
+recommendation = "6.9.6 is published from developer-approved RC4 (Decision 114A, 2026-12-20) through retained final attempt 6.9.6-final-1 (final commit a23a4c10fd331ab6053aeac0e92e8d283a4b0f58; annotated tag v6.9.6, tag object a82a7056d2eff19e1ca5dd6804791131bba0781a, points to that commit). GitHub Release and PyPI publication and exact package hashes were independently verified on 2026-12-20: wheel 81325b2b83cc7a54b023e8c8ce9514307a99fd6df30072d0de1ca917aa380c7a; sdist dd44e1566fdc5852828d7a7cc1862f2df024f6946ca17db19e1bb6596f8dc19a. Do not prepare or publish this version again. Preserve consumed RC1 through RC4, stable artifacts and approval; publication did not rebuild RC bytes, retest functionality or change the local runtime, which remains 6.9.6rc4."
+
+[cycles."6.9.6".approval]
+decision = "approved"
+attempt = "6.9.6rc4"
+commit = "7bf70597c2096bb373bda64df01bfc88a120a6c8"
+wheel_sha256 = "556dc3d9b98edf66f4c4d8bd9c95331d6bb1d05687aeeb7ddc952d3cc671fa9e"
+decided_on = "2026-12-20"
 
 [cycles."6.9.6".issues]
 delivered = [622, 656, 668, 671, 681, 683, 691, 692, 696]
@@ -48,7 +56,7 @@ commit = "403018c240a546dcfe87ba66413dd7b408132296"
 source_commit = "7bf70597c2096bb373bda64df01bfc88a120a6c8"
 wheel_sha256 = "556dc3d9b98edf66f4c4d8bd9c95331d6bb1d05687aeeb7ddc952d3cc671fa9e"
 sdist_sha256 = "6b05c54eb1564a9a20534ea51dcd0efcba6c8331790c39aa5eeda5039f887d9a"
-evidence = "Prepared from main and tagged on 2026-12-15 as rc/6.9.6rc4 (tag object bc7788196c288cea9e7cea64690e0cac17fc7b06) with #691, #692, and #696 fixes. All cold-path source and packaged gates passed (1056.5s). Isolated hello-world acceptance passed through copilot (accepted=true, operational=true, run_id=19232bf70e6f4b43a9e890941e22595b, list_cost_usd=0.045891). Activated cleanly on Windows host-bce24f2e via agents-live upgrade --from retained wheel with zero WinError 32 (#696 verified live). Post-activation doctor --all-repos exited 0 (ok=true, component updates advisory per #691, 11 schedule triggers registered for local UTC offset per #692), note-index watcher running cleanly under 6.9.6rc4, and two consecutive 5-minute maintenance launches (11:30 and 11:35 EST, LastTaskResult=0) plus clock agent and watcher runs observed on schedule. PyPI publication remains held for explicit developer approval."
+evidence = "Prepared from main and tagged on 2026-12-15 as rc/6.9.6rc4 (tag object bc7788196c288cea9e7cea64690e0cac17fc7b06) with #691, #692, and #696 fixes. All cold-path source and packaged gates passed (1056.5s). Isolated hello-world acceptance passed through copilot (accepted=true, operational=true, run_id=19232bf70e6f4b43a9e890941e22595b, list_cost_usd=0.045891). Activated cleanly on Windows host-bce24f2e via agents-live upgrade --from retained wheel with zero WinError 32 (#696 verified live). Post-activation doctor --all-repos exited 0 (ok=true, component updates advisory per #691, 11 schedule triggers registered for local UTC offset per #692), note-index watcher running cleanly under 6.9.6rc4, and two consecutive 5-minute maintenance launches (11:30 and 11:35 EST, LastTaskResult=0) plus clock agent and watcher runs observed on schedule. Developer approved this exact RC for stable 6.9.6 publication on 2026-12-20 (Decision 114A); stable 6.9.6 was published through retained attempt 6.9.6-final-1."
 
 [cycles."6.9.2"]
 branch = "release/6.9.2"
