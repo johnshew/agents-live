@@ -9,7 +9,7 @@
 
 Usage:
   python .agents/tools/board_watch.py
-      [--repo johnshew/life] [--issue 426] [--gh-user johnshew]
+      [--repo owner/repo] [--issue 1] [--gh-user username]
       [--state .local/board-watch-state.json]
       [--ignore-prefix "[cos"]... [--role NAME]... [--only-to NAME]...
       [--interval 60] [--max-seconds 3600] [--once] [--seed-id N]
@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import inspect
 import io
 import json
@@ -86,13 +87,19 @@ else:
     import fcntl
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_REPO = "johnshew/life"
-DEFAULT_ISSUE = 426
-DEFAULT_GH_USER = "johnshew"
+DEFAULT_REPO = os.environ.get("AGENT_BOARD_REPO", "")
+DEFAULT_ISSUE = int(os.environ.get("AGENT_BOARD_ISSUE", "0") or 0)
+DEFAULT_GH_USER = os.environ.get("AGENT_GH_USER", "")
 DEFAULT_STATE = ROOT / ".local" / "board-watch-state.json"
 DEFAULT_IGNORE_PREFIXES: tuple[str, ...] = ()
 MIN_INTERVAL_SECONDS = 15
 MAX_WINDOW_SECONDS = 7200
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 900
+DEFAULT_HEARTBEAT_TIMEOUT_SECONDS = 20
+EXIT_QUIET = 0
+EXIT_BOARD = 1
+EXIT_ERROR = 2
+EXIT_HEALTH = 3
 REQUEST_TIMEOUT_SECONDS = 20
 MAX_CONSECUTIVE_ERRORS = 3
 MAX_SEEN_UPDATES = 300
@@ -700,6 +707,7 @@ def save_state(state_path: Path, state: dict[str, Any]) -> None:
     _write_text_owner_only_atomic(
         state_path,
         json.dumps(state, indent=2, sort_keys=True) + "\n",
+        retries=5,
     )
 
 
@@ -1406,6 +1414,7 @@ def run_bus_spool_daemon(
         "last_event_utc": None,
         "spool_seq": spool_seq,
         "spool_gen": spool_gen,
+        "script_hash": board_watch_script_hash(),
     }
 
     def _flush_status() -> None:
@@ -1634,16 +1643,348 @@ def _win32_detached_creationflags(*, breakaway: bool = True) -> int:
     return flags
 
 
+def board_watch_script_hash(script_path: Path | None = None) -> str:
+    """Return a normalized SHA-256 prefix for ``board_watch.py`` to detect stale spool daemons."""
+    target = (script_path or Path(__file__)).resolve()
+    try:
+        raw = target.read_bytes().replace(b"\r\n", b"\n")
+    except OSError:
+        return ""
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _terminate_pid(pid: int, *, wait_seconds: float = 1.5) -> bool:
+    """Terminate a single exact PID (never by process name) and wait briefly for exit."""
+    if type(pid) is not int or pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return not process_is_alive(pid)
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    while time.monotonic() < deadline:
+        if not process_is_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not process_is_alive(pid)
+
+
+def _parse_proc_cmdline_bytes(raw: bytes) -> list[str]:
+    """Parse Linux ``/proc/<pid>/cmdline`` NUL-separated bytes into exact argv tokens."""
+    if not raw:
+        return []
+    parts = raw.split(b"\x00")
+    while parts and parts[-1] == b"":
+        parts.pop()
+    return [p.decode("utf-8", errors="replace") for p in parts if p]
+
+
+def _get_process_cmdline(pid: int) -> str | None:
+    """Best-effort lookup of another process's command line for identity verification."""
+    if pid <= 0:
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+            argv = _parse_proc_cmdline_bytes(raw)
+            return " ".join(shlex.quote(tok) for tok in argv) if argv else None
+        except OSError:
+            return None
+    if sys.platform == "win32":
+        try:
+            proc = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+                creationflags=int(
+                    getattr(subprocess, "CREATE_NO_WINDOW", _WIN32_CREATE_NO_WINDOW)
+                ),
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return None
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "args="],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def _get_process_argv(pid: int) -> list[str] | None:
+    """Return exact argv list for ``pid`` (preserving Linux NUL-separated ``/proc`` tokens)."""
+    if pid <= 0:
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+            argv = _parse_proc_cmdline_bytes(raw)
+            return argv or None
+        except OSError:
+            return None
+    cmdline = _get_process_cmdline(pid)
+    if not cmdline:
+        return None
+    argv = _split_process_cmdline(cmdline)
+    return argv or None
+
+
+def _split_process_cmdline(cmdline: str) -> list[str]:
+    """Parse an OS process command line into exact argv tokens."""
+    text = cmdline.strip()
+    if not text:
+        return []
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            argc = ctypes.c_int(0)
+            shell32 = ctypes.windll.shell32
+            kernel32 = ctypes.windll.kernel32
+            shell32.CommandLineToArgvW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+            shell32.CommandLineToArgvW.restype = ctypes.POINTER(ctypes.c_wchar_p)
+            argv_ptr = shell32.CommandLineToArgvW(text, ctypes.byref(argc))
+            if argv_ptr:
+                try:
+                    return [argv_ptr[i] for i in range(argc.value)]
+                finally:
+                    kernel32.LocalFree(argv_ptr)
+        except Exception:
+            pass
+    try:
+        tokens = shlex.split(text, posix=(sys.platform != "win32"))
+    except ValueError:
+        return []
+    if sys.platform == "win32":
+        cleaned: list[str] = []
+        for tok in tokens:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+                tok = tok[1:-1]
+            cleaned.append(tok)
+        return cleaned
+    return tokens
+
+
+_PYTHON_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_UV_RUN_VALUE_FLAGS = frozenset(
+    {
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--python",
+        "-p",
+        "--project",
+        "--directory",
+        "-C",
+        "--from",
+        "--extra",
+        "--group",
+        "--env-file",
+        "--color",
+        "--cache-dir",
+        "--config-file",
+        "--index",
+        "--default-index",
+        "--find-links",
+        "-f",
+        "--package",
+    }
+)
+
+
+def _is_python_exe(token: str) -> bool:
+    name = os.path.normcase(Path(token).name)
+    if name in ("py", "py.exe", "python", "python.exe", "pythonw", "pythonw.exe"):
+        return True
+    return bool(re.fullmatch(r"pythonw?3(?:\.\d+)?(?:\.exe)?", name, flags=re.IGNORECASE))
+
+
+def _is_uv_exe(token: str) -> bool:
+    name = os.path.normcase(Path(token).name)
+    return name in ("uv", "uv.exe")
+
+
+def _extract_launched_script_and_args(argv: Sequence[str]) -> tuple[str, list[str]] | None:
+    """Return ``(script_token, script_args)`` for the actual launched Python script.
+
+    Rejects unrelated scripts that merely receive ``board_watch.py`` as an argument
+    (e.g. ``python other.py board_watch.py --bus-spool-daemon ...``).
+    """
+    if not argv:
+        return None
+    head = argv[0]
+    if _is_python_exe(head):
+        idx = 1
+        while idx < len(argv):
+            tok = argv[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in ("-c", "-m") or tok.startswith(("-c", "-m")):
+                return None
+            if tok in _PYTHON_VALUE_FLAGS:
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            break
+        if idx >= len(argv):
+            return None
+        script_tok = argv[idx]
+        rest = list(argv[idx + 1 :])
+        if os.path.normcase(Path(script_tok).name) == os.path.normcase("run_hidden.py"):
+            inner = rest[1:] if rest and rest[0] == "--" else rest
+            return _extract_launched_script_and_args(inner)
+        return script_tok, rest
+
+    if _is_uv_exe(head):
+        if len(argv) < 3 or argv[1] != "run":
+            return None
+        idx = 2
+        while idx < len(argv):
+            tok = argv[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in _UV_RUN_VALUE_FLAGS:
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            break
+        if idx >= len(argv):
+            return None
+        if _is_python_exe(argv[idx]):
+            return _extract_launched_script_and_args(argv[idx:])
+        return argv[idx], list(argv[idx + 1 :])
+
+    if head.lower().endswith(".py"):
+        return head, list(argv[1:])
+    return None
+
+
+def _argv_matches_bus_spool_state(
+    argv: Sequence[str],
+    state_path: Path,
+    *,
+    expected_script: Path | None = None,
+) -> bool:
+    """Verify exact argv launches this ``board_watch.py`` with ``--bus-spool-daemon`` and ``--state``."""
+    extracted = _extract_launched_script_and_args(argv)
+    if extracted is None:
+        return False
+    script_tok, script_args = extracted
+    target_script = expected_script if expected_script is not None else Path(__file__).resolve()
+    try:
+        resolved_script = os.path.normcase(str(Path(script_tok).resolve()))
+        resolved_expected = os.path.normcase(str(target_script.resolve()))
+    except OSError:
+        return False
+    if resolved_script != resolved_expected:
+        return False
+
+    if "--bus-spool-daemon" not in script_args:
+        return False
+    state_values: list[str] = []
+    idx = 0
+    while idx < len(script_args):
+        tok = script_args[idx]
+        if tok == "--state":
+            if idx + 1 >= len(script_args):
+                return False
+            state_values.append(script_args[idx + 1])
+            idx += 2
+            continue
+        if tok.startswith("--state="):
+            state_values.append(tok.split("=", 1)[1])
+        idx += 1
+    if not state_values:
+        return False
+    expected = os.path.normcase(str(state_path.resolve()))
+    resolved_vals: set[str] = set()
+    for raw_val in state_values:
+        if not raw_val.strip():
+            return False
+        try:
+            resolved_vals.add(os.path.normcase(str(Path(raw_val).resolve())))
+        except OSError:
+            return False
+    return resolved_vals == {expected}
+
+
+def _cmdline_matches_bus_spool_state(
+    cmdline: str,
+    state_path: Path,
+    *,
+    expected_script: Path | None = None,
+) -> bool:
+    """Verify parsed cmdline launches ``board_watch.py --bus-spool-daemon`` for ``state_path``."""
+    return _argv_matches_bus_spool_state(
+        _split_process_cmdline(cmdline),
+        state_path,
+        expected_script=expected_script,
+    )
+
+
+def _is_expected_bus_spool_process(pid: int, state_path: Path) -> bool:
+    """Verify ``pid`` is a ``board_watch.py --bus-spool-daemon`` bound to ``state_path``."""
+    argv = _get_process_argv(pid)
+    if not argv:
+        return False
+    return _argv_matches_bus_spool_state(argv, state_path)
+
+
 def ensure_bus_spool_daemon(
     *,
     state_path: Path,
     topic: str,
     idle_seconds: int = DEFAULT_BUS_SPOOL_IDLE_SECONDS,
     popen_fn: Callable[..., Any] = subprocess.Popen,
+    expected_script_hash: str | None = None,
+    terminate_fn: Callable[[int], bool] = _terminate_pid,
+    process_identity_fn: Callable[[int, Path], bool] | None = None,
 ) -> tuple[bool, str | None]:
-    """Ensure a single-instance detached bus spool daemon is running for ``(state_path, topic)``."""
+    """Ensure a single-instance detached bus spool daemon is running for ``(state_path, topic)``.
+
+    Automatically recycles a live daemon bound to this exact ``state_path`` when
+    its recorded ``script_hash`` differs from the current ``board_watch.py`` hash,
+    after verifying lock/status PID agreement and live process identity.
+    """
     lock_path = bus_spool_lock_path(state_path)
     status_path = bus_spool_status_path(state_path)
+    target_hash = (
+        board_watch_script_hash()
+        if expected_script_hash is None
+        else expected_script_hash
+    )
+    identity_checker = (
+        _is_expected_bus_spool_process
+        if process_identity_fn is None
+        else process_identity_fn
+    )
     try:
         owner = read_lock_owner(lock_path)
     except OSError:
@@ -1659,7 +2000,17 @@ def ensure_bus_spool_daemon(
             if isinstance(status_topic, str) and status_topic and status_topic != topic:
                 return False, "bus_spool_topic_mismatch"
             if status.get("status") not in ("error", "stopped"):
-                return True, None
+                daemon_hash = status.get("script_hash")
+                if target_hash and daemon_hash != target_hash:
+                    status_pid = status.get("pid")
+                    if type(status_pid) is not int or status_pid != pid:
+                        return False, "bus_spool_pid_mismatch"
+                    if not identity_checker(pid, state_path):
+                        return False, "bus_spool_identity_unverified"
+                    if not terminate_fn(pid):
+                        return False, "bus_spool_recycle_failed"
+                else:
+                    return True, None
         else:
             return True, None
 
@@ -2156,7 +2507,7 @@ def publish_board_wake(
     """Best-effort publish of a content-free wake event to the Plane 1 bus.
 
     Returns True if published, False if bus is unconfigured or unreachable
-    (never raises so callers posting to GitHub #426 are unaffected).
+    (never raises so callers posting to the GitHub board are unaffected).
     """
     if bus_factory is None and not is_bus_configured():
         return False
@@ -2996,6 +3347,543 @@ def _is_poll_due(
     return (now_dt - last_dt).total_seconds() >= interval
 
 
+def _distinct_only_to_roles(only_to: Sequence[str]) -> list[str]:
+    """Return distinct non-``all`` bare role labels from ``--only-to`` targets."""
+    roles: list[str] = []
+    seen: set[str] = set()
+    for target in only_to:
+        bare = target.split("@", 1)[0].strip().lower()
+        if bare and bare != "all" and bare not in seen:
+            roles.append(bare)
+            seen.add(bare)
+    return roles
+
+
+def _resolve_explicit_heartbeat_role(
+    *,
+    heartbeat_role: str | None,
+    reply_role: str | None,
+    only_to: Sequence[str],
+) -> str | None:
+    """Resolve an unambiguous coordinator role without ever inferring from alert-owner.
+
+    When ``--heartbeat-role`` and ``--reply-role`` are omitted, ``--only-to`` resolves
+    a role only when it specifies *exactly one* distinct non-``all`` role; 0 or >=2
+    distinct roles return ``None`` so callers fail closed and require ``--heartbeat-role``.
+    """
+    if heartbeat_role and heartbeat_role.strip():
+        return heartbeat_role.strip().lower()
+    if reply_role and reply_role.strip():
+        return reply_role.strip().lower()
+    distinct = _distinct_only_to_roles(only_to)
+    if len(distinct) == 1:
+        return distinct[0]
+    return None
+
+
+def _validate_heartbeat_role_for_alert_owner(
+    *,
+    heartbeat_alert_owner: str | None,
+    heartbeat_role: str | None,
+    reply_role: str | None,
+    only_to: Sequence[str],
+) -> str | None:
+    """Shared role validator used by CLI parsing, prompt generation, and runtime."""
+    resolved = _resolve_explicit_heartbeat_role(
+        heartbeat_role=heartbeat_role,
+        reply_role=reply_role,
+        only_to=only_to,
+    )
+    if heartbeat_alert_owner and heartbeat_alert_owner.strip() and not resolved:
+        distinct = _distinct_only_to_roles(only_to)
+        if len(distinct) >= 2:
+            raise ValueError(
+                "--heartbeat-alert-owner cannot infer a single role from multiple "
+                f"--only-to roles ({', '.join(distinct)}); pass --heartbeat-role explicitly"
+            )
+        raise ValueError(
+            "--heartbeat-alert-owner requires an explicit role via "
+            "--heartbeat-role, --reply-role, or a single --only-to role"
+        )
+    return resolved
+
+
+def _derive_heartbeat_role_id(
+    *,
+    heartbeat_role: str | None = None,
+    reply_role: str | None,
+    only_to: tuple[str, ...],
+    state_path: Path,
+    heartbeat_alert_owner: str | None = None,
+) -> str:
+    resolved = _validate_heartbeat_role_for_alert_owner(
+        heartbeat_alert_owner=heartbeat_alert_owner,
+        heartbeat_role=heartbeat_role,
+        reply_role=reply_role,
+        only_to=only_to,
+    )
+    if resolved:
+        return resolved
+    return state_path.stem
+
+
+def _win32_create_job_for_pid(pid: int) -> int | None:
+    """Create a Windows Job Object and assign ``pid`` so the whole tree can be killed."""
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        # PROCESS_SET_QUOTA (0x0100) | PROCESS_TERMINATE (0x0001)
+        proc_handle = kernel32.OpenProcess(0x0101, False, int(pid))
+        if not proc_handle:
+            kernel32.CloseHandle(ctypes.c_void_p(job))
+            return None
+        try:
+            ok = kernel32.AssignProcessToJobObject(
+                ctypes.c_void_p(job), ctypes.c_void_p(proc_handle)
+            )
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(proc_handle))
+        if not ok:
+            kernel32.CloseHandle(ctypes.c_void_p(job))
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _win32_terminate_and_close_job(job_handle: int | None) -> bool:
+    if sys.platform != "win32" or not job_handle:
+        return False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        ok = bool(kernel32.TerminateJobObject(ctypes.c_void_p(job_handle), 1))
+        kernel32.CloseHandle(ctypes.c_void_p(job_handle))
+        return ok
+    except Exception:
+        return False
+
+
+def _win32_close_job(job_handle: int | None) -> None:
+    if sys.platform != "win32" or not job_handle:
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(job_handle))
+    except Exception:
+        pass
+
+
+def _latest_heartbeat_dt(
+    state: Mapping[str, Any],
+    heartbeat_state_path: Path | None = None,
+) -> datetime | None:
+    """Return the most recent heartbeat launch/completion timestamp across watcher & heartbeat state."""
+    candidates: list[datetime] = []
+    for key in ("last_heartbeat_utc", "last_heartbeat_started_utc"):
+        raw = state.get(key)
+        if isinstance(raw, str) and raw.strip():
+            parsed = _parse_iso_utc(raw)
+            if parsed is not None:
+                candidates.append(parsed)
+    if heartbeat_state_path is not None:
+        hb_data = _read_json_file(heartbeat_state_path)
+        if isinstance(hb_data, dict):
+            raw_tick = hb_data.get("last_tick_utc")
+            if isinstance(raw_tick, str) and raw_tick.strip():
+                parsed = _parse_iso_utc(raw_tick)
+                if parsed is not None:
+                    candidates.append(parsed)
+    return max(candidates) if candidates else None
+
+
+def _is_heartbeat_due(
+    state: Mapping[str, Any],
+    interval: int,
+    now_dt: datetime | None,
+    *,
+    heartbeat_state_path: Path | None = None,
+) -> bool:
+    if interval <= 0 or now_dt is None:
+        return False
+    last_dt = _latest_heartbeat_dt(state, heartbeat_state_path)
+    if last_dt is None:
+        return True
+    return (now_dt - last_dt).total_seconds() >= interval
+
+
+def _seconds_until_heartbeat_due(
+    state: Mapping[str, Any],
+    interval: int,
+    now_dt: datetime | None,
+    *,
+    heartbeat_state_path: Path | None = None,
+) -> float:
+    if interval <= 0 or now_dt is None:
+        return float("inf")
+    last_dt = _latest_heartbeat_dt(state, heartbeat_state_path)
+    if last_dt is None:
+        return 0.0
+    elapsed = (now_dt - last_dt).total_seconds()
+    return max(0.0, float(interval) - elapsed)
+
+
+class _HeartbeatSubprocessManager:
+    """Non-blocking runner for ``tools/heartbeat.py`` with a hard wall-clock timeout.
+
+    Never blocks board/bus wake handling: ``maybe_start`` spawns a child process
+    immediately and ``poll_completed`` checks ``proc.poll()`` without waiting.
+    """
+
+    def __init__(
+        self,
+        *,
+        state_path: Path,
+        manifest: Path | None = None,
+        config_path: Path | None = None,
+        heartbeat_state: Path | None = None,
+        interval: int = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+        timeout: int = DEFAULT_HEARTBEAT_TIMEOUT_SECONDS,
+        gh_user: str = DEFAULT_GH_USER,
+        role_id: str | None = None,
+        alert_owner: str | None = None,
+        heartbeat_script: Path | None = None,
+        popen_fn: Callable[..., Any] = subprocess.Popen,
+    ) -> None:
+        self.enabled = manifest is not None or config_path is not None
+        self.manifest = manifest.resolve() if manifest is not None else None
+        self.config_path = config_path.resolve() if config_path is not None else None
+        self.heartbeat_state = (
+            heartbeat_state.resolve()
+            if heartbeat_state is not None
+            else state_path.with_suffix(".heartbeat.json")
+        )
+        self.interval = max(1, int(interval))
+        self.timeout = max(1, int(timeout))
+        self.gh_user = gh_user
+        self.role_id = role_id
+        self.alert_owner = alert_owner
+        self.heartbeat_script = (
+            heartbeat_script
+            if heartbeat_script is not None
+            else Path(__file__).resolve().with_name("heartbeat.py")
+        )
+        self._popen_fn = popen_fn
+        self._proc: Any = None
+        self._job_handle: int | None = None
+        self._started_mono: float = 0.0
+        self._pending_spawn_error: str | None = None
+        self._drained_outbox_this_run: bool = False
+        self.outbox_dir = self.heartbeat_state.with_suffix(".outbox")
+        self._uses_outbox = (
+            self.heartbeat_script.resolve()
+            == Path(__file__).resolve().with_name("heartbeat.py")
+        )
+
+    @property
+    def in_flight(self) -> bool:
+        return self._proc is not None
+
+    def read_outbox(self) -> tuple[list[Path], list[str]]:
+        """Read all immutable per-event JSON files currently in ``outbox_dir``."""
+        if not self.enabled or not self.outbox_dir.is_dir():
+            return [], []
+        event_files: list[Path] = []
+        lines: list[str] = []
+        seen: set[str] = set()
+        try:
+            candidates = sorted(self.outbox_dir.glob("*.json"))
+        except OSError:
+            return [], []
+        for path in candidates:
+            if path.name.startswith(".") or path.name.endswith(".tmp"):
+                continue
+            data = _read_json_file(path)
+            if not isinstance(data, dict):
+                continue
+            event_files.append(path)
+            raw = data.get("lines")
+            if not isinstance(raw, list):
+                continue
+            for item in raw:
+                if not isinstance(item, str):
+                    continue
+                clean = sanitize_first_line(item)
+                if clean and clean not in seen:
+                    lines.append(clean)
+                    seen.add(clean)
+        return event_files, lines
+
+    def ack_outbox(self, event_files: Sequence[Path]) -> None:
+        """Delete only the exact immutable event files already flushed to stdout."""
+        for path in event_files:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _build_command(self) -> list[str]:
+        remote_timeout = min(8.0, max(2.0, float(self.timeout) / 2.0))
+        hb_cmd: list[str] = [
+            sys.executable,
+            str(self.heartbeat_script),
+            "--state",
+            str(self.heartbeat_state),
+            "--typed-health",
+            "--emit-recovery",
+            "--repeat-interval",
+            "0",
+            "--sync-gh-user",
+            self.gh_user,
+        ]
+        if self._uses_outbox:
+            hb_cmd.extend(["--outbox", str(self.outbox_dir)])
+            hb_cmd.extend(["--remote-timeout", f"{remote_timeout:g}"])
+            hb_cmd.extend(["--max-runtime", str(self.timeout)])
+        if self.manifest is not None:
+            hb_cmd.extend(["--manifest", str(self.manifest)])
+            hb_cmd.extend(["--repo-root", str(self.manifest.parent.parent.parent)])
+            hb_cmd.extend(["--pack-lease-ttl", str(self.interval)])
+        if self.config_path is not None:
+            hb_cmd.extend(["--config", str(self.config_path)])
+        if self.role_id:
+            hb_cmd.extend(["--role-id", self.role_id])
+        if self.alert_owner:
+            hb_cmd.extend(["--alert-owner", self.alert_owner])
+
+        if sys.platform == "win32":
+            run_hidden_script = Path(__file__).resolve().with_name("run_hidden.py")
+            if run_hidden_script.is_file():
+                return [sys.executable, str(run_hidden_script), "--", *hb_cmd]
+        return hb_cmd
+
+    def maybe_start(
+        self,
+        state: dict[str, Any],
+        *,
+        now_fn: Callable[[], str],
+        clock_fn: Callable[[], float],
+    ) -> bool:
+        """Spawn the heartbeat subprocess if enabled, due, and not already running."""
+        if not self.enabled or self._proc is not None or self._pending_spawn_error is not None:
+            return False
+        now_iso = now_fn()
+        now_dt = _parse_iso_utc(now_iso)
+        if not _is_heartbeat_due(
+            state, self.interval, now_dt, heartbeat_state_path=self.heartbeat_state
+        ):
+            return False
+        cmd = self._build_command()
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL if self._uses_outbox else subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = int(
+                getattr(subprocess, "CREATE_NO_WINDOW", _WIN32_CREATE_NO_WINDOW)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+        try:
+            self._proc = self._popen_fn(cmd, **popen_kwargs)
+            self._started_mono = clock_fn()
+            self._drained_outbox_this_run = False
+            state["last_heartbeat_started_utc"] = now_iso
+            proc_pid = getattr(self._proc, "pid", None)
+            if sys.platform == "win32" and isinstance(proc_pid, int):
+                self._job_handle = _win32_create_job_for_pid(proc_pid)
+            return True
+        except Exception as exc:
+            self._proc = None
+            self._job_handle = None
+            self._pending_spawn_error = f"spawn_{type(exc).__name__.lower()}"
+            return False
+
+    @staticmethod
+    def _apply_subprocess_error_transition(
+        state: dict[str, Any],
+        *,
+        error_key: str | None,
+        alert_line: str | None,
+    ) -> list[str]:
+        prev = state.get("heartbeat_subprocess_error")
+        if error_key is None:
+            if prev:
+                state["heartbeat_subprocess_error"] = None
+                return ["HEALTH heartbeat.subprocess RECOVERED subprocess_ok"]
+            return []
+        if prev != error_key:
+            state["heartbeat_subprocess_error"] = error_key
+            return [alert_line] if alert_line else []
+        return []
+
+    def poll_completed(
+        self,
+        state: dict[str, Any],
+        *,
+        clock_fn: Callable[[], float],
+    ) -> tuple[bool, list[str], list[Path]]:
+        """Non-blocking check for heartbeat completion, timeout, or pending outbox alerts.
+
+        Returns ``(completed, health_lines, outbox_files_to_ack)``.
+        """
+        if self._pending_spawn_error is not None:
+            reason = self._pending_spawn_error
+            self._pending_spawn_error = None
+            err_lines = self._apply_subprocess_error_transition(
+                state,
+                error_key=f"SPAWN_FAILED:{reason}",
+                alert_line=f"HEALTH heartbeat.subprocess SPAWN_FAILED reason={reason}",
+            )
+            outbox_files, outbox_lines = self.read_outbox()
+            return True, [*outbox_lines, *err_lines], outbox_files
+
+        if self._proc is None:
+            outbox_files, outbox_lines = self.read_outbox()
+            return False, outbox_lines, outbox_files
+
+        rc = self._proc.poll()
+        if rc is None:
+            if (clock_fn() - self._started_mono) >= self.timeout:
+                self._kill_proc()
+                err_lines = self._apply_subprocess_error_transition(
+                    state,
+                    error_key=f"TIMEOUT:{self.timeout}",
+                    alert_line=f"HEALTH heartbeat.subprocess TIMEOUT timeout={self.timeout}s",
+                )
+                outbox_files, outbox_lines = self.read_outbox()
+                return True, [*outbox_lines, *err_lines], outbox_files
+            outbox_files, outbox_lines = self.read_outbox()
+            if outbox_files:
+                self._drained_outbox_this_run = True
+            return False, outbox_lines, outbox_files
+
+        raw_out = ""
+        stdout_pipe = getattr(self._proc, "stdout", None)
+        if stdout_pipe is not None:
+            try:
+                raw_out = stdout_pipe.read() or ""
+            except OSError:
+                raw_out = ""
+            finally:
+                try:
+                    stdout_pipe.close()
+                except OSError:
+                    pass
+        try:
+            self._proc.wait(timeout=1)
+        except Exception:
+            pass
+        _win32_close_job(self._job_handle)
+        self._job_handle = None
+        self._proc = None
+        drained_earlier = self._drained_outbox_this_run
+        self._drained_outbox_this_run = False
+
+        outbox_files, outbox_lines = self.read_outbox()
+        lines: list[str] = list(outbox_lines)
+        seen = set(lines)
+        for raw_line in raw_out.splitlines():
+            clean = sanitize_first_line(raw_line)
+            if not clean:
+                continue
+            if clean.startswith("HEALTH "):
+                if clean not in seen:
+                    lines.append(clean)
+                    seen.add(clean)
+            elif rc in (1, 2):
+                wrapped = f"HEALTH heartbeat.check ALERT {clean[:140]}"
+                if wrapped not in seen:
+                    lines.append(wrapped)
+                    seen.add(wrapped)
+
+        if rc != 0 and not lines and not (rc == 1 and drained_earlier):
+            err_lines = self._apply_subprocess_error_transition(
+                state,
+                error_key=f"EXIT_ERROR:{rc}",
+                alert_line=f"HEALTH heartbeat.subprocess EXIT_ERROR rc={rc}",
+            )
+            lines.extend(err_lines)
+        else:
+            rec_lines = self._apply_subprocess_error_transition(
+                state,
+                error_key=None,
+                alert_line=None,
+            )
+            lines.extend(rec_lines)
+        return True, lines, outbox_files
+
+    def _kill_proc(self) -> None:
+        proc = self._proc
+        job_handle = self._job_handle
+        self._proc = None
+        self._job_handle = None
+        if proc is None:
+            _win32_close_job(job_handle)
+            return
+        if sys.platform == "win32":
+            terminated = _win32_terminate_and_close_job(job_handle)
+            if not terminated:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            proc_pid = getattr(proc, "pid", None)
+            killed_group = False
+            if isinstance(proc_pid, int) and proc_pid > 0:
+                try:
+                    os.killpg(proc_pid, signal.SIGKILL)
+                    killed_group = True
+                except OSError:
+                    killed_group = False
+            if not killed_group:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        stdout_pipe = getattr(proc, "stdout", None)
+        if stdout_pipe is not None:
+            try:
+                stdout_pipe.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+    def detach_or_cancel(self) -> None:
+        """Let an outbox-backed heartbeat.py finish unobstructed on wake exit; cancel custom scripts."""
+        if self._proc is None:
+            return
+        if self._uses_outbox:
+            _win32_close_job(self._job_handle)
+            self._job_handle = None
+            self._proc = None
+            return
+        self._kill_proc()
+
+    def cancel(self) -> None:
+        """Terminate any in-flight heartbeat process tree without advancing persisted deadlines."""
+        if self._proc is not None:
+            self._kill_proc()
+
+
 def run_watcher(
     *,
     repo: str,
@@ -3030,6 +3918,16 @@ def run_watcher(
     pong_poster: Callable[..., dict[str, Any]] | None = None,
     timing_log: Path | None = None,
     err: Any = None,
+    gh_user: str = DEFAULT_GH_USER,
+    heartbeat_manifest: Path | None = None,
+    heartbeat_config: Path | None = None,
+    heartbeat_state: Path | None = None,
+    heartbeat_interval: int = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    heartbeat_timeout: int = DEFAULT_HEARTBEAT_TIMEOUT_SECONDS,
+    heartbeat_role: str | None = None,
+    heartbeat_alert_owner: str | None = None,
+    heartbeat_script: Path | None = None,
+    heartbeat_popen: Callable[..., Any] = subprocess.Popen,
 ) -> int:
     stream = sys.stdout if out is None else out
     lock_path = state_path.with_suffix(".lock")
@@ -3188,6 +4086,45 @@ def run_watcher(
             if timing_log is not None
             else (Path(env_timing) if env_timing else state_path.parent / "board-timing.jsonl")
         )
+        hb_role_id = _derive_heartbeat_role_id(
+            heartbeat_role=heartbeat_role,
+            reply_role=reply_role,
+            only_to=only_to,
+            state_path=state_path,
+            heartbeat_alert_owner=heartbeat_alert_owner,
+        )
+        hb_mgr = _HeartbeatSubprocessManager(
+            state_path=state_path,
+            manifest=heartbeat_manifest,
+            config_path=heartbeat_config,
+            heartbeat_state=heartbeat_state,
+            interval=heartbeat_interval,
+            timeout=heartbeat_timeout,
+            gh_user=gh_user,
+            role_id=hb_role_id,
+            alert_owner=heartbeat_alert_owner,
+            heartbeat_script=heartbeat_script,
+            popen_fn=heartbeat_popen,
+        )
+
+        def _flush_heartbeat_if_ready(target_state: dict[str, Any]) -> tuple[bool, bool]:
+            """Poll heartbeat and pending outbox non-blockingly. Returns (completed, emitted_health)."""
+            completed, health_lines, outbox_lines = hb_mgr.poll_completed(
+                target_state, clock_fn=clock_fn
+            )
+            if completed:
+                target_state["last_heartbeat_utc"] = now_fn()
+            if health_lines:
+                for hline in health_lines:
+                    print(hline, file=stream, flush=True)
+                if outbox_lines:
+                    hb_mgr.ack_outbox(outbox_lines)
+            return completed, bool(health_lines)
+
+        # Start any overdue heartbeat non-blockingly right away so it runs in
+        # parallel with initial bus drain / GitHub poll without adding latency.
+        if hb_mgr.maybe_start(state, now_fn=now_fn, clock_fn=clock_fn):
+            save_state(state_path, state)
 
         # Drain any unread Plane 1 bus events (e.g. burst replies captured by the
         # persistent local spool while board_watch.py was restarting) BEFORE the
@@ -3252,7 +4189,11 @@ def run_watcher(
                         if _is_poll_due(state, interval, drain_now_dt):
                             emitted_bus_before_poll = True
                         else:
-                            return 1
+                            hb_done, _hb_emitted = _flush_heartbeat_if_ready(state)
+                            if hb_done:
+                                save_state(state_path, state)
+                            hb_mgr.detach_or_cancel()
+                            return EXIT_BOARD
                     elif trig_poll:
                         pending_bus_wake = True
                         pending_bus_wake_ts = trig_ts
@@ -3405,17 +4346,23 @@ def run_watcher(
                         if post.comment_id in auto_pong_ms_by_id:
                             rec["auto_pong_ms"] = auto_pong_ms_by_id[post.comment_id]
                         append_timing_log(resolved_timing_log, rec)
+                    _flush_heartbeat_if_ready(next_state)
+                    hb_mgr.detach_or_cancel()
                     save_state(state_path, next_state)
-                    return 1
+                    return EXIT_BOARD
                 pending_bus_wake = False
                 pending_bus_wake_ts = None
                 state = next_state
+                hb_done, hb_emitted = _flush_heartbeat_if_ready(state)
                 save_state(state_path, state)
                 if emitted_bus_before_poll:
-                    return 1
+                    hb_mgr.detach_or_cancel()
+                    return EXIT_BOARD
+                if hb_emitted:
+                    return EXIT_HEALTH
             except Exception as exc:
                 if emitted_bus_before_poll:
-                    return 1
+                    return EXIT_BOARD
                 consecutive_errors += 1
                 if once or consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                     error = type(exc).__name__ if isinstance(exc, OSError) else str(exc)
@@ -3424,22 +4371,59 @@ def run_watcher(
                         file=stream,
                         flush=True,
                     )
-                    return 2
+                    return EXIT_ERROR
 
             if once:
-                return 0
+                if hb_mgr.enabled:
+                    if hb_mgr.maybe_start(state, now_fn=now_fn, clock_fn=clock_fn):
+                        save_state(state_path, state)
+                    if not hb_mgr.in_flight:
+                        hb_done, hb_emitted = _flush_heartbeat_if_ready(state)
+                        if hb_done or hb_emitted:
+                            save_state(state_path, state)
+                        if hb_emitted:
+                            return EXIT_HEALTH
+                    while hb_mgr.in_flight:
+                        hb_done, hb_emitted = _flush_heartbeat_if_ready(state)
+                        if hb_done or hb_emitted:
+                            save_state(state_path, state)
+                            if hb_emitted:
+                                return EXIT_HEALTH
+                            if hb_done:
+                                break
+                        sleep_fn(0.05)
+                return EXIT_QUIET
             remaining = deadline - clock_fn()
             if remaining <= 0:
-                return 0
+                return EXIT_QUIET
             wait_budget = min(interval, remaining)
             if active_bus is not None:
                 wait_until = clock_fn() + wait_budget
                 while True:
+                    if hb_mgr.maybe_start(state, now_fn=now_fn, clock_fn=clock_fn):
+                        save_state(state_path, state)
+                    hb_done, hb_emitted = _flush_heartbeat_if_ready(state)
+                    if hb_done or hb_emitted:
+                        save_state(state_path, state)
+                        if hb_emitted:
+                            return EXIT_HEALTH
                     slice_wait = wait_until - clock_fn()
                     if slice_wait <= 0:
                         break
+                    if hb_mgr.in_flight:
+                        wait_slice = min(slice_wait, 0.1)
+                    elif hb_mgr.enabled:
+                        due_in = _seconds_until_heartbeat_due(
+                            state,
+                            hb_mgr.interval,
+                            _parse_iso_utc(now_fn()),
+                            heartbeat_state_path=hb_mgr.heartbeat_state,
+                        )
+                        wait_slice = min(slice_wait, max(0.1, due_in))
+                    else:
+                        wait_slice = slice_wait
                     try:
-                        events = active_bus.wait(slice_wait)
+                        events = active_bus.wait(wait_slice)
                     except Exception as exc:
                         # Seamless automatic fallback to GitHub polling.
                         try:
@@ -3458,6 +4442,12 @@ def run_watcher(
                     if not events:
                         if bus_status_changed:
                             save_state(state_path, state)
+                        hb_done, hb_emitted = _flush_heartbeat_if_ready(state)
+                        if hb_done or hb_emitted:
+                            save_state(state_path, state)
+                            if hb_emitted:
+                                return EXIT_HEALTH
+                        if clock_fn() < wait_until:
                             continue
                         break
                     emitted, trigger_poll, trigger_event_ts, state = _process_bus_events(
@@ -3487,14 +4477,45 @@ def run_watcher(
                         bus_status_changed=bus_status_changed,
                     )
                     if emitted:
-                        return 1
+                        hb_done, _hb_emitted = _flush_heartbeat_if_ready(state)
+                        if hb_done:
+                            save_state(state_path, state)
+                        hb_mgr.detach_or_cancel()
+                        return EXIT_BOARD
                     if trigger_poll:
                         pending_bus_wake = True
                         pending_bus_wake_ts = trigger_event_ts
                         break
             else:
-                sleep_fn(wait_budget)
+                if not hb_mgr.enabled:
+                    sleep_fn(wait_budget)
+                else:
+                    wait_until = clock_fn() + wait_budget
+                    while True:
+                        if hb_mgr.maybe_start(state, now_fn=now_fn, clock_fn=clock_fn):
+                            save_state(state_path, state)
+                        hb_done, hb_emitted = _flush_heartbeat_if_ready(state)
+                        if hb_done or hb_emitted:
+                            save_state(state_path, state)
+                            if hb_emitted:
+                                return EXIT_HEALTH
+                        rem = wait_until - clock_fn()
+                        if rem <= 0:
+                            break
+                        if hb_mgr.in_flight:
+                            sleep_slice = min(rem, 0.1)
+                        else:
+                            due_in = _seconds_until_heartbeat_due(
+                                state,
+                                hb_mgr.interval,
+                                _parse_iso_utc(now_fn()),
+                                heartbeat_state_path=hb_mgr.heartbeat_state,
+                            )
+                            sleep_slice = min(rem, max(0.1, due_in))
+                        sleep_fn(sleep_slice)
     finally:
+        if "hb_mgr" in locals():
+            hb_mgr.detach_or_cancel()
         if active_bus is not None:
             try:
                 active_bus.close()
@@ -3584,27 +4605,53 @@ def build_child_prompts(
     issue: int = DEFAULT_ISSUE,
     gh_user: str = DEFAULT_GH_USER,
     only_to: tuple[str, ...] = (),
+    reply_role: str | None = None,
+    manifest: Path | None = None,
+    heartbeat_config: Path | None = None,
+    heartbeat_interval: int = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    heartbeat_timeout: int = DEFAULT_HEARTBEAT_TIMEOUT_SECONDS,
+    heartbeat_role: str | None = None,
+    heartbeat_alert_owner: str | None = None,
 ) -> ChildPrompts:
     """Build ready-to-use Copilot create_session payloads for watcher children."""
     state_arg = state_path.as_posix()
     primary_parts = [
-        "python .agents/tools/board_watch.py",
+        "uv run --no-project --script .agents/tools/board_watch.py",
         f"--state {state_arg}",
         f"--session {session_tag}",
     ]
-    if repo != DEFAULT_REPO:
+    if repo:
         primary_parts.append(f"--repo {repo}")
-    if issue != DEFAULT_ISSUE:
+    if issue > 0:
         primary_parts.append(f"--issue {issue}")
-    if gh_user != DEFAULT_GH_USER:
+    if gh_user:
         primary_parts.append(f"--gh-user {gh_user}")
     for addr in only_to:
         primary_parts.append(f"--only-to {addr}")
+    if manifest is not None:
+        primary_parts.append(f"--manifest {manifest.as_posix()}")
+    if heartbeat_config is not None:
+        primary_parts.append(f"--heartbeat-config {heartbeat_config.as_posix()}")
+    if manifest is not None or heartbeat_config is not None:
+        if heartbeat_interval != DEFAULT_HEARTBEAT_INTERVAL_SECONDS:
+            primary_parts.append(f"--heartbeat-interval {heartbeat_interval}")
+        if heartbeat_timeout != DEFAULT_HEARTBEAT_TIMEOUT_SECONDS:
+            primary_parts.append(f"--heartbeat-timeout {heartbeat_timeout}")
+        effective_hb_role = _validate_heartbeat_role_for_alert_owner(
+            heartbeat_alert_owner=heartbeat_alert_owner,
+            heartbeat_role=heartbeat_role,
+            reply_role=reply_role,
+            only_to=only_to,
+        )
+        if effective_hb_role:
+            primary_parts.append(f"--heartbeat-role {effective_hb_role}")
+        if heartbeat_alert_owner:
+            primary_parts.append(f"--heartbeat-alert-owner {heartbeat_alert_owner}")
     primary_parts.append("--interval 60 --max-seconds 1200")
     primary_cmd = " ".join(primary_parts)
 
     watchdog_cmd = (
-        f"python .agents/tools/board_watch.py --check-liveness "
+        f"uv run --no-project --script .agents/tools/board_watch.py --check-liveness "
         f"--state {state_arg} --session {session_tag} --max-age 2700 --sleep 900"
     )
 
@@ -3612,6 +4659,13 @@ def build_child_prompts(
         "You are a deterministic board watcher child session. "
         f"In a loop, run ONLY this command (no gh, no ad-hoc checks):\n\n"
         f"{primary_cmd}\n\n"
+        "On Windows, load User-scope AGENT_BUS_* and the board GH_TOKEN into the "
+        "shell environment before launching, and wrap with tools/run_hidden.py when "
+        "starting hidden subprocesses. "
+        "Exit codes: 0 = quiet rollover (send nothing, re-run immediately); "
+        "1 = board post (BOARD/EDIT, plus any ready HEALTH lines); "
+        "3 = deduplicated health/drift alert (HEALTH lines only); "
+        "2 = watcher error/recovery. "
         "If stdout is empty, send nothing and run the command again. "
         "If stdout is non-empty, forward it verbatim to the parent session "
         f"({parent_uri}) via send_message (delivery: 'steer' if the parent is "
@@ -3630,8 +4684,6 @@ def build_child_prompts(
         "the command again (it sleeps 900s via --sleep 900 before re-checking) "
         "and never restart the primary watcher."
     )
-    # create_session has no effort parameter; child-session effort stays at default.
-    # Omit worktree because create_session rejects worktree when workspace is omitted.
     from delegation_models import load_policy
 
     model = load_policy()["copilot"]["watcher"]["models"][0]
@@ -3639,25 +4691,28 @@ def build_child_prompts(
         "primary": {
             "relationship": "currentSession",
             "model": model,
+            "reasoning_effort": "high",
             "title": "Board watcher primary",
             "prompt": primary_prompt,
         },
         "watchdog": {
             "relationship": "currentSession",
             "model": model,
+            "reasoning_effort": "high",
             "title": "Board watcher watchdog",
             "prompt": watchdog_prompt,
         },
         "notes": [
             "worktree is omitted because create_session requires workspace when worktree is set; pass workspace explicitly if setting worktree.",
             "Responsive coordinators must keep 0 running attached shells and 0 running background task agents at turn end so queued send_message deliveries drain immediately.",
+            "Nothing auto-restarts after a machine reboot; re-arm watchers on coordinator startup.",
         ],
     }
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Deterministic conditional-GET watcher for johnshew/life#426."
+        description="Deterministic conditional-GET watcher for a GitHub collaboration board."
     )
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--issue", type=int, default=DEFAULT_ISSUE)
@@ -3853,6 +4908,62 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "(defaults to BOARD_TIMING_LOG or sibling board-timing.jsonl next to --state)."
         ),
     )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help=(
+            "Opt-in absolute path to .agents/common/UPSTREAM.json to run non-blocking "
+            "heartbeat.py pack-drift checks on persisted deadlines (resolves repo files "
+            "relative to --manifest root, not cwd)."
+        ),
+    )
+    parser.add_argument(
+        "--heartbeat-interval",
+        type=int,
+        default=DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+        help=(
+            f"Seconds between non-blocking heartbeat.py passes when --manifest or "
+            f"--heartbeat-config is set (default: {DEFAULT_HEARTBEAT_INTERVAL_SECONDS})."
+        ),
+    )
+    parser.add_argument(
+        "--heartbeat-config",
+        type=Path,
+        default=None,
+        help="Optional JSON config file forwarded to tools/heartbeat.py --config.",
+    )
+    parser.add_argument(
+        "--heartbeat-timeout",
+        type=int,
+        default=DEFAULT_HEARTBEAT_TIMEOUT_SECONDS,
+        help=(
+            f"Hard wall-clock timeout in seconds for each non-blocking heartbeat.py "
+            f"subprocess (default: {DEFAULT_HEARTBEAT_TIMEOUT_SECONDS})."
+        ),
+    )
+    parser.add_argument(
+        "--heartbeat-role",
+        default=None,
+        help=(
+            "Explicit coordinator role ID forwarded to heartbeat.py --role-id "
+            "for shared-checkout pack leasing and --heartbeat-alert-owner matching."
+        ),
+    )
+    parser.add_argument(
+        "--heartbeat-alert-owner",
+        default=None,
+        help=(
+            "Designated role ID that owns shared-checkout pack-drift alerts "
+            "(other roles sharing the checkout skip duplicate alerts)."
+        ),
+    )
+    parser.add_argument(
+        "--heartbeat-state",
+        type=Path,
+        default=None,
+        help="Optional heartbeat state/fingerprint file path (defaults to <state>.heartbeat.json).",
+    )
     args = parser.parse_args(argv)
     if args.interval < MIN_INTERVAL_SECONDS:
         parser.error(f"--interval must be at least {MIN_INTERVAL_SECONDS} seconds")
@@ -3868,6 +4979,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--ping-global-max must not be negative")
     if args.bus_spool_idle_seconds < 0:
         parser.error("--bus-spool-idle-seconds must not be negative")
+    if args.heartbeat_interval < 1:
+        parser.error("--heartbeat-interval must be at least 1 second")
+    if args.heartbeat_timeout < 1:
+        parser.error("--heartbeat-timeout must be at least 1 second")
     if args.reply_host is not None and not re.fullmatch(
         r"host-[a-f0-9]{8}", args.reply_host.strip().lower()
     ):
@@ -3895,6 +5010,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 "--reply-host host-<8hex>, --pong-for <role>@host-<8hex>, "
                 "or --only-to <role>@host-<8hex>"
             )
+    if args.heartbeat_alert_owner and args.heartbeat_alert_owner.strip():
+        try:
+            _validate_heartbeat_role_for_alert_owner(
+                heartbeat_alert_owner=args.heartbeat_alert_owner,
+                heartbeat_role=args.heartbeat_role,
+                reply_role=args.reply_role,
+                only_to=tuple(args.only_to or ()),
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.print_child_prompts and not args.parent:
         parser.error("--print-child-prompts requires --parent <session-uri>")
     return args
@@ -3931,6 +5056,13 @@ def main(argv: list[str] | None = None) -> int:
                 issue=args.issue,
                 gh_user=args.gh_user,
                 only_to=tuple(args.only_to or ()),
+                reply_role=args.reply_role,
+                manifest=args.manifest,
+                heartbeat_config=args.heartbeat_config,
+                heartbeat_interval=args.heartbeat_interval,
+                heartbeat_timeout=args.heartbeat_timeout,
+                heartbeat_role=args.heartbeat_role,
+                heartbeat_alert_owner=args.heartbeat_alert_owner,
             )
         except (ImportError, OSError, ValueError) as exc:
             print(f"ERROR board_watch: cannot generate child prompts: {exc}", file=sys.stderr)
@@ -3997,6 +5129,14 @@ def main(argv: list[str] | None = None) -> int:
         ping_rate_limit=args.ping_rate_limit,
         ping_global_max=args.ping_global_max,
         timing_log=args.timing_log,
+        gh_user=args.gh_user,
+        heartbeat_manifest=args.manifest,
+        heartbeat_config=args.heartbeat_config,
+        heartbeat_state=args.heartbeat_state,
+        heartbeat_interval=args.heartbeat_interval,
+        heartbeat_timeout=args.heartbeat_timeout,
+        heartbeat_role=args.heartbeat_role,
+        heartbeat_alert_owner=args.heartbeat_alert_owner,
     )
 
 

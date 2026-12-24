@@ -31,7 +31,7 @@ class SyncCommonTests(unittest.TestCase):
             json.dumps(
                 {
                     "schema_version": 2,
-                    "upstream_repo": "johnshew/agent-standards",
+                    "upstream_repo": "owner/agent-standards",
                     "synced_sha": synced_sha,
                     "files": {
                         "common/core-principles.md": {
@@ -224,6 +224,26 @@ class SyncCommonTests(unittest.TestCase):
             "sha256": normalized_sha256(rh_file.read_bytes()),
         }
         manifest.write_text(json.dumps(data), encoding="utf-8")
+        code_mid, msgs_mid = check_sync(manifest, repo_root=root, check_remote=False)
+        self.assertEqual(code_mid, 1)
+        self.assertTrue(
+            any("heartbeat.py" in m and "MISSING" in m for m in msgs_mid),
+            f"Expected missing heartbeat.py companion error, got: {msgs_mid}",
+        )
+
+        hb_file = tools_dir / "heartbeat.py"
+        hb_file.write_bytes(b"# heartbeat\n")
+        sc_file = tools_dir / "sync_common.py"
+        sc_file.write_bytes(b"# sync_common\n")
+        data["files"]["tools/heartbeat.py"] = {
+            "local_path": ".agents/tools/heartbeat.py",
+            "sha256": normalized_sha256(hb_file.read_bytes()),
+        }
+        data["files"]["tools/sync_common.py"] = {
+            "local_path": ".agents/tools/sync_common.py",
+            "sha256": normalized_sha256(sc_file.read_bytes()),
+        }
+        manifest.write_text(json.dumps(data), encoding="utf-8")
         code2, msgs2 = check_sync(manifest, repo_root=root, check_remote=False)
         self.assertEqual(code2, 0)
         self.assertEqual(msgs2, [])
@@ -333,7 +353,7 @@ class AuditAgentsMdTests(unittest.TestCase):
             json.dumps(
                 {
                     "schema_version": 2,
-                    "upstream_repo": "johnshew/agent-standards",
+                    "upstream_repo": "owner/agent-standards",
                     "synced_sha": "1111222233334444",
                     "files": {
                         "common/core-principles.md": {

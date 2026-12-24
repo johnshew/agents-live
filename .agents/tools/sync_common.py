@@ -16,9 +16,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
@@ -33,7 +35,12 @@ HARNESS_RUNBOOK_FILES: tuple[str, ...] = (
 )
 FILE_COMPANION_FILES: dict[str, tuple[str, ...]] = {
     "common/core-principles.md": ("common/messaging.md",),
-    "tools/board_watch.py": ("tools/delegation_models.py", "tools/run_hidden.py"),
+    "tools/board_watch.py": (
+        "tools/delegation_models.py",
+        "tools/run_hidden.py",
+        "tools/heartbeat.py",
+    ),
+    "tools/heartbeat.py": ("tools/sync_common.py",),
     "tools/delegation_models.py": ("common/delegation-models.json",),
     "tools/rotate_claude.py": ("tools/rotation_bootstrap_claude.txt",),
 }
@@ -153,14 +160,93 @@ def sync_knowledge(root: Path, manifest_path: Path, manifest: dict, upstream: Pa
     return sha
 
 
-def fetch_upstream_head(repo: str, branch: str = "main") -> str:
+@dataclass(frozen=True)
+class SyncCheckResult:
+    """Structured result separating local drift from remote upstream lookup."""
+
+    local_messages: tuple[str, ...] = ()
+    local_drift_hash: str = ""
+    remote_messages: tuple[str, ...] = ()
+    upstream_sha: str | None = None
+    remote_error: str | None = None
+    manifest_error: str | None = None
+
+
+def _resolve_gh_user_env(gh_user: str) -> dict[str, str]:
+    """Build a per-subprocess env with GH_TOKEN bound to ``gh_user`` on github.com."""
+    base_env = os.environ.copy()
+    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+        base_env.pop(key, None)
+
+    # Prefer Copilot account-scoped env var when present for this exact github.com user.
+    copilot_key = f"COPILOT_GH_ACCOUNT_github_2E_com_{gh_user}"
+    token = os.environ.get(copilot_key, "").strip()
+
+    if not token:
+        proc = subprocess.run(
+            ["gh", "auth", "token", "--hostname", "github.com", "--user", gh_user],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            token = proc.stdout.strip()
+        elif (
+            proc.returncode == 1
+            and not proc.stdout.strip()
+            and proc.stderr.strip() == f"no oauth token found for github.com account {gh_user}"
+        ):
+            token = (
+                os.environ.get("GH_TOKEN", "").strip()
+                or os.environ.get("GITHUB_TOKEN", "").strip()
+            )
+            if not token:
+                raise RuntimeError(
+                    f"no GitHub token available for account {gh_user}"
+                )
+        else:
+            raise RuntimeError(f"gh auth token lookup failed for account {gh_user}")
+
+    bound_env = dict(base_env)
+    bound_env["GH_HOST"] = "github.com"
+    bound_env["GH_TOKEN"] = token
+    bound_env["GITHUB_TOKEN"] = token
+    return bound_env
+
+
+DEFAULT_REMOTE_TIMEOUT_SECONDS = 8.0
+
+
+def fetch_upstream_head(
+    repo: str,
+    branch: str = "main",
+    *,
+    gh_user: str | None = None,
+    timeout: float = DEFAULT_REMOTE_TIMEOUT_SECONDS,
+) -> str:
     """Return the latest commit SHA on `repo`'s branch using `gh api`."""
-    proc = subprocess.run(
-        ["gh", "api", f"repos/{repo}/commits/{branch}", "--jq", ".sha"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    effective_timeout = max(0.5, float(timeout))
+    run_kwargs: dict[str, object] = {
+        "capture_output": True,
+        "text": True,
+        "check": False,
+        "timeout": effective_timeout,
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    }
+    if gh_user:
+        run_kwargs["env"] = _resolve_gh_user_env(gh_user)
+    try:
+        proc = subprocess.run(
+            ["gh", "api", f"repos/{repo}/commits/{branch}", "--jq", ".sha"],
+            **run_kwargs,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"gh api timed out after {effective_timeout:g}s") from exc
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"gh api failed ({proc.returncode})")
     sha = proc.stdout.strip()
@@ -220,6 +306,94 @@ def check_local_hashes(repo_root: Path, manifest: dict) -> list[str]:
     return drifted
 
 
+def check_sync_detailed(
+    manifest_path: Path,
+    *,
+    repo_root: Path | None = None,
+    branch: str = "main",
+    check_remote: bool = True,
+    fetch_sha: Callable[[str, str], str] | None = None,
+    include_knowledge: bool = False,
+    gh_user: str | None = None,
+    remote_timeout: float = DEFAULT_REMOTE_TIMEOUT_SECONDS,
+) -> SyncCheckResult:
+    """Check local drift and remote upstream independently.
+
+    Remote GitHub lookup failures populate ``remote_error`` without discarding
+    ``local_messages`` or falsely clearing remote state.
+    """
+    resolved_manifest = manifest_path.resolve()
+    if not resolved_manifest.exists():
+        return SyncCheckResult(manifest_error=f"Manifest not found: {manifest_path}")
+
+    root = repo_root.resolve() if repo_root is not None else resolved_manifest.parent.parent.parent
+    local_messages: list[str] = []
+
+    try:
+        manifest = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+        include_knowledge = include_knowledge or manifest.get("include_knowledge") is True
+        local_messages.extend(check_local_hashes(root, manifest))
+        if include_knowledge:
+            local_messages.extend(check_knowledge(root, manifest))
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+        return SyncCheckResult(manifest_error=f"Cannot check manifest or vendored files: {exc}")
+
+    sorted_local = tuple(sorted(local_messages))
+    local_drift_hash = (
+        hashlib.sha256("\n".join(sorted_local).encode("utf-8")).hexdigest()[:16]
+        if sorted_local
+        else ""
+    )
+
+    remote_messages: list[str] = []
+    upstream_sha: str | None = None
+    remote_error: str | None = None
+    if check_remote:
+        upstream_repo = manifest.get("upstream_repo")
+        synced_sha = manifest.get("synced_sha")
+        if not upstream_repo:
+            return SyncCheckResult(
+                local_messages=sorted_local,
+                local_drift_hash=local_drift_hash,
+                manifest_error="Manifest missing upstream_repo.",
+            )
+        try:
+            if fetch_sha is not None:
+                remote_sha = fetch_sha(upstream_repo, branch)
+            else:
+                remote_sha = fetch_upstream_head(
+                    upstream_repo,
+                    branch,
+                    gh_user=gh_user,
+                    timeout=remote_timeout,
+                )
+            upstream_sha = remote_sha
+        except Exception as exc:  # noqa: BLE001
+            remote_error = f"Failed to query {upstream_repo}: {exc}"
+        else:
+            if synced_sha != remote_sha:
+                short_local = (synced_sha or "none")[:8]
+                short_remote = remote_sha[:8]
+                remote_messages.append(
+                    f"UPSTREAM_AHEAD {upstream_repo}@{branch}: "
+                    f"local={short_local} remote={short_remote}"
+                )
+            if include_knowledge and manifest.get("knowledge_synced_sha") != remote_sha:
+                short_local = (manifest.get("knowledge_synced_sha") or "none")[:8]
+                remote_messages.append(
+                    f"KNOWLEDGE_UPSTREAM_AHEAD {upstream_repo}@{branch}: "
+                    f"local={short_local} remote={remote_sha[:8]}"
+                )
+
+    return SyncCheckResult(
+        local_messages=sorted_local,
+        local_drift_hash=local_drift_hash,
+        remote_messages=tuple(remote_messages),
+        upstream_sha=upstream_sha,
+        remote_error=remote_error,
+    )
+
+
 def check_sync(
     manifest_path: Path,
     *,
@@ -228,47 +402,23 @@ def check_sync(
     check_remote: bool = True,
     fetch_sha: Callable[[str, str], str] | None = None,
     include_knowledge: bool = False,
+    gh_user: str | None = None,
 ) -> tuple[int, list[str]]:
     """Return (exit_code, messages)."""
-    if not manifest_path.exists():
-        return 2, [f"Manifest not found: {manifest_path}"]
-
-    root = repo_root or manifest_path.parent.parent.parent
-    messages: list[str] = []
-
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        include_knowledge = include_knowledge or manifest.get("include_knowledge") is True
-        messages.extend(check_local_hashes(root, manifest))
-        if include_knowledge:
-            messages.extend(check_knowledge(root, manifest))
-    except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
-        return 2, [f"Cannot check manifest or vendored files: {exc}"]
-
-    if check_remote:
-        upstream_repo = manifest.get("upstream_repo")
-        synced_sha = manifest.get("synced_sha")
-        if not upstream_repo:
-            return 2, ["Manifest missing upstream_repo."]
-        fetcher = fetch_sha or fetch_upstream_head
-        try:
-            remote_sha = fetcher(upstream_repo, branch)
-        except Exception as exc:  # noqa: BLE001
-            return 2, [f"Failed to query {upstream_repo}: {exc}"]
-        if synced_sha != remote_sha:
-            short_local = (synced_sha or "none")[:8]
-            short_remote = remote_sha[:8]
-            messages.append(
-                f"UPSTREAM_AHEAD {upstream_repo}@{branch}: "
-                f"local={short_local} remote={short_remote}"
-            )
-        if include_knowledge and manifest.get("knowledge_synced_sha") != remote_sha:
-            short_local = (manifest.get("knowledge_synced_sha") or "none")[:8]
-            messages.append(
-                f"KNOWLEDGE_UPSTREAM_AHEAD {upstream_repo}@{branch}: "
-                f"local={short_local} remote={remote_sha[:8]}"
-            )
-
+    result = check_sync_detailed(
+        manifest_path,
+        repo_root=repo_root,
+        branch=branch,
+        check_remote=check_remote,
+        fetch_sha=fetch_sha,
+        include_knowledge=include_knowledge,
+        gh_user=gh_user,
+    )
+    if result.manifest_error is not None:
+        return 2, [result.manifest_error]
+    if result.remote_error is not None:
+        return 2, [result.remote_error]
+    messages = list(result.local_messages) + list(result.remote_messages)
     return (1 if messages else 0), messages
 
 
@@ -620,6 +770,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Only verify local file hashes; skip GitHub API check.",
     )
     parser.add_argument(
+        "--gh-user",
+        type=str,
+        default=None,
+        help="GitHub.com username to bind GH_TOKEN per subprocess (without running gh auth switch).",
+    )
+    parser.add_argument(
         "--audit",
         action="store_true",
         help=(
@@ -654,7 +810,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         manifest_path = args.manifest
 
-    resolved_root = args.repo_root or manifest_path.parent.parent.parent
+    resolved_root = args.repo_root.resolve() if args.repo_root is not None else manifest_path.resolve().parent.parent.parent
     exit_code = 0
 
     run_sync = not args.audit_only
@@ -688,6 +844,7 @@ def main(argv: list[str] | None = None) -> int:
             branch=args.branch,
             check_remote=not args.local_only,
             include_knowledge=args.include_knowledge,
+            gh_user=args.gh_user,
         )
         stream = sys.stderr if sync_code == 2 else sys.stdout
         for line in sync_messages:

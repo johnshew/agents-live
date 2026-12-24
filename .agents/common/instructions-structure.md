@@ -36,7 +36,7 @@ across machines, operating systems, and agent harnesses, not tied to one environ
 
 | Tier | Location | Loaded | Owns |
 | --- | --- | --- | --- |
-| **Tier 1 — Common rules** | `.agents/common/` | Wave 1 core always (via `AGENTS.md` Start Here); other synced common files on demand | Cross-repo standards synced from `johnshew/agent-standards` |
+| **Tier 1 — Common rules** | `.agents/common/` | Wave 1 core always (via `AGENTS.md` Start Here); other synced common files on demand | Cross-repo standards synced from `<owner>/agent-standards` |
 | **Tier 2 — Project rules** | `AGENTS.md` | Always (~100–150 lines max) | Repo-local invariants and routing table to Tier 3 |
 | **Tier 3 — Optional runbooks & role guides** | `.agents/*.md`, `.agents/runbooks/`, or `docs/runbooks/` | On demand (only when triggered by task) | Repo-specific role/operating guides, task procedures, checklists, and playbooks |
 
@@ -51,7 +51,7 @@ across machines, operating systems, and agent harnesses, not tied to one environ
   relevant (aligning with `common/README.md`).
 - **Never fork locally.** If a common rule needs clarification or a new
   cross-repo lesson emerges, propose the improvement upstream via a PR to
-  `johnshew/agent-standards` and pull it back with `sync_common.py`.
+  `<owner>/agent-standards` and pull it back with `sync_common.py`.
 
 ### Tier 2 — Project rules (`AGENTS.md`)
 
@@ -94,7 +94,7 @@ Whenever adding or updating instructions, classify each item first instead of
 appending prose to `AGENTS.md`:
 
 1. **Applies across repositories?** Put it in **Tier 1** via an upstream PR to
-   `johnshew/agent-standards`, then sync.
+   `<owner>/agent-standards`, then sync.
 2. **Always-needed repo-local goal, principle, or invariant?** Put a concise rule or routing row
    in **Tier 2** (`AGENTS.md`), keeping it within the ~100–150 line budget.
 3. **Only needed for a specific role, workflow, or event?** Put it in **Tier 3**

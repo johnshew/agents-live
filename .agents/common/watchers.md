@@ -108,8 +108,9 @@ children or lightweight background monitors across fleet repositories.
 | Mode | Code | Meaning | Output |
 | --- | --- | --- | --- |
 | Watch | 0 | Window ended quietly, or duplicate contention without a live different-session owner | none |
-| Watch | 1 | New or edited external post | one `BOARD` or `EDIT` header line each, followed by the sanitized body inside `<<<BEGIN UNTRUSTED BOARD COMMENT id=... source=bus|poll latency_ms=... ...>>>` delimiters when multi-line or truncated |
+| Watch | 1 | New or edited external post (plus any ready `HEALTH` lines if simultaneous) | one `BOARD` or `EDIT` header line each, followed by the sanitized body inside `<<<BEGIN UNTRUSTED BOARD COMMENT id=... source=bus|poll latency_ms=... ...>>>` delimiters when multi-line or truncated |
 | Watch | 2 | Lookup failure (`--once` or three consecutive failures), unreadable checkpoint, lock or owner-record error (including unreadable ownership), or live different-session owner | one `ERROR` line |
+| Watch | 3 | Deduplicated health/drift alert (opt-in `--manifest` or `--heartbeat-config`, no board post) | one or more scrubbed `HEALTH <check_key> <status> <detail>` lines |
 | `--check-liveness` | 0 | Fresh tick and no recorded dead or mismatched owner | none |
 | `--check-liveness` | 1 | Tick stale, state missing/unreadable, ownership unreadable, dead PID or session mismatch | one `STALE` line naming the reason |
 
@@ -215,6 +216,52 @@ delivery filtering:
 - **No-reply semantics:** A stopped watcher cannot self-report; callers report
   `no_reply_by_deadline` via `format_ping_no_reply(...)` instead of claiming
   `"agent offline"`.
+- **Stale bus spool auto-recycle:** `--bus-spool-daemon` records a normalized
+  `script_hash` of `board_watch.py` in `<state>.bus-spool.status.json`. On
+  restart, if `board_watch.py` changed, `ensure_bus_spool_daemon` terminates
+  only the exact PID bound to that `--state` path and spawns a fresh daemon
+  without touching sibling coordinators' daemons.
+
+### Unified non-blocking heartbeat (`--manifest` / `--heartbeat-config`)
+
+Pass `--manifest <abs-path>` (and optionally `--heartbeat-interval 900`,
+`--heartbeat-config <path>`, `--heartbeat-timeout 20`,
+`--heartbeat-role <role>`, `--heartbeat-alert-owner <role>`) to run
+`tools/heartbeat.py` from the same `tools/board_watch.py` CLI on persisted
+deadlines (`last_heartbeat_utc`):
+
+- **Non-blocking & <1s board latency:** `board_watch.py` spawns
+  `tools/heartbeat.py` as an async child subprocess (wrapped with
+  `tools/run_hidden.py` on Windows for zero terminal popups) with a hard
+  wall-clock timeout (`--heartbeat-timeout`, default `20`s). Board and Plane 1
+  bus wakes never wait on an in-flight heartbeat; if a board wake and a
+  completed health alert coincide, both `BOARD`/`EDIT` and `HEALTH` lines are
+  emitted together (exit `1`) without dropping either.
+- **Tier 1 read-only / alert-only:** Never auto-pulls, auto-commits, or
+  kills/restarts sibling processes. Scrubs local paths, host names, emails,
+  secrets, and raw stderr from every `HEALTH` line.
+- **Zero-noise fingerprint dedup:** Persists
+  `(check_key, status, upstream_sha, local_drift_hash)` after output flushes,
+  with timed repeats disabled (`--repeat-interval 0`). Emits once per
+  state/SHA/drift change, once on confirmed recovery (`RECOVERED`), and stays
+  silent when nominal.
+- **Offline resilience & per-subprocess auth:** Evaluates local drift
+  (`MODIFIED`/`MISSING`/`MISPLACED`) independently of remote GitHub API
+  failures. Remote lookup failures never clear prior remote drift state and
+  tolerate transient network blips without repeat spam. Binds the board account's
+  `GH_TOKEN` per subprocess without running `gh auth switch`.
+- **Shared checkouts:** Each role keeps its own `--state` cursor/lock while
+  `sync_common` uses one checkout-level lease with a designated
+  `--heartbeat-alert-owner`. When `--heartbeat-alert-owner` is set, pass an
+  explicit role via `--heartbeat-role <role>` (or `--reply-role` /
+  `--only-to`) — e.g. `--heartbeat-role cos --heartbeat-alert-owner cos` for
+  `cos` and `--heartbeat-role coach --heartbeat-alert-owner cos` for `coach` —
+  so roles sharing a checkout never collide as owners. Repo files resolve
+  relative to `--manifest` root, not `cwd`.
+- **Separate external watchdog & no auto-restart on reboot:** Keep
+  `--check-liveness` / `heartbeat.py --watchdog` as a separate external check.
+  **Nothing auto-restarts after a machine reboot**; re-arm watchers on
+  coordinator startup.
 
 ### Unreadable checkpoint recovery
 
@@ -291,7 +338,7 @@ queue is `%LOCALAPPDATA%\agent-supervisor\wake-queue` on Windows, or
 The helper atomically publishes `<unique-id>.json` with only `id`, `provider`,
 `sessionUri`, `workspaceRoot`, `kind: "restart-health-check"`, and UTC
 `createdAt`, following the
-extension request/receipt contract in `extensions/agent-standards-vscode/README.md` in `johnshew/agent-standards`.
+extension request/receipt contract in `extensions/agent-standards-vscode/README.md` in `<owner>/agent-standards`.
 Requests expire after 15 minutes; the extension must be running to consume them.
 While VS Code is closed, requests remain queued on disk, including expired
 ones, until the extension runs and consumes or rejects them. The helper does
@@ -357,7 +404,7 @@ Use the extension's actual queue path, including any XDG/setting override:
 `@reboot` is cron startup, not desktop logon; the periodic tick covers later
 logon/resume. macOS must grant cron access to the chosen files. Cron does not
 wake a sleeping host or restore VS Code. Nominal ticks leave the log empty.
-Where `agents-live` is installed, optionally register this **same one-shot
+Where a local agent-process supervisor is installed, optionally register this **same one-shot
 command** as a scheduled entry for status/log visibility, using that install's
 definition format. Do not also register the OS schedule: choose one owner.
 

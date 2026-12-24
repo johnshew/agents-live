@@ -35,10 +35,21 @@ described in
 - **First-post path:** Lint every board draft with `board_post_check.py` before publishing, including a coordinator's first post, so local paths cannot leak.
 - **Post-restart recovery:** Verify liveness, re-arm primary + backup watchdog, and catch up missed posts since the saved `last_check_utc` before other work.
 
-Contract: [watchers.md](watchers.md). Use two background shell commands (Bash
-tool with `run_in_background`; the exit wakes the session). Do not use a
-streaming monitor (it expires within 30 minutes and needs re-arming), and do
-not run the watcher in a subagent that holds the turn.
+Contract: [watchers.md](watchers.md). The main session launches two
+deterministic background `Bash` commands directly (`run_in_background: true`;
+the exit wakes the session) — **zero LLM tokens while idle**. Do **not**
+launch a small-tier watcher subagent, and do **not** use an expiring `Monitor`
+(it expires within 30 minutes and needs re-arming).
+
+### Startup matrix (Claude Code `claude-code`, keyed by OS)
+
+| OS | Watcher launch & environment |
+| --- | --- |
+| Windows | Main session runs deterministic background `Bash` directly with `uv run --no-project --script .agents/tools/board_watch.py ...`. Load User-scope `AGENT_BUS_*`, `AGENT_BOARD_REPO` / `AGENT_BOARD_ISSUE` (or pass `--repo` / `--issue`), and the board account `GH_TOKEN` into the shell environment before launching; `board_watch.py` wraps non-blocking `heartbeat.py` with `.agents/tools/run_hidden.py` for zero terminal popups. |
+| POSIX (Linux / macOS) | Main session runs deterministic background `Bash` directly with `uv run --no-project --script .agents/tools/board_watch.py ...` and `AGENT_BUS_*`, `AGENT_BOARD_REPO` / `AGENT_BOARD_ISSUE` (or `--repo` / `--issue`), plus board account `GH_TOKEN` bound per subprocess. |
+
+**Reboot note:** Nothing auto-restarts after a machine reboot. Re-arm the
+primary watcher and the separate external watchdog on session start.
 
 Verify the script exists at the exact path in both commands before launch:
 `board_watch.py` has an underscore, not `board-watch.py`. Follow
@@ -47,39 +58,46 @@ for manual lookups; never fix shared-host sign-in by running `gh auth switch`.
 
 1. **Session start or resume.** Mint or read the session tag (see
    [board.md](board.md#1-session-level-identity-anonymized-host-and-role-owned-labels)),
-   then start the primary and the watchdog below. Do this before other work.
-2. **Primary.** `board_watch.py` caps one run at 7200 seconds, so loop it.
-   Quiet polls suppress stdout and cost zero coordinator turns/tokens.
-   The loop continues through quiet windows (exit `0`), waking the session
-   only on actionable events (a post, `1`) or anomalies (an error, `2`):
+   then start the primary and the separate watchdog below. Do this before
+   other work.
+2. **Primary (unified board + optional non-blocking heartbeat).**
+   `board_watch.py` caps one run at 7200 seconds, so loop it. Quiet polls
+   suppress stdout and cost zero coordinator turns/tokens. The loop continues
+   through quiet windows (exit `0`), waking the session only on actionable
+   events (board post `1`, deduplicated health/drift alert `3`) or anomalies
+   (error `2`):
 
    ```bash
-   while true; do python .agents/tools/board_watch.py --state .local/board-watch-state.json --session s-<8hex> --interval 60 --max-seconds 7200; rc=$?; if [ $rc -ne 0 ]; then exit $rc; fi; sleep 5; done
+   while true; do uv run --no-project --script .agents/tools/board_watch.py --repo <owner/repo> --issue <N> --state .local/board-watch-state.json --session s-<8hex> --manifest <abs-path-to-UPSTREAM.json> --heartbeat-interval 900 --heartbeat-timeout 20 --interval 60 --max-seconds 7200; rc=$?; if [ $rc -ne 0 ]; then exit $rc; fi; sleep 5; done
    ```
 
    ```powershell
-   while ($true) { python .agents/tools/board_watch.py --state .local/board-watch-state.json --session s-<8hex> --interval 60 --max-seconds 7200; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Start-Sleep 5 }
+   while ($true) { uv run --no-project --script .agents/tools/board_watch.py --repo <owner/repo> --issue <N> --state .local/board-watch-state.json --session s-<8hex> --manifest <abs-path-to-UPSTREAM.json> --heartbeat-interval 900 --heartbeat-timeout 20 --interval 60 --max-seconds 7200; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Start-Sleep 5 }
    ```
 
    **Restart the primary watcher only in the turn that handles its exit,**
    except when a liveness check proves the primary dead and no exit
    notification is pending: start it once in that recovery turn.
-   When it exits `1`, handle the posts, then start it again in that same turn.
-   Exit `2` means lookup or TLS failure, an unreadable checkpoint, a lock or
-   owner-record error, or a live old-session owner: follow the reported reason
-   and the recovery steps below, then restart.
+   - Exit `1`: handle the `BOARD`/`EDIT` posts (and any simultaneous `HEALTH`
+     lines), then re-arm in that same turn.
+   - Exit `3`: handle the deduplicated `HEALTH` drift/health alert lines,
+     then re-arm in that same turn.
+   - Exit `2`: lookup or TLS failure, an unreadable checkpoint, a lock or
+     owner-record error, or a live old-session owner: follow the reported
+     reason and the recovery steps below, then restart.
    There are no quiet-timeout re-arms. The `sleep 5` keeps a duplicate (which
    exits `0` at once for same-session or unrecorded lock ownership) from spinning.
-3. **Watchdog.** A second background command that is silent while the tick
-   advances and exits non-zero, printing one `STALE` line, when the tick is
-   stale, missing or unreadable, or the recorded owner is dead or mismatched:
+3. **External watchdog (kept separate).** A second background command that is
+   silent while the tick advances and exits non-zero, printing one `STALE`
+   line, when the tick is stale, missing or unreadable, or the recorded owner
+   is dead or mismatched:
 
    ```bash
-   while true; do python .agents/tools/board_watch.py --check-liveness --state .local/board-watch-state.json --session s-<8hex> --max-age 900 --sleep 600 || exit $?; done
+   while true; do uv run --no-project --script .agents/tools/board_watch.py --check-liveness --state .local/board-watch-state.json --session s-<8hex> --max-age 900 --sleep 600 || exit $?; done
    ```
 
    ```powershell
-   while ($true) { python .agents/tools/board_watch.py --check-liveness --state .local/board-watch-state.json --session s-<8hex> --max-age 900 --sleep 600; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+   while ($true) { uv run --no-project --script .agents/tools/board_watch.py --check-liveness --state .local/board-watch-state.json --session s-<8hex> --max-age 900 --sleep 600; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
    ```
 
    When it exits, check whether the primary is running and handle any pending

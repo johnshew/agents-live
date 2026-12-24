@@ -725,14 +725,14 @@ class BoardWatchTests(unittest.TestCase):
                     status=200,
                     etag='"e1"',
                     comments=[
-                        {"id": 10, "created_at": "2026-12-05T13:00:00Z", "body": "[knav @ copilot] old"},
+                        {"id": 10, "created_at": "2026-12-05T13:00:00Z", "body": "[worker @ copilot] old"},
                         {"id": 11, "created_at": "2026-12-05T13:10:00Z", "body": "[wc @ copilot] newest"},
                     ],
                 )
 
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=state_path,
                 ignore_prefixes=bw.DEFAULT_IGNORE_PREFIXES,
                 interval=60,
@@ -765,8 +765,8 @@ class BoardWatchTests(unittest.TestCase):
                 return bw.FetchResult(status=304, etag='"e1"', comments=[])
 
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=state_path,
                 ignore_prefixes=bw.DEFAULT_IGNORE_PREFIXES,
                 interval=60,
@@ -805,8 +805,8 @@ class BoardWatchTests(unittest.TestCase):
                 )
 
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=state_path,
                 ignore_prefixes=bw.build_ignore_prefixes(None, ["cos-coord"]),
                 interval=60,
@@ -841,14 +841,14 @@ class BoardWatchTests(unittest.TestCase):
                         {
                             "id": 13,
                             "created_at": "2026-12-05T13:14:00Z",
-                            "body": "[knav-coord @ copilot] ANSWER cos-4 from C:\\secret\\path\nbody line",
+                            "body": "[app-coord @ copilot] ANSWER cos-4 from C:\\secret\\path\nbody line",
                         }
                     ],
                 )
 
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=state_path,
                 ignore_prefixes=bw.DEFAULT_IGNORE_PREFIXES,
                 interval=60,
@@ -882,8 +882,8 @@ class BoardWatchTests(unittest.TestCase):
 
             with bw.exclusive_file_lock(lock_path):
                 rc = bw.run_watcher(
-                    repo="johnshew/life",
-                    issue=426,
+                    repo="owner/repo",
+                    issue=1,
                     state_path=state_path,
                     ignore_prefixes=bw.DEFAULT_IGNORE_PREFIXES,
                     interval=60,
@@ -918,8 +918,8 @@ class BoardWatchTests(unittest.TestCase):
                 raise RuntimeError("GitHub HTTP 502")
 
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=state_path,
                 ignore_prefixes=bw.DEFAULT_IGNORE_PREFIXES,
                 interval=15,
@@ -933,20 +933,20 @@ class BoardWatchTests(unittest.TestCase):
                 out=out,
             )
             self.assertEqual(rc, 2)
-            self.assertIn("ERROR board_watch johnshew/life#426: GitHub HTTP 502", out.getvalue())
+            self.assertIn("ERROR board_watch owner/repo#1: GitHub HTTP 502", out.getvalue())
             saved = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["last_comment_id"], 13)
 
-    def test_default_issue_is_426(self) -> None:
-        self.assertEqual(bw.DEFAULT_ISSUE, 426)
-        self.assertEqual(bw.parse_args([]).issue, 426)
+    def test_default_repo_and_issue_are_not_hardcoded(self) -> None:
+        self.assertEqual(bw.parse_args(["--repo", "owner/repo", "--issue", "1"]).issue, 1)
+        self.assertEqual(bw.parse_args(["--repo", "owner/repo", "--issue", "1"]).repo, "owner/repo")
 
 
 def _poll(state_path: Path, comments: list[dict], *, etag: str = '"e"', **kw) -> tuple[int, str]:
     out = io.StringIO()
     rc = bw.run_watcher(
-        repo="johnshew/life",
-        issue=426,
+        repo="owner/repo",
+        issue=1,
         state_path=state_path,
         ignore_prefixes=kw.pop("ignore_prefixes", bw.DEFAULT_IGNORE_PREFIXES),
         interval=60,
@@ -971,7 +971,7 @@ class EditAndFilterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "private-state.json"
             contents = b'{"last_comment_id": 10, "since": "2026-12-05T12:00:00Z"}'
-            for comments in ([], [_c(11, "[knav @ copilot] STATUS: new")]):
+            for comments in ([], [_c(11, "[worker @ copilot] STATUS: new")]):
                 with self.subTest(comments=comments):
                     path.write_bytes(contents)
                     err = io.StringIO()
@@ -985,7 +985,7 @@ class EditAndFilterTests(unittest.TestCase):
                         rc, out = _poll(path, comments)
                     self.assertEqual(rc, 2)
                     self.assertEqual(
-                        out.splitlines()[-1], "ERROR board_watch johnshew/life#426: OSError",
+                        out.splitlines()[-1], "ERROR board_watch owner/repo#1: OSError",
                     )
                     self.assertNotIn(str(path), out)
                     self.assertNotIn("private-marker", out)
@@ -1186,10 +1186,10 @@ class EditAndFilterTests(unittest.TestCase):
             self.assertIn("BOARD 13 ", out)
 
     def test_only_to_routes_on_headers_longer_than_the_display_limit(self) -> None:
-        refs = ", ".join(f"knav-graph-{n}" for n in range(40, 60))
+        refs = ", ".join(f"app-graph-{n}" for n in range(40, 60))
         header = (
-            "[knav-coord @ copilot | host-1db83383 | s-eb3c4738] STATUS knav-coord-102 "
-            f"(TO: knav-graph@host-1db83383; CC: life, cos; RE: {refs}): built"
+            "[app-coord @ copilot | host-11111111 | s-eb3c4738] STATUS app-coord-102 "
+            f"(TO: app-graph@host-11111111; CC: hub, cos; RE: {refs}): built"
         )
         self.assertGreater(header.index("):"), 200)
         with tempfile.TemporaryDirectory() as tmp:
@@ -1199,7 +1199,7 @@ class EditAndFilterTests(unittest.TestCase):
             rc, out = _poll(sp, [_c(13, header)], only_to=("wc",))
             self.assertEqual((rc, out), (0, ""))
             bw.save_state(sp, dict(seeded))
-            rc, out = _poll(sp, [_c(13, header)], only_to=("knav-graph",))
+            rc, out = _poll(sp, [_c(13, header)], only_to=("app-graph",))
             self.assertEqual(rc, 1)
             lines = out.splitlines()
             self.assertEqual(len(lines[0].split(" ", 3)[3]), 200)
@@ -1225,23 +1225,23 @@ class EditAndFilterTests(unittest.TestCase):
         names = ("wc",)
         self.assertTrue(f("[a @ b] POST (TO: ALL) x", names))
         self.assertTrue(f("[a @ b] POST (TO: `WC`) x", names))
-        self.assertTrue(f("[a @ b] POST (TO: knav and wc) x", names))
-        self.assertTrue(f("[a @ b] POST (TO: knav; wc) x", names))
-        self.assertFalse(f("[a @ b] ASK (TO: knav) x", names))
+        self.assertTrue(f("[a @ b] POST (TO: worker and wc) x", names))
+        self.assertTrue(f("[a @ b] POST (TO: worker; wc) x", names))
+        self.assertFalse(f("[a @ b] ASK (TO: worker) x", names))
         self.assertTrue(f("[a @ b] no addressee here", names))
-        self.assertFalse(f("[a @ b] POST (TO: knav) x", names))
-        self.assertFalse(f("[a @ b] POST (TO: knav, cos/life) x", names))
-        self.assertTrue(f("[a @ b] POST (TO: knav) x", ()))
+        self.assertFalse(f("[a @ b] POST (TO: worker) x", names))
+        self.assertFalse(f("[a @ b] POST (TO: worker, cos/hub) x", names))
+        self.assertTrue(f("[a @ b] POST (TO: worker) x", ()))
         self.assertTrue(f("[a @ b] ASK (TO: unknown-role) x", ()))
 
     def test_only_to_ask_routing(self) -> None:
-        target = "johnshew-notes@host-bce24f2e"
+        target = "notes-coord@host-22222222"
         for routing, wakes in (
-            (" (TO: life@host-bce24f2e)", False),
+            (" (TO: hub@host-22222222)", False),
             (f" (TO: {target})", True),
-            (f" (TO: life@host-bce24f2e; CC: {target})", True),
-            (f" (TO: life@host-bce24f2e; FYI: {target})", True),
-            (" (TO: johnshew-notes@host-other)", False),
+            (f" (TO: hub@host-22222222; CC: {target})", True),
+            (f" (TO: hub@host-22222222; FYI: {target})", True),
+            (" (TO: notes-coord@host-other)", False),
             (" (TO: ALL)", True),
             ("", True),
         ):
@@ -1266,42 +1266,42 @@ class EditAndFilterTests(unittest.TestCase):
     def test_only_to_host_qualified_and_cc_fyi(self) -> None:
         f = bw.passes_addressee_filter
         # Bare --only-to matches both bare and host-qualified addressees.
-        self.assertTrue(f("[a @ b] STATUS a-1 (TO: knav-coord): x", ("knav-coord",)))
-        self.assertTrue(f("[a @ b] STATUS a-1 (TO: knav-coord@host-8bd8d5c6): x", ("knav-coord",)))
-        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; CC: knav-coord): x", ("knav-coord",)))
-        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; CC: knav-coord@host-8bd8d5c6): x", ("knav-coord",)))
-        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; FYI: knav-coord): x", ("knav-coord",)))
-        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; FYI: knav-coord@host-8bd8d5c6): x", ("knav-coord",)))
-        self.assertFalse(f("[a @ b] STATUS a-1 (TO: cos@host-1db83383): x", ("knav-coord",)))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: app-coord): x", ("app-coord",)))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: app-coord@host-8bd8d5c6): x", ("app-coord",)))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; CC: app-coord): x", ("app-coord",)))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; CC: app-coord@host-8bd8d5c6): x", ("app-coord",)))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; FYI: app-coord): x", ("app-coord",)))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; FYI: app-coord@host-8bd8d5c6): x", ("app-coord",)))
+        self.assertFalse(f("[a @ b] STATUS a-1 (TO: cos@host-11111111): x", ("app-coord",)))
 
         # Host-qualified --only-to matches its own host and bare <role>, not other hosts.
-        hq = ("knav-coord@host-8bd8d5c6",)
-        self.assertTrue(f("[a @ b] STATUS a-1 (TO: knav-coord@host-8bd8d5c6): x", hq))
-        self.assertTrue(f("[a @ b] STATUS a-1 (TO: knav-coord@HOST-8BD8D5C6): x", hq))
-        self.assertTrue(f("[a @ b] STATUS a-1 (TO: knav-coord): x", hq))
+        hq = ("app-coord@host-8bd8d5c6",)
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: app-coord@host-8bd8d5c6): x", hq))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: app-coord@HOST-8BD8D5C6): x", hq))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: app-coord): x", hq))
         self.assertTrue(f("[a @ b] STATUS a-1 (TO: ALL): x", hq))
-        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; CC: knav-coord@host-8bd8d5c6): x", hq))
-        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; FYI: knav-coord@host-8bd8d5c6): x", hq))
-        self.assertFalse(f("[a @ b] STATUS a-1 (TO: knav-coord@host-1db83383): x", hq))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; CC: app-coord@host-8bd8d5c6): x", hq))
+        self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; FYI: app-coord@host-8bd8d5c6): x", hq))
+        self.assertFalse(f("[a @ b] STATUS a-1 (TO: app-coord@host-11111111): x", hq))
         self.assertFalse(f("[a @ b] STATUS a-1 (TO: cos@host-8bd8d5c6): x", hq))
 
     def test_only_to_role_matches_host_names_without_prefix_matches(self) -> None:
-        target = ("knav-coord",)
-        for address in ("knav-coord@host-1db83383", "KNAV-COORD@HOST-OTHER"):
+        target = ("app-coord",)
+        for address in ("app-coord@host-11111111", "APP-COORD@HOST-OTHER"):
             for routing in (f"TO: {address}", f"TO: cos; CC: {address}"):
                 with self.subTest(routing=routing):
                     self.assertTrue(
                         bw.passes_addressee_filter(f"[a @ b] STATUS a-1 ({routing}): x", target)
                     )
-        for address in ("knav-coord-other", "knav@host-1db83383"):
+        for address in ("app-coord-other", "worker@host-11111111"):
             with self.subTest(address=address):
                 self.assertFalse(
                     bw.passes_addressee_filter(f"[a @ b] STATUS a-1 (TO: {address}): x", target)
                 )
 
     def test_only_to_explicit_host_preserves_bare_role_and_all(self) -> None:
-        for target in ("knav-coord@host-1db83383", "knav-coord@host-other"):
-            for address in (target.upper(), "knav-coord", "ALL"):
+        for target in ("app-coord@host-11111111", "app-coord@host-other"):
+            for address in (target.upper(), "app-coord", "ALL"):
                 with self.subTest(target=target, address=address):
                     self.assertTrue(
                         bw.passes_addressee_filter(
@@ -1310,30 +1310,30 @@ class EditAndFilterTests(unittest.TestCase):
                     )
         self.assertFalse(
             bw.passes_addressee_filter(
-                "[a @ b] STATUS a-1 (TO: knav-coord@host-other): x",
-                ("knav-coord@host-1db83383",),
+                "[a @ b] STATUS a-1 (TO: app-coord@host-other): x",
+                ("app-coord@host-11111111",),
             )
         )
 
     def test_only_to_ignores_summary_lookalikes(self) -> None:
         f = bw.passes_addressee_filter
-        target = ("knav-coord",)
-        hq = ("knav-coord@host-8bd8d5c6",)
+        target = ("app-coord",)
+        hq = ("app-coord@host-8bd8d5c6",)
         # Summary text containing CC:/FYI:/TO: or parenthesized lookalikes after "): " must not match.
         self.assertFalse(
-            f("[a @ b] STATUS a-1 (TO: other): mentions CC: knav-coord or FYI: knav-coord", target)
+            f("[a @ b] STATUS a-1 (TO: other): mentions CC: app-coord or FYI: app-coord", target)
         )
         self.assertFalse(
-            f("[a @ b] STATUS a-1 (TO: other): summary (CC: knav-coord)", target)
+            f("[a @ b] STATUS a-1 (TO: other): summary (CC: app-coord)", target)
         )
         self.assertFalse(
-            f("[a @ b] STATUS a-1 (TO: other): summary (FYI: knav-coord@host-8bd8d5c6)", target)
+            f("[a @ b] STATUS a-1 (TO: other): summary (FYI: app-coord@host-8bd8d5c6)", target)
         )
         self.assertFalse(
-            f("[a @ b] STATUS a-1 (TO: other): summary (TO: knav-coord)", target)
+            f("[a @ b] STATUS a-1 (TO: other): summary (TO: app-coord)", target)
         )
         self.assertFalse(
-            f("[a @ b] STATUS a-1 (TO: other): summary (CC: knav-coord@host-8bd8d5c6)", hq)
+            f("[a @ b] STATUS a-1 (TO: other): summary (CC: app-coord@host-8bd8d5c6)", hq)
         )
         # Unaddressed header whose summary happens to mention "(TO: other)" still wakes.
         self.assertTrue(
@@ -1342,12 +1342,12 @@ class EditAndFilterTests(unittest.TestCase):
 
     def test_only_to_ignores_post_type_and_re_labels(self) -> None:
         f = bw.passes_addressee_filter
-        self.assertFalse(f("[a @ b] ASK a-1 (TO: other): please review", ("knav-coord",)))
+        self.assertFalse(f("[a @ b] ASK a-1 (TO: other): please review", ("app-coord",)))
         self.assertFalse(
-            f("[a @ b] STATUS a-1 (TO: other): answered ASK cos-75", ("knav-coord",))
+            f("[a @ b] STATUS a-1 (TO: other): answered ASK cos-75", ("app-coord",))
         )
         self.assertFalse(
-            f("[a @ b] INFO a-1 (TO: other): follow-up on ASK coach-100", ("knav-coord",))
+            f("[a @ b] INFO a-1 (TO: other): follow-up on ASK coach-100", ("app-coord",))
         )
         # RE: labels must not be treated as TO/CC/FYI recipients.
         self.assertFalse(
@@ -1358,8 +1358,8 @@ class EditAndFilterTests(unittest.TestCase):
         )
         self.assertFalse(
             f(
-                "[a @ b] ANSWER a-1 (TO: other; RE: cos-75, knav-coord): done",
-                ("knav-coord",),
+                "[a @ b] ANSWER a-1 (TO: other; RE: cos-75, app-coord): done",
+                ("app-coord",),
             )
         )
 
@@ -1369,7 +1369,7 @@ class EditAndFilterTests(unittest.TestCase):
             bw.save_state(sp, {"last_comment_id": 12, "since": "2026-12-05T13:10:00Z"})
             rc, out = _poll(
                 sp,
-                [_c(13, "[k @ c] POST (TO: knav) hi", created="2026-12-05T13:15:00Z")],
+                [_c(13, "[k @ c] POST (TO: worker) hi", created="2026-12-05T13:15:00Z")],
                 only_to=("wc",),
             )
             self.assertEqual((rc, out), (0, ""))
@@ -1569,6 +1569,22 @@ class EditAndFilterTests(unittest.TestCase):
                 bw.main(["--print-child-prompts", "--session", "s-deadbeef"])
         self.assertEqual(ctx.exception.code, 2)
 
+    def test_build_child_prompts_emits_repo_issue_even_when_matching_defaults(self) -> None:
+        with mock.patch.object(bw, "DEFAULT_REPO", "owner/board-repo"), mock.patch.object(
+            bw, "DEFAULT_ISSUE", 42
+        ), mock.patch.object(bw, "DEFAULT_GH_USER", "octocat"):
+            prompts = bw.build_child_prompts(
+                state_path=Path(".local/board-watch-state.json"),
+                session_tag="s-deadbeef",
+                parent_uri="agent-host-session://parent-123",
+                repo="owner/board-repo",
+                issue=42,
+                gh_user="octocat",
+            )
+        self.assertIn("--repo owner/board-repo", prompts["primary"]["prompt"])
+        self.assertIn("--issue 42", prompts["primary"]["prompt"])
+        self.assertIn("--gh-user octocat", prompts["primary"]["prompt"])
+
 
 class _FakeBusListener:
     def __init__(
@@ -1606,7 +1622,7 @@ class _FakeBusListener:
 
 class BusWakeAndFallbackTests(unittest.TestCase):
     def test_is_bus_configured_and_default_topic(self) -> None:
-        self.assertEqual(bw.default_bus_topic("johnshew/life", 426), "board.johnshew.life.426")
+        self.assertEqual(bw.default_bus_topic("owner/repo", 1), "board.owner.repo.1")
         self.assertFalse(bw.is_bus_configured({}))
         self.assertFalse(bw.is_bus_configured({"AGENT_BUS_API_URL": "https://x/api", "AGENT_BUS_TOKEN": "t"}))
         self.assertTrue(
@@ -1638,8 +1654,8 @@ class BusWakeAndFallbackTests(unittest.TestCase):
                 [
                     [
                         {
-                            "repo": "johnshew/life",
-                            "issue": 426,
+                            "repo": "owner/repo",
+                            "issue": 1,
                             "comment_id": 102,
                             "created_at": "2026-12-18T12:01:00Z",
                             "first_line": "[wc @ copilot | host-aaaaaaaa | s-bbbb2222] HANDOFF (TO: cos): ready",
@@ -1650,8 +1666,8 @@ class BusWakeAndFallbackTests(unittest.TestCase):
             )
             out = io.StringIO()
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=sp,
                 ignore_prefixes=(),
                 interval=60,
@@ -1725,11 +1741,11 @@ class BusWakeAndFallbackTests(unittest.TestCase):
                 ]
             )
             sleeps: list[float] = []
-            bus = _FakeBusListener([[{"repo": "johnshew/life", "issue": 426}]])
+            bus = _FakeBusListener([[{"repo": "owner/repo", "issue": 1}]])
             out = io.StringIO()
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=sp,
                 ignore_prefixes=(),
                 interval=60,
@@ -1767,8 +1783,8 @@ class BusWakeAndFallbackTests(unittest.TestCase):
             bus = _FakeBusListener([bw.BusFallbackError("ws disconnected")])
             out = io.StringIO()
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=sp,
                 ignore_prefixes=(),
                 interval=60,
@@ -1815,8 +1831,8 @@ class BusWakeAndFallbackTests(unittest.TestCase):
                     out = io.StringIO()
                     with mock.patch.dict(os.environ, {}, clear=True):
                         rc = bw.run_watcher(
-                            repo="johnshew/life",
-                            issue=426,
+                            repo="owner/repo",
+                            issue=1,
                             state_path=sp,
                             ignore_prefixes=(),
                             interval=60,
@@ -1840,15 +1856,15 @@ class BusWakeAndFallbackTests(unittest.TestCase):
         state = {"last_comment_id": 105, "since": "2026-12-18T12:05:00Z"}
         posts, trigger, next_state = bw.evaluate_bus_wake(
             {
-                "repo": "johnshew/life",
-                "issue": 426,
+                "repo": "owner/repo",
+                "issue": 1,
                 "comment_id": 105,
                 "created_at": "2026-12-18T12:05:00Z",
                 "first_line": "[wc @ copilot] STATUS: already seen",
             },
             state,
-            repo="johnshew/life",
-            issue=426,
+            repo="owner/repo",
+            issue=1,
             ignore_prefixes=(),
             now_iso="2026-12-18T12:05:05Z",
         )
@@ -1884,7 +1900,7 @@ class BusWakeAndFallbackTests(unittest.TestCase):
                     pass
 
             listener = bw.AzureBusWakeListener(
-                topic="board.johnshew.life.426",
+                topic="board.owner.repo.1",
                 state_path=sp,
                 bus_factory=_DelayedConnectBus,
                 now_fn=lambda: "2026-12-18T12:00:02Z",
@@ -1905,8 +1921,8 @@ class BusWakeAndFallbackTests(unittest.TestCase):
 
             out = io.StringIO()
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=sp,
                 ignore_prefixes=(),
                 interval=15,
@@ -1930,7 +1946,7 @@ class BusWakeAndFallbackTests(unittest.TestCase):
             assert saved is not None
             self.assertTrue(saved["bus_enabled"])
             self.assertEqual(saved["bus_status"], "connected")
-            self.assertEqual(saved["bus_topic"], "board.johnshew.life.426")
+            self.assertEqual(saved["bus_topic"], "board.owner.repo.1")
             self.assertEqual(saved["bus_last_connected_utc"], "2026-12-18T12:00:02Z")
             self.assertIsNone(saved["bus_last_error"])
             self.assertIsNone(saved["last_wake_source"])
@@ -1954,8 +1970,8 @@ class BusWakeAndFallbackTests(unittest.TestCase):
                 [
                     [
                         {
-                            "repo": "johnshew/life",
-                            "issue": 426,
+                            "repo": "owner/repo",
+                            "issue": 1,
                             "comment_id": 105,
                             "created_at": "2026-12-18T12:01:00Z",
                             "envelope_ts": "2026-12-18T12:01:00.800000Z",
@@ -1967,8 +1983,8 @@ class BusWakeAndFallbackTests(unittest.TestCase):
             )
             out = io.StringIO()
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=sp,
                 ignore_prefixes=(),
                 interval=60,
@@ -2034,8 +2050,8 @@ class BusWakeAndFallbackTests(unittest.TestCase):
             )
             out = io.StringIO()
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=sp,
                 ignore_prefixes=(),
                 interval=60,
@@ -2082,8 +2098,8 @@ class BusWakeAndFallbackTests(unittest.TestCase):
 
             out = io.StringIO()
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=sp,
                 ignore_prefixes=(),
                 interval=60,
@@ -2210,8 +2226,8 @@ class FullerBodyOutputTests(unittest.TestCase):
         )
         posts, trigger, _next_state = bw.evaluate_bus_wake(
             {
-                "repo": "johnshew/life",
-                "issue": 426,
+                "repo": "owner/repo",
+                "issue": 1,
                 "comment_id": 105,
                 "created_at": "2026-12-20T12:04:00Z",
                 "first_line": bw.sanitize_first_line(body),
@@ -2219,8 +2235,8 @@ class FullerBodyOutputTests(unittest.TestCase):
                 "kind": "BOARD",
             },
             {"last_comment_id": 100},
-            repo="johnshew/life",
-            issue=426,
+            repo="owner/repo",
+            issue=1,
             ignore_prefixes=(),
             now_iso="2026-12-20T12:04:01Z",
             only_to=("cos",),
@@ -2240,7 +2256,7 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
 
         ping_body = (
             "[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-10 "
-            "(TO: life@host-22222222): reachability probe\n"
+            "(TO: hub@host-22222222): reachability probe\n"
             "- Checking watcher and agent status.\n"
         )
         posted: list[dict[str, Any]] = []
@@ -2264,8 +2280,8 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
             )
             out = io.StringIO()
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=sp,
                 ignore_prefixes=(),
                 interval=60,
@@ -2278,7 +2294,7 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
                 token_provider=lambda: "tok",
                 now_fn=lambda: "2026-12-20T12:00:15Z",
                 out=out,
-                only_to=("life@host-22222222",),
+                only_to=("hub@host-22222222",),
                 ignore_sessions=("s-bbbbbbbb",),
                 auto_pong=True,
                 pong_poster=fake_poster,
@@ -2304,7 +2320,7 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
     def test_auto_pong_bus_records_bus_source_and_deduplicates_poll(self) -> None:
         ping_line = (
             "[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-11 "
-            "(TO: life@host-22222222): fast probe"
+            "(TO: hub@host-22222222): fast probe"
         )
         posted: list[dict[str, Any]] = []
 
@@ -2326,9 +2342,9 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
         handled1, state, info1 = bw.handle_auto_pong(
             bus_post,
             state,
-            repo="johnshew/life",
-            issue=426,
-            only_to=("life@host-22222222",),
+            repo="owner/repo",
+            issue=1,
+            only_to=("hub@host-22222222",),
             now_iso="2026-12-20T12:05:01Z",
             session_tag="s-bbbbbbbb",
             poster=fake_poster,
@@ -2347,9 +2363,9 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
         handled2, state, info2 = bw.handle_auto_pong(
             poll_post,
             state,
-            repo="johnshew/life",
-            issue=426,
-            only_to=("life@host-22222222",),
+            repo="owner/repo",
+            issue=1,
+            only_to=("hub@host-22222222",),
             now_iso="2026-12-20T12:05:20Z",
             session_tag="s-bbbbbbbb",
             poster=fake_poster,
@@ -2361,7 +2377,7 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
     def test_auto_pong_partial_success_retries_wake_without_reposting(self) -> None:
         ping_line = (
             "[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-12 "
-            "(TO: life@host-22222222): retry test"
+            "(TO: hub@host-22222222): retry test"
         )
         calls: list[dict[str, Any]] = []
 
@@ -2380,9 +2396,9 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
         handled1, state, info1 = bw.handle_auto_pong(
             post,
             {},
-            repo="johnshew/life",
-            issue=426,
-            only_to=("life@host-22222222",),
+            repo="owner/repo",
+            issue=1,
+            only_to=("hub@host-22222222",),
             now_iso="2026-12-20T12:10:01Z",
             poster=flaky_poster,
         )
@@ -2399,9 +2415,9 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
                 delivery_source="poll",
             ),
             state,
-            repo="johnshew/life",
-            issue=426,
-            only_to=("life@host-22222222",),
+            repo="owner/repo",
+            issue=1,
+            only_to=("hub@host-22222222",),
             now_iso="2026-12-20T12:10:15Z",
             poster=flaky_poster,
         )
@@ -2423,15 +2439,15 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
         pong_post = bw.BoardPost(
             comment_id=400,
             created_at="2026-12-20T12:20:00Z",
-            first_line="[cos @ watcher | host-11111111 | s-aaaaaaaa] PONG (TO: life@host-22222222; RE: ping-1): auto-pong",
+            first_line="[cos @ watcher | host-11111111 | s-aaaaaaaa] PONG (TO: hub@host-22222222; RE: ping-1): auto-pong",
             delivery_source="bus",
         )
         handled, state, _ = bw.handle_auto_pong(
             pong_post,
             {},
-            repo="johnshew/life",
-            issue=426,
-            only_to=("life@host-22222222",),
+            repo="owner/repo",
+            issue=1,
+            only_to=("hub@host-22222222",),
             now_iso="2026-12-20T12:20:01Z",
             poster=fake_poster,
         )
@@ -2448,9 +2464,9 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
         handled_all, state, _ = bw.handle_auto_pong(
             all_ping,
             state,
-            repo="johnshew/life",
-            issue=426,
-            only_to=("life@host-22222222",),
+            repo="owner/repo",
+            issue=1,
+            only_to=("hub@host-22222222",),
             now_iso="2026-12-20T12:20:03Z",
             poster=fake_poster,
         )
@@ -2461,15 +2477,15 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
         ping1 = bw.BoardPost(
             comment_id=402,
             created_at="2026-12-20T12:20:10Z",
-            first_line="[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-14 (TO: life@host-22222222): p1",
+            first_line="[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-14 (TO: hub@host-22222222): p1",
             delivery_source="bus",
         )
         handled1, state, info1 = bw.handle_auto_pong(
             ping1,
             state,
-            repo="johnshew/life",
-            issue=426,
-            only_to=("life@host-22222222",),
+            repo="owner/repo",
+            issue=1,
+            only_to=("hub@host-22222222",),
             now_iso="2026-12-20T12:20:10Z",
             ping_rate_limit=60,
             poster=fake_poster,
@@ -2480,15 +2496,15 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
         ping2 = bw.BoardPost(
             comment_id=403,
             created_at="2026-12-20T12:20:30Z",
-            first_line="[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-15 (TO: life@host-22222222): p2",
+            first_line="[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-15 (TO: hub@host-22222222): p2",
             delivery_source="bus",
         )
         handled2, state, info2 = bw.handle_auto_pong(
             ping2,
             state,
-            repo="johnshew/life",
-            issue=426,
-            only_to=("life@host-22222222",),
+            repo="owner/repo",
+            issue=1,
+            only_to=("hub@host-22222222",),
             now_iso="2026-12-20T12:20:30Z",
             ping_rate_limit=60,
             poster=fake_poster,
@@ -2501,15 +2517,15 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
         ping_other = bw.BoardPost(
             comment_id=404,
             created_at="2026-12-20T12:20:35Z",
-            first_line="[coach @ claude | host-33333333 | s-cccccccc] PING coach-1 (TO: life@host-22222222): p3",
+            first_line="[coach @ claude | host-33333333 | s-cccccccc] PING coach-1 (TO: hub@host-22222222): p3",
             delivery_source="bus",
         )
         handled3, state, info3 = bw.handle_auto_pong(
             ping_other,
             state,
-            repo="johnshew/life",
-            issue=426,
-            only_to=("life@host-22222222",),
+            repo="owner/repo",
+            issue=1,
+            only_to=("hub@host-22222222",),
             now_iso="2026-12-20T12:20:35Z",
             ping_rate_limit=60,
             poster=fake_poster,
@@ -2522,15 +2538,15 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
         ping3 = bw.BoardPost(
             comment_id=405,
             created_at="2026-12-20T12:21:15Z",
-            first_line="[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-16 (TO: life@host-22222222): p4",
+            first_line="[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-16 (TO: hub@host-22222222): p4",
             delivery_source="bus",
         )
         handled4, state, info4 = bw.handle_auto_pong(
             ping3,
             state,
-            repo="johnshew/life",
-            issue=426,
-            only_to=("life@host-22222222",),
+            repo="owner/repo",
+            issue=1,
+            only_to=("hub@host-22222222",),
             now_iso="2026-12-20T12:21:15Z",
             ping_rate_limit=60,
             poster=fake_poster,
@@ -2615,7 +2631,7 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
 
     def test_format_ping_no_reply_reports_deadline_never_agent_offline(self) -> None:
         result = bw.format_ping_no_reply(
-            target="life@host-22222222",
+            target="hub@host-22222222",
             ping_comment_id=999,
             deadline_seconds=90,
         )
@@ -2646,7 +2662,7 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
             return {
                 "id": 9100 + len(http_calls),
                 "created_at": "2026-12-20T12:30:01Z",
-                "html_url": "https://github.com/johnshew/life/issues/426#issuecomment-9101",
+                "html_url": "https://github.com/owner/repo/issues/1#issuecomment-9101",
             }
 
         ping_post = bw.BoardPost(
@@ -2654,7 +2670,7 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
             created_at="2026-12-20T12:30:00Z",
             first_line=(
                 f"[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-99 "
-                f"(TO: life@{local_host}): e2e probe"
+                f"(TO: hub@{local_host}): e2e probe"
             ),
             delivery_source="bus",
         )
@@ -2670,14 +2686,14 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
             mock.patch.object(board_post.bw, "is_bus_configured", return_value=True),
             mock.patch.object(board_post.bw, "_build_default_agent_bus", return_value=FakeBus()),
         ):
-            # Happy path: no --reply-host passed; host tag inferred from --only-to life@<local_host>
+            # Happy path: no --reply-host passed; host tag inferred from --only-to hub@<local_host>
             # and validated by the real board_post.run_board_post + real board_post_check.check_post.
             handled, state, info = bw.handle_auto_pong(
                 ping_post,
                 state,
-                repo="johnshew/life",
-                issue=426,
-                only_to=(f"life@{local_host}",),
+                repo="owner/repo",
+                issue=1,
+                only_to=(f"hub@{local_host}",),
                 now_iso="2026-12-20T12:30:01Z",
                 session_tag="s-bbbbbbbb",
                 poster=None,
@@ -2689,7 +2705,7 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
             self.assertEqual(len(http_calls), 1)
             self.assertEqual(http_calls[0][0], "POST")
             posted_body = http_calls[0][2]["body"]
-            self.assertIn(f"[life @ watcher | {local_host} | s-bbbbbbbb] PONG", posted_body)
+            self.assertIn(f"[hub @ watcher | {local_host} | s-bbbbbbbb] PONG", posted_body)
             self.assertIn("ping_id=888, ping_source=bus, auto=true", posted_body)
             self.assertEqual(len(bus_publishes), 1)
             self.assertEqual(bus_publishes[0][1]["comment_id"], 9101)
@@ -2702,16 +2718,16 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
                 created_at="2026-12-20T12:32:00Z",
                 first_line=(
                     f"[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-100 "
-                    f"(TO: life@{local_host}): partial probe"
+                    f"(TO: hub@{local_host}): partial probe"
                 ),
                 delivery_source="bus",
             )
             handled2, state, info2 = bw.handle_auto_pong(
                 ping2,
                 state,
-                repo="johnshew/life",
-                issue=426,
-                only_to=(f"life@{local_host}",),
+                repo="owner/repo",
+                issue=1,
+                only_to=(f"hub@{local_host}",),
                 now_iso="2026-12-20T12:32:01Z",
                 session_tag="s-bbbbbbbb",
                 poster=None,
@@ -2731,9 +2747,9 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
                     delivery_source="poll",
                 ),
                 state,
-                repo="johnshew/life",
-                issue=426,
-                only_to=(f"life@{local_host}",),
+                repo="owner/repo",
+                issue=1,
+                only_to=(f"hub@{local_host}",),
                 now_iso="2026-12-20T12:32:10Z",
                 session_tag="s-bbbbbbbb",
                 poster=None,
@@ -2762,20 +2778,20 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
             self.assertEqual(cm3.exception.code, 2)
 
         # Valid: host tag inferred from --only-to <role>@host-<8hex>.
-        args1 = bw.parse_args(["--auto-pong", "--only-to", "life@host-22222222"])
+        args1 = bw.parse_args(["--auto-pong", "--only-to", "hub@host-22222222"])
         self.assertTrue(args1.auto_pong)
         # Valid: host tag supplied explicitly via --reply-host.
         args2 = bw.parse_args(["--auto-pong", "--only-to", "life", "--reply-host", "host-22222222"])
         self.assertEqual(args2.reply_host, "host-22222222")
         # Decoupled unfiltered coordinator invocations (no --only-to).
         args3 = bw.parse_args(
-            ["--auto-pong", "--reply-role", "coach", "--reply-host", "host-1db83383"]
+            ["--auto-pong", "--reply-role", "coach", "--reply-host", "host-11111111"]
         )
         self.assertTrue(args3.auto_pong)
         self.assertIsNone(args3.only_to)
-        args4 = bw.parse_args(["--auto-pong", "--pong-for", "coach@host-1db83383"])
+        args4 = bw.parse_args(["--auto-pong", "--pong-for", "coach@host-11111111"])
         self.assertTrue(args4.auto_pong)
-        self.assertEqual(args4.pong_for, ["coach@host-1db83383"])
+        self.assertEqual(args4.pong_for, ["coach@host-11111111"])
         self.assertIsNone(args4.only_to)
         # Missing host tag still fails fast for --pong-for and --reply-role.
         with mock.patch("sys.stderr", io.StringIO()):
@@ -2785,8 +2801,8 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
                 bw.parse_args(["--auto-pong", "--reply-role", "coach"])
 
     def test_auto_pong_unfiltered_with_reply_role_and_host(self) -> None:
-        own_ping = "[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-90 (TO: coach@host-1db83383): ping coach"
-        other_ping = "[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-91 (TO: life@host-22222222): ping life"
+        own_ping = "[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-90 (TO: coach@host-11111111): ping coach"
+        other_ping = "[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-91 (TO: hub@host-22222222): ping life"
         other_status = "[life @ copilot | host-22222222 | s-bbbbbbbb] STATUS life-92 (TO: cos@host-11111111): update"
         posted: list[dict[str, object]] = []
 
@@ -2799,8 +2815,8 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
             bw.save_state(sp, {"last_comment_id": 800, "since": "2026-12-20T12:00:00Z", "etag": None})
             out = io.StringIO()
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=sp,
                 ignore_prefixes=(),
                 interval=60,
@@ -2823,12 +2839,12 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
                 ignore_sessions=("s-cccccccc",),
                 auto_pong=True,
                 reply_role="coach",
-                reply_host="host-1db83383",
+                reply_host="host-11111111",
                 pong_poster=fake_poster,
             )
             self.assertEqual(rc, 1)
             self.assertEqual(len(posted), 1)
-            self.assertIn("[coach @ watcher | host-1db83383 | s-cccccccc] PONG", str(posted[0]["body"]))
+            self.assertIn("[coach @ watcher | host-11111111 | s-cccccccc] PONG", str(posted[0]["body"]))
             self.assertIn("RE: ping-801", str(posted[0]["body"]))
             rendered = out.getvalue()
             self.assertNotIn("PING cos-90", rendered)
@@ -2848,8 +2864,8 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
             bw.save_state(sp, {"last_comment_id": 850, "since": "2026-12-20T12:00:00Z", "etag": None})
             out = io.StringIO()
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=sp,
                 ignore_prefixes=(),
                 interval=60,
@@ -2875,26 +2891,26 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
             self.assertIn("RE: ping-851", str(posted[0]["body"]))
 
     def test_auto_pong_matches_to_only_never_cc_or_fyi(self) -> None:
-        targets = ("cos@host-1db83383",)
+        targets = ("cos@host-11111111",)
         # Must NOT match when self is only in CC: or FYI: (semicolon or comma separated).
         self.assertFalse(
             bw.is_explicitly_addressed_ping(
                 "[life @ copilot | host-22222222 | s-bbbbbbbb] PING life-114 "
-                "(TO: aspire@host-bfe0a820; CC: cos@host-1db83383): probe",
+                "(TO: aspire@host-bfe0a820; CC: cos@host-11111111): probe",
                 targets,
             )
         )
         self.assertFalse(
             bw.is_explicitly_addressed_ping(
                 "[life @ copilot | host-22222222 | s-bbbbbbbb] PING life-115 "
-                "(TO: aspire@host-bfe0a820; FYI: cos@host-1db83383): probe",
+                "(TO: aspire@host-bfe0a820; FYI: cos@host-11111111): probe",
                 targets,
             )
         )
         self.assertFalse(
             bw.is_explicitly_addressed_ping(
                 "[life @ copilot | host-22222222 | s-bbbbbbbb] PING life-116 "
-                "(TO: aspire@host-bfe0a820, CC: cos@host-1db83383): probe",
+                "(TO: aspire@host-bfe0a820, CC: cos@host-11111111): probe",
                 targets,
             )
         )
@@ -2902,14 +2918,14 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
         self.assertTrue(
             bw.is_explicitly_addressed_ping(
                 "[life @ copilot | host-22222222 | s-bbbbbbbb] PING life-117 "
-                "(TO: cos@host-1db83383): probe",
+                "(TO: cos@host-11111111): probe",
                 targets,
             )
         )
         self.assertTrue(
             bw.is_explicitly_addressed_ping(
                 "[life @ copilot | host-22222222 | s-bbbbbbbb] PING life-118 "
-                "(TO: aspire@host-bfe0a820, cos@host-1db83383): probe",
+                "(TO: aspire@host-bfe0a820, cos@host-11111111): probe",
                 targets,
             )
         )
@@ -2925,15 +2941,15 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
             created_at="2026-12-21T04:00:00Z",
             first_line=(
                 "[life @ copilot | host-22222222 | s-bbbbbbbb] PING life-114 "
-                "(TO: aspire@host-bfe0a820; CC: cos@host-1db83383): probe"
+                "(TO: aspire@host-bfe0a820; CC: cos@host-11111111): probe"
             ),
             delivery_source="bus",
         )
         handled_cc, state, info_cc = bw.handle_auto_pong(
             cc_post,
             {},
-            repo="johnshew/life",
-            issue=426,
+            repo="owner/repo",
+            issue=1,
             pong_for=targets,
             now_iso="2026-12-21T04:00:01Z",
             session_tag="s-aaaaaaaa",
@@ -2948,15 +2964,15 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
             created_at="2026-12-21T04:00:05Z",
             first_line=(
                 "[life @ copilot | host-22222222 | s-bbbbbbbb] PING life-118 "
-                "(TO: aspire@host-bfe0a820, cos@host-1db83383): probe"
+                "(TO: aspire@host-bfe0a820, cos@host-11111111): probe"
             ),
             delivery_source="bus",
         )
         handled_to, state, info_to = bw.handle_auto_pong(
             multi_to_post,
             state,
-            repo="johnshew/life",
-            issue=426,
+            repo="owner/repo",
+            issue=1,
             pong_for=targets,
             now_iso="2026-12-21T04:00:06Z",
             session_tag="s-aaaaaaaa",
@@ -2965,24 +2981,24 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
         self.assertTrue(handled_to)
         self.assertIsNotNone(info_to)
         self.assertEqual(len(posted), 1)
-        self.assertIn("[cos @ watcher | host-1db83383 | s-aaaaaaaa] PONG", str(posted[0]["body"]))
+        self.assertIn("[cos @ watcher | host-11111111 | s-aaaaaaaa] PONG", str(posted[0]["body"]))
         self.assertIn("RE: ping-7902171349", str(posted[0]["body"]))
 
     def test_auto_pong_long_multi_recipient_ping_header_over_250_chars_poll_and_bus(self) -> None:
         long_ping = (
             "[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-429 "
-            "(TO: life@host-22222222, coach@host-33333333, aspire@host-44444444, "
-            "knav@host-55555555, notes@host-66666666, media@host-77777777, "
+            "(TO: hub@host-22222222, coach@host-33333333, aspire@host-44444444, "
+            "worker@host-55555555, notes@host-66666666, media@host-77777777, "
             "ops@host-88888888, travel@host-99999999, finance@host-aaaa1111): "
             "roll-call liveness probe across all hosts"
         )
         self.assertGreater(len(long_ping), 250)
         # Verify recipient positions straddle the 200-char display truncation boundary.
-        self.assertLess(long_ping.index("life@host-22222222"), 200)
+        self.assertLess(long_ping.index("hub@host-22222222"), 200)
         self.assertGreater(long_ping.index("finance@host-aaaa1111"), 200)
 
         # 1. Poll path: both early (<200) and late (>200) recipients fire --auto-pong.
-        for role, host in (("life", "host-22222222"), ("finance", "host-aaaa1111")):
+        for role, host in (("hub", "host-22222222"), ("finance", "host-aaaa1111")):
             posted: list[dict[str, Any]] = []
 
             def make_poster(sink: list[dict[str, Any]]) -> Any:
@@ -2999,8 +3015,8 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
                 )
                 out = io.StringIO()
                 rc = bw.run_watcher(
-                    repo="johnshew/life",
-                    issue=426,
+                    repo="owner/repo",
+                    issue=1,
                     state_path=sp,
                     ignore_prefixes=(),
                     interval=60,
@@ -3027,10 +3043,10 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
 
         # 2. Bus path with full first_line: both early (<200) and late (>200) recipients fire
         # --auto-pong directly on the bus wake without polling.
-        for role, host in (("life", "host-22222222"), ("finance", "host-aaaa1111")):
+        for role, host in (("hub", "host-22222222"), ("finance", "host-aaaa1111")):
             bus_event = {
-                "repo": "johnshew/life",
-                "issue": 426,
+                "repo": "owner/repo",
+                "issue": 1,
                 "comment_id": 7902448143,
                 "created_at": "2026-12-21T04:05:00Z",
                 "first_line": long_ping,
@@ -3039,8 +3055,8 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
             ev_posts, ev_trigger, next_state = bw.evaluate_bus_wake(
                 bus_event,
                 {"last_comment_id": 7902448142},
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 ignore_prefixes=(),
                 now_iso="2026-12-21T04:05:02Z",
                 only_to=(),
@@ -3052,8 +3068,8 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
             handled, _st, info = bw.handle_auto_pong(
                 ev_posts[0],
                 next_state,
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 pong_for=(f"{role}@{host}",),
                 now_iso="2026-12-21T04:05:02Z",
                 session_tag="s-bbbbbbbb",
@@ -3068,8 +3084,8 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
         # 3. Bus path fallback: truncated 200-char first_line without body triggers immediate poll
         # (without marking bus_seen) so the full comment is fetched and auto-pong fires.
         truncated_event = {
-            "repo": "johnshew/life",
-            "issue": 426,
+            "repo": "owner/repo",
+            "issue": 1,
             "comment_id": 7902448143,
             "created_at": "2026-12-21T04:05:00Z",
             "first_line": bw.sanitize_first_line(long_ping, limit=200),
@@ -3078,8 +3094,8 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
         ev_posts_t, ev_trigger_t, next_state_t = bw.evaluate_bus_wake(
             truncated_event,
             {"last_comment_id": 7902448142},
-            repo="johnshew/life",
-            issue=426,
+            repo="owner/repo",
+            issue=1,
             ignore_prefixes=(),
             now_iso="2026-12-21T04:05:02Z",
             only_to=(),
@@ -3103,16 +3119,16 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
                 created_at=f"2026-12-20T12:40:0{idx}Z",
                 first_line=(
                     f"[{sender_role} @ copilot | host-1111111{idx} | s-aaaaaaa{idx}] "
-                    f"PING {sender_role}-{idx} (TO: life@host-22222222): probe {idx}"
+                    f"PING {sender_role}-{idx} (TO: hub@host-22222222): probe {idx}"
                 ),
                 delivery_source="bus",
             )
             handled, state, info = bw.handle_auto_pong(
                 post,
                 state,
-                repo="johnshew/life",
-                issue=426,
-                only_to=("life@host-22222222",),
+                repo="owner/repo",
+                issue=1,
+                only_to=("hub@host-22222222",),
                 now_iso=f"2026-12-20T12:40:0{idx}Z",
                 ping_rate_limit=60,
                 ping_global_max=2,
@@ -3128,7 +3144,7 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
     def test_auto_pong_poster_error_not_swallowed_and_not_marked_answered(self) -> None:
         ping_body = (
             "[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-77 "
-            "(TO: life@host-22222222): failing probe\n"
+            "(TO: hub@host-22222222): failing probe\n"
         )
 
         def broken_poster(**kwargs: Any) -> dict[str, Any]:
@@ -3143,8 +3159,8 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
             out = io.StringIO()
             err = io.StringIO()
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=sp,
                 ignore_prefixes=(),
                 interval=60,
@@ -3158,7 +3174,7 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
                 now_fn=lambda: "2026-12-20T12:50:10Z",
                 out=out,
                 err=err,
-                only_to=("life@host-22222222",),
+                only_to=("hub@host-22222222",),
                 ignore_sessions=("s-bbbbbbbb",),
                 auto_pong=True,
                 pong_poster=broken_poster,
@@ -3184,8 +3200,8 @@ class TimingMetricsTests(unittest.TestCase):
             bw.save_state(sp, {"last_comment_id": 199, "since": "2026-12-20T12:00:00Z", "etag": None})
             out = io.StringIO()
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=sp,
                 ignore_prefixes=(),
                 interval=60,
@@ -3223,7 +3239,7 @@ class TimingMetricsTests(unittest.TestCase):
     def test_receive_timing_jsonl_auto_pong_and_custom_path(self) -> None:
         ping_body = (
             "[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-88 "
-            "(TO: life@host-22222222): timing probe\n"
+            "(TO: hub@host-22222222): timing probe\n"
             "- SecretPingMarker112233\n"
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -3231,8 +3247,8 @@ class TimingMetricsTests(unittest.TestCase):
             custom_log = Path(tmp) / "custom-timing.jsonl"
             bw.save_state(sp, {"last_comment_id": 299, "since": "2026-12-20T12:00:00Z", "etag": None})
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=sp,
                 ignore_prefixes=(),
                 interval=60,
@@ -3245,7 +3261,7 @@ class TimingMetricsTests(unittest.TestCase):
                 token_provider=lambda: "tok",
                 now_fn=lambda: "2026-12-20T12:00:02Z",
                 out=io.StringIO(),
-                only_to=("life@host-22222222",),
+                only_to=("hub@host-22222222",),
                 ignore_sessions=("s-bbbbbbbb",),
                 auto_pong=True,
                 pong_poster=lambda **_kw: {"comment_id": 301, "bus_wake_published": True},

@@ -1,12 +1,12 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "74d54b73ef70ec61e27a41aadb12549c591d70c3",
-  "synced_at_utc": "2026-12-21T13:26:11Z",
+  "synced_sha": "9b565e77f746ca2cb9fd645f70d8be1209e04ae0",
+  "synced_at_utc": "2026-12-24T05:29:34Z",
   "wave": 1,
   "files": {
     "common/README.md": {
       "local_path": ".agents/common/README.md",
-      "sha256": "ea8f8939b547262cf474e81c33a4ff2c1a442bc41a6eee93937aca32f7b8b866"
+      "sha256": "a3ccb00cb932746929c1e0527932df3e2cb5e12aca6b4efce60a4e9982f03b31"
     },
     "common/core-principles.md": {
       "local_path": ".agents/common/core-principles.md",
@@ -14,11 +14,11 @@
     },
     "common/decisions.md": {
       "local_path": ".agents/common/decisions.md",
-      "sha256": "f7b49cce3b37593e44c66e9a5d53de01aa73a18a104ba085fdaeece9668d0cc2"
+      "sha256": "105f706a12efc9a230ca5206a9365b6158aa536a172789602487822599f774a4"
     },
     "common/board.md": {
       "local_path": ".agents/common/board.md",
-      "sha256": "15bc4cb9671af64d593adb24d3a099b6b58f3ed0d83582808641133996d400cd"
+      "sha256": "eef52d697e478e03b185dbe5ff5d974baa269feb7a56b07af0e987fa4667e9a2"
     },
     "common/delegation-and-slices.md": {
       "local_path": ".agents/common/delegation-and-slices.md",
@@ -26,7 +26,7 @@
     },
     "common/instructions-structure.md": {
       "local_path": ".agents/common/instructions-structure.md",
-      "sha256": "986cbebc609404d7f389e97f442a9612cb84a1fd2bb961826d43ccb6b2cb2771"
+      "sha256": "2be8175a2c3410e80fc5c45f025ecd8cefa941fa12769fa5037bd0463c3a399d"
     },
     "common/metrics-and-loops.md": {
       "local_path": ".agents/common/metrics-and-loops.md",
@@ -34,63 +34,63 @@
     },
     "common/harness-copilot.md": {
       "local_path": ".agents/common/harness-copilot.md",
-      "sha256": "19c5296e135d59d9d273bbdce164db6c09f4d3a8181d22ca861c2d8ec0d6557c"
+      "sha256": "64718012ecfe1ac963030bea66258d8ce3d1a1d49952e8af985855283fae0eed"
     },
     "common/harness-claude-code.md": {
       "local_path": ".agents/common/harness-claude-code.md",
-      "sha256": "61a07fac40f93fbf3138511ae21b06dd5178b9dab6c8359b2ed78bc123cba4df"
+      "sha256": "0d735aee89842e853c6ba7f41277216b8fd4cf55881ada57059aa5055272eb3f"
     },
     "common/sources.md": {
       "local_path": ".agents/common/sources.md",
-      "sha256": "afc1f4e43da2499ed438a7cec02573374312db83581fe3cf8389e0821e93fddf"
+      "sha256": "0f07f261001cec205b9cc8421680ff50a651d40704f520fdf9a5df3a82ab9675"
     },
     "common/watchers.md": {
       "local_path": ".agents/common/watchers.md",
-      "sha256": "f085c6e30b63aa78ed167b263857d5f9b5bac64f01ec5ef3cef3e4ba67b0c4f9"
+      "sha256": "adbb6155687063ab10c374c408dc936b40133e606a1f890a776632fc7dc4c3d4"
     },
     "tools/board_watch.py": {
       "local_path": ".agents/tools/board_watch.py",
-      "sha256": "501e563d3f02def380b679a0b9bc3d82790e3492be92672f84e1463e7093737d"
+      "sha256": "94a9e30c2f08a372e7bc9d74dd0baa9a83cb6f200d90e2ad2659aa9da2d8332b"
     },
     "tools/board_post_check.py": {
       "local_path": ".agents/tools/board_post_check.py",
-      "sha256": "ca5c57b6c456b4f4743215dd497d8ef39804ca2133ac0df36a016b29e258a108"
+      "sha256": "f64ad81f62104bd68e2ea7d0b2ff55bace4d7013191ca79264538e31bfc44cbd"
     },
     "tools/sync_common.py": {
       "local_path": ".agents/tools/sync_common.py",
-      "sha256": "2e44ef962c6f26b387f5bf26f7c53068abbc58d6798a4b0dcbed017457173b8c"
+      "sha256": "9bbafc4f67bd0cb5a10985d4db9e4381f5febd0202e18a41eed5319a5b9053d1"
     },
     "tools/heartbeat.py": {
       "local_path": ".agents/tools/heartbeat.py",
-      "sha256": "f0707f5c087d382d9ff123397bb4d8b667d756a83ef170ed0b3d1d47b0ea271c"
+      "sha256": "1bdf108a59676a9dad163879e06e5a90915eed61bbe546262141867967ce8ecc"
     },
     "tools/test_board_watch.py": {
       "local_path": ".agents/tools/test_board_watch.py",
-      "sha256": "d64847f554c6a9817c282ec6c35f1db564741ec0105c447282e08500ce1f267b"
+      "sha256": "73e8279a413fb1675dc4110f94428bc60576bd9af59e5baa0311dac6ae0c5d33"
     },
     "tools/test_board_post_check.py": {
       "local_path": ".agents/tools/test_board_post_check.py",
-      "sha256": "cd754b82dd9c60cf854800666a922a05d63d60e7eb8020b7a5a7652097731cff"
+      "sha256": "c3e5930c7c68c05819cf74d57b91d16794d13b55ac6214d618d021d0b655e036"
     },
     "tools/test_sync_common.py": {
       "local_path": ".agents/tools/test_sync_common.py",
-      "sha256": "8e034f90495a75c8ceead2a3897fe60dc55f0e58d839980e9b68427937793eab"
+      "sha256": "d3d294425d67cb98b9adb0ad8c103396c187a6524045d5229e01a201344b9cbf"
     },
     "tools/test_heartbeat.py": {
       "local_path": ".agents/tools/test_heartbeat.py",
-      "sha256": "207af8b173b0bfaeb82350a5c2f63c69b907dc47164f588fb65ade202e19c409"
+      "sha256": "063b87416405e14742d8b62be22a271dbcd9e421d9d395396e6ff42ed13da531"
     },
     "common/messaging.md": {
       "local_path": ".agents/common/messaging.md",
-      "sha256": "7ec52ab8d9e51bd70ddcb9181e7581001d8be20066c6eac7d9b779d30ee58c85"
+      "sha256": "218bde0e758689d6e2b3aa936b0827f5ceea30c09f8cf677b7c8db13d9d625ec"
     },
     "common/learning-protocol.md": {
       "local_path": ".agents/common/learning-protocol.md",
-      "sha256": "a555852cdba7f3fc9f0722992979e2d3b3556f8a0137e2d66af80e445cb062a6"
+      "sha256": "306788cb576f138815640214498db7cbffe94fb642d7c859515a8d3ee64584ae"
     },
     "common/gh-oauth-runbook.md": {
       "local_path": ".agents/common/gh-oauth-runbook.md",
-      "sha256": "aba595e712d3090079cc45400a5b5abc9d8afdcabf8773c9b6d1e09dab4f9f3b"
+      "sha256": "c534c306e871d066b7c1f3396cb5ee171929bad9d75fad091b340470688c785d"
     },
     "common/lean-ci-runbook.md": {
       "local_path": ".agents/common/lean-ci-runbook.md",
@@ -118,11 +118,11 @@
     },
     "tools/board_read.py": {
       "local_path": ".agents/tools/board_read.py",
-      "sha256": "6e82aac5eaef1f11af9afce0d9a7636bfb3dcb6a5167151855f06ab8449c7107"
+      "sha256": "19cd0c5b8eefb1f4910dd98a0ba69de9b996a70e732b17d249168e5ed1ccd2b2"
     },
     "tools/test_board_read.py": {
       "local_path": ".agents/tools/test_board_read.py",
-      "sha256": "a1018d93e861e1c9ddfecddce26f5bbb463b47ede66d2c75208f29c96e95f870"
+      "sha256": "7eb9808d9c0090d61a26684f49fb43e52154f9f4fe1142389f43d0128292defc"
     },
     "tools/bus/__init__.py": {
       "local_path": ".agents/tools/bus/__init__.py",
@@ -198,7 +198,7 @@
     },
     "tools/bus/tests/test_board_watch_bus.py": {
       "local_path": ".agents/tools/bus/tests/test_board_watch_bus.py",
-      "sha256": "76d3fa837fafcc6ceb3bd590f10c4061311b1e27f7e2143d14aa194997e3645b"
+      "sha256": "70de28b0164f593818ac2048ee0084048aa5fb2ea83c4efc8b029f585234f4e7"
     },
     "tools/bus/tests/test_bus.py": {
       "local_path": ".agents/tools/bus/tests/test_bus.py",
@@ -206,7 +206,7 @@
     },
     "tools/bus/tests/test_crypto.py": {
       "local_path": ".agents/tools/bus/tests/test_crypto.py",
-      "sha256": "e5ae9e149f9b222b6dca4d108abf4a92f3102cd7903b3825bcdd08e33622ca0f"
+      "sha256": "960538d6498d6a1e70ec0d3f988590d74b6c5e12575141a252c6d305724f0aef"
     },
     "tools/bus/tests/test_envelope.py": {
       "local_path": ".agents/tools/bus/tests/test_envelope.py",
@@ -230,15 +230,19 @@
     },
     "tools/test_board_post.py": {
       "local_path": ".agents/tools/test_board_post.py",
-      "sha256": "d7fdaa3edd7194c9f077c905c4435320904b60bcc8e0b26dd89ad41d92e28675"
+      "sha256": "9dffa5ec79c1abcb250e80afb1805c4eb74b457f2d20fd1b415b3d681f6fd981"
     },
     "tools/run_hidden.py": {
       "local_path": ".agents/tools/run_hidden.py",
-      "sha256": "e9a4d52dd849426aeb381c5fdb37c6532c0efaef96c849335b7f85ff22efb086"
+      "sha256": "ae07f81d70eb2438526cf2c3b2784ff59a7ef28177592e936353c55c3279d406"
     },
     "tools/test_run_hidden.py": {
       "local_path": ".agents/tools/test_run_hidden.py",
       "sha256": "469e4e89b91f442ebc52b1bc7ee093d03e566b1500641ffeaa824a37a6a09039"
+    },
+    "tools/test_unified_watcher_heartbeat.py": {
+      "local_path": ".agents/tools/test_unified_watcher_heartbeat.py",
+      "sha256": "405bad22a85a2f99f9db49cf40c2299fad58c3e5acc73d03498568733ed30cab"
     }
   }
 }

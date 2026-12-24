@@ -17,7 +17,7 @@ rule/runbook, or developer correction. Do not schedule busywork sweeps.
 
 ## Route to one of four destinations (default: owning project)
 
-1. **`johnshew/agent-standards`:** Universal principles, cross-repo governance
+1. **`<owner>/agent-standards`:** Universal principles, cross-repo governance
    and review rules, shared tool contracts. Promote only when the lesson
    changes behavior in most repositories.
 2. **Personal/account ops repository (private):** Personal multi-step

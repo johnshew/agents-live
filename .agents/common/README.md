@@ -52,7 +52,7 @@ so its on-demand link resolves.
 | --- | --- | --- | --- |
 | [core-principles.md](core-principles.md) | Wave 1 (core) | Always | `MEASURE`, safety-in-tools, lessons -> machinery, Human-Reserved list, Trust & Inform rubric |
 | [decisions.md](decisions.md) | Wave 1 (core) | Always | Decide-yourself vs. ask, decision-prompt format, proportionality test, output freshness |
-| [board.md](board.md) | Wave 1 (core) | Always | Harness-neutral `#426` content-free guard, 3-line ASK protocol, pre-edit notices |
+| [board.md](board.md) | Wave 1 (core) | Always | Harness-neutral board content-free guard, 3-line ASK protocol, pre-edit notices |
 | [instructions-structure.md](instructions-structure.md) | Wave 1 | On demand | Three-tier loading structure, public/exported privacy layers, update rule, precedence, drift guards |
 | [learning-protocol.md](learning-protocol.md) | Wave 1 companion | On demand | Event-driven retrospectives, four-destination routing, Tier-1 budgets, cold-start findability, runbook and metric ownership |
 | [delegation-and-slices.md](delegation-and-slices.md) | Wave 2 (code repos) | On demand | Context-preserving slices, Phase 0 design consensus, cross-family review/fix loop, Trust & Inform review gate, `VERIFY`, break-decider |
@@ -71,18 +71,22 @@ Shared deterministic tools shipped alongside Wave 1: `board_watch.py`,
 `heartbeat.py`. Invoke shared Python tools with `uv run` by default (never
 repo-local virtual environments or `pip install`).
 Vendor [the model policy](delegation-models.json),
-[its checker](../tools/delegation_models.py), and
-[the silent launcher](../tools/run_hidden.py) with `board_watch.py` and the
-delegation runbooks. Use their existing `common/` and `tools/` layout and
-record them in the Common Pack manifest. After model changes merge upstream,
-sync the fleet and replace copied local model tables with a link.
+[its checker](../tools/delegation_models.py),
+[the silent launcher](../tools/run_hidden.py), and
+[the heartbeat runner](../tools/heartbeat.py) (with
+[its sync checker](../tools/sync_common.py)) alongside `board_watch.py` and
+the delegation runbooks. `sync_common.py` enforces these companion files in
+the Common Pack manifest so adopting repos stay in sync cleanly. Use their
+existing `common/` and `tools/` layout and record them in `UPSTREAM.json`.
+After model changes merge upstream, sync the fleet and replace copied local
+model tables with a link.
 
 ## Standalone vendoring, tracking & PR-back runbook
 
 - **Standing read/sync authority:** Every authorized repo has standing
-  authority to read `johnshew/agent-standards` and vendor/sync
+  authority to read `<owner>/agent-standards` and vendor/sync
   `.agents/common/` and `.agents/tools/` at a pinned commit without a
-  per-item developer ask; writes to `johnshew/agent-standards` go via PR /
+  per-item developer ask; writes to `<owner>/agent-standards` go via PR /
   `cos`.
 - **Strictly content-free:** Never place personal data, work data, secrets,
   emails, local absolute paths, or domain-specific business facts in
@@ -94,16 +98,17 @@ sync the fleet and replace copied local model tables with a link.
 
 ### 1. Automatic tracking (zero LLM tokens)
 
-Hook `sync_common.py` into the repository's periodic check.
-`tools/heartbeat.py --manifest` is an upstream-specific example; vendored
-repositories should run the standalone command below (for example at session start):
+Pass `--manifest <abs-path-to-UPSTREAM.json>` to `board_watch.py` so it runs
+`heartbeat.py` as a non-blocking subprocess on persisted deadlines (emitting
+deduplicated `HEALTH` alerts on exit code `3`, silent when nominal), or run
+the standalone command below (for example at session start or in CI):
 
 ```bash
-python .agents/tools/sync_common.py --manifest .agents/common/UPSTREAM.json
+uv run --no-project --script .agents/tools/sync_common.py --manifest .agents/common/UPSTREAM.json
 ```
 
 - **Exit `0` (silent):** Local vendored files and `synced_sha` match
-  `johnshew/agent-standards@main`. No action needed.
+  `<owner>/agent-standards@main`. No action needed.
 - **Exit `1` (`MODIFIED` / `MISSING` vs. `UPSTREAM_AHEAD`):**
   - `MODIFIED` and `MISSING` **fail closed** (local fork or damaged vendored
     file) and should fail CI / checks until reconciled.
@@ -117,7 +122,7 @@ When `sync_common.py` reports `UPSTREAM_AHEAD local=<old> remote=<new>`:
 
 1. **Inspect the upstream commit log and changed files:**
    ```bash
-   gh api repos/johnshew/agent-standards/compare/<old>...<new> \
+   gh api repos/<owner>/agent-standards/compare/<old>...<new> \
      --jq '{commits: [.commits[] | "\(.sha[0:8]) \(.commit.message | split("\n")[0])"], files: [.files[].filename]}'
    ```
 2. **Review each changed file you vendor** (pull files listed in your
@@ -125,7 +130,7 @@ When `sync_common.py` reports `UPSTREAM_AHEAD local=<old> remote=<new>`:
    alongside `core-principles.md`; Wave 1 core repos do not need Wave 2
    files until ready):
    ```bash
-   gh api repos/johnshew/agent-standards/contents/<path>?ref=<new> --jq .content | base64 -d
+   gh api repos/<owner>/agent-standards/contents/<path>?ref=<new> --jq .content | base64 -d
    ```
 3. **Apply cleanly & subtract overlap:** Copy the reviewed updates into
    `.agents/common/` and `.agents/tools/`, delete any newly overlapping local
@@ -133,10 +138,10 @@ When `sync_common.py` reports `UPSTREAM_AHEAD local=<old> remote=<new>`:
    in `.agents/common/UPSTREAM.json`, run tests + `sync_common.py` (must exit
    `0`), and land via a normal local commit or PR.
 
-### 3. Proposing updates back to `johnshew/agent-standards`
+### 3. Proposing updates back to `<owner>/agent-standards`
 
 - **Contribution & merge policy:** Any team or coordinator may open a pull
-  request against `johnshew/agent-standards` from a feature branch; `coach`
+  request against `<owner>/agent-standards` from a feature branch; `coach`
   provides cross-family review; only `cos` merges to `main`. If no `coach`
   session is available, another cross-family reviewer or the developer
   reviews before `cos` merges; do not self-merge unreviewed substantive
@@ -144,11 +149,11 @@ When `sync_common.py` reports `UPSTREAM_AHEAD local=<old> remote=<new>`:
 
 When a repo discovers a generalizable lesson, harness quirk, or tool fix:
 
-1. Clone or branch `johnshew/agent-standards`, make the edit on a feature
+1. Clone or branch `<owner>/agent-standards`, make the edit on a feature
    branch, and run `python -m unittest discover -s tools` and
    `python -m unittest discover -s tests` plus
    `tools/board_post_check.py` on every edited Markdown file.
-2. Open a PR against `johnshew/agent-standards` (`main`). Fail-closed CI
+2. Open a PR against `<owner>/agent-standards` (`main`). Fail-closed CI
    verifies tests and content-free hygiene, and once reviewed and merged
    under the policy above, every other repo picks up the change on its next
    `sync_common.py` check.

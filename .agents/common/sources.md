@@ -44,19 +44,19 @@ ignores fenced examples and does not require a Sources section.
 
 ## Keys and results
 
-Live WorkIQ prefixes are case-sensitive: `message:` (Mail), `chatMessage:`
+Live provider prefixes are case-sensitive: `message:` (Mail), `chatMessage:`
 (Teams), `event:` (Calendar), `user:` and `person:` (People), and `onlineMeeting:`
 (transcript). Preserve the opaque ID after the colon. Keyless rows,
 `topic:<uuid>` keys, and repo-relative `.md` paths (including anchors) pass
-silently; knav treats paths as file links, not WorkIQ keys. URLs, custom keys,
+silently; topic viewers treat paths as file links, not live provider keys. URLs, custom keys,
 `msg:` personal-mailbox keys, and missing live IDs warn without failing.
 
-For legacy keys, knav rewrites supported `teams:chat:`, `teams:meeting:`, and
+For legacy keys, compatible viewers rewrite supported `teams:chat:`, `teams:meeting:`, and
 bare Teams chat keys, and can look up supported `teams:channel:` keys.
-It rewrites supported `mail:graph:` keys and can look up `mail:internet:`
+They rewrite supported `mail:graph:` keys and can look up `mail:internet:`
 keys. The checker reports these families without trying to resolve them.
 Legacy `calendar:` keys, including hashed and native forms, have no supported
-resolution route; new WorkIQ calendar citations use `event:`.
+resolution route; new live provider calendar citations use `event:`.
 
 ```text
 python tools/sources_check.py topic.md topics/
@@ -75,7 +75,7 @@ adopting the optional topic-format pack should run `check_topics.py`, which
 uses the same Sources row and key checks and also validates topic identity,
 About, addenda, footer placement, and citations.
 
-Use the shared fixtures in `tests/fixtures/sources.json` in `johnshew/agent-standards` to compare readers:
+Use the shared fixtures in `tests/fixtures/sources.json` in `<owner>/agent-standards` to compare readers:
 `body` holds Markdown, `valid` describes structural validity, and `rows` lists
 the expected line, label, and key for valid bodies. `diagnostics` is checker
 output as line, severity, and warning family (or `null` for errors).

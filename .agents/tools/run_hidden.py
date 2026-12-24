@@ -12,7 +12,7 @@ and Python trampolines launched under it never open a terminal window.
 
 from __future__ import annotations
 
-# Source: johnshew/workiq-cache@911e7d70:tools/run_hidden.py
+# Helper for launching hidden subprocesses on Windows without console popups.
 import argparse
 import contextlib
 import subprocess
