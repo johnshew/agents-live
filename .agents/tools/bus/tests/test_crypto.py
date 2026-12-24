@@ -62,7 +62,7 @@ def test_aes_gcm_round_trip_and_unique_nonces() -> None:
         topic="fleet.wake",
         sender="host-a",
         kind="wake",
-        payload={"ref": "board#426", "action": "poll"},
+        payload={"ref": "board#1", "action": "poll"},
     )
     enc1 = encrypt_envelope(env, key, ttl=3600)
     enc2 = encrypt_envelope(env, key, ttl=3600)
@@ -70,7 +70,7 @@ def test_aes_gcm_round_trip_and_unique_nonces() -> None:
     assert enc1.nonce != enc2.nonce
     assert enc1.ciphertext != enc2.ciphertext
     assert enc1.kid == key_id(key)
-    assert "board#426" not in enc1.to_json()
+    assert "board#1" not in enc1.to_json()
 
     dec = decrypt_envelope(enc1.with_seq(7), key)
     assert dec.id == env.id

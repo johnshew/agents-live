@@ -7,7 +7,7 @@
 
 Usage:
   python .agents/tools/board_read.py
-      [--repo johnshew/life] [--issue 426] [--gh-user johnshew]
+      [--repo owner/repo] [--issue 1] [--gh-user username]
       [--tail 10] [--since-id ID] [--since ISO8601]
       [--from ROLE]... [--to RECIPIENT]... [--re MSG_ID]...
       [--wait-for MSG_ID [--timeout 300] [--interval 15]]
@@ -49,9 +49,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Callable
 
-DEFAULT_REPO = "johnshew/life"
-DEFAULT_ISSUE = 426
-DEFAULT_GH_USER = "johnshew"
+DEFAULT_REPO = os.environ.get("AGENT_BOARD_REPO", "")
+DEFAULT_ISSUE = int(os.environ.get("AGENT_BOARD_ISSUE", "0") or 0)
+DEFAULT_GH_USER = os.environ.get("AGENT_GH_USER", "")
 DEFAULT_TAIL = 10
 DEFAULT_WAIT_TIMEOUT = 300.0
 DEFAULT_WAIT_INTERVAL = 15.0

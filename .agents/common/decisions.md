@@ -40,7 +40,7 @@ if there is an issue**:
 
 **Route questions through `cos` first:**
 - When a non-`cos` coordinator hits an open question or trade-off it would
-  otherwise ask the human owner, post an `ASK (TO: cos)` on `#426` first.
+  otherwise ask the human owner, post an `ASK (TO: cos)` on the executive board first.
 - `cos` makes most operational, reversible, and cross-repo calls directly
   and escalates to the human owner only when the characteristics warrant it
   (Human-Reserved actions, irreversible trade-offs, or genuine personal /

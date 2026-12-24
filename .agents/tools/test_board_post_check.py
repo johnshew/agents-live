@@ -127,17 +127,17 @@ class BoardPostCheckTests(unittest.TestCase):
         self.assertTrue(any("email" in v.lower() for v in violations))
 
     def test_host_qualified_addressees_allowed_and_real_email_still_blocked(self) -> None:
-        other_host = "host-8bd8d5c6" if LOCAL_HOST_TAG != "host-8bd8d5c6" else "host-bce24f2e"
+        other_host = "host-8bd8d5c6" if LOCAL_HOST_TAG != "host-8bd8d5c6" else "host-22222222"
         post = (
             f"[cos @ copilot | {LOCAL_HOST_TAG} | s-1a2b3c4d] STATUS cos-20 "
-            f"(TO: knav-coord@{other_host}, cos@{LOCAL_HOST_TAG}; "
-            f"CC: life@host-bce24f2e; FYI: coach@host-1db83383): ready.\n\n"
-            f"- Handed off to knav-coord@{other_host}.\n"
+            f"(TO: app-coord@{other_host}, cos@{LOCAL_HOST_TAG}; "
+            f"CC: hub@host-22222222; FYI: coach@host-11111111): ready.\n\n"
+            f"- Handed off to app-coord@{other_host}.\n"
         )
         self.assertEqual(check_post(post), [])
         self.assertEqual(extract_label(post), ("cos", 20))
 
-        email_lookalike = post + f"\n- Not a host tag: knav-coord@{other_host}.com\n"
+        email_lookalike = post + f"\n- Not a host tag: app-coord@{other_host}.com\n"
         violations = check_post(email_lookalike)
         self.assertTrue(any("email" in v.lower() for v in violations))
 
@@ -332,14 +332,14 @@ class BoardPostCheckTests(unittest.TestCase):
         post = "[cos @ copilot | host-6710b81e] ANNOUNCE cos-12 (TO: ALL): hi\n"
         violations = check_live_duplicate(
             post,
-            "johnshew/life#426",
+            "owner/repo#1",
             fetcher=lambda _ref: {"cos-12", "coach-17"},
         )
         self.assertTrue(any("cos-12" in v for v in violations))
         self.assertEqual(
             check_live_duplicate(
                 "[cos @ copilot | host-6710b81e] ASK cos-14 (TO: ALL): hi\n",
-                "johnshew/life#426",
+                "owner/repo#1",
                 fetcher=lambda _ref: {"cos-12", "coach-17"},
             ),
             [],
@@ -350,10 +350,10 @@ class BoardPostCheckTests(unittest.TestCase):
         self.assertEqual(tag, compute_host_tag("my-workstation"))
         self.assertRegex(tag, r"^host-[0-9a-f]{8}$")
         dated_post = (
-            f"[life-20261205 @ claude-code | {tag}] STATUS life-12 (TO: ALL): online.\n"
+            f"[hub-20261205 @ claude-code | {tag}] STATUS hub-12 (TO: ALL): online.\n"
         )
         self.assertEqual(check_post(dated_post, allow_host_mismatch=True), [])
-        self.assertEqual(extract_label(dated_post), ("life", 12))
+        self.assertEqual(extract_label(dated_post), ("hub", 12))
 
     def test_host_tag_matching_local_machine_passes(self) -> None:
         post = f"[cos @ copilot | {LOCAL_HOST_TAG} | s-1a2b3c4d] STATUS cos-10 (TO: ALL): ok.\n"
@@ -430,15 +430,15 @@ class BoardPostCheckTests(unittest.TestCase):
     def test_highest_role_label_on_issue(self) -> None:
         labels = {"cos-3", "cos-12", "cos-9", "coach-25", "cos-work-99"}
         self.assertEqual(
-            highest_role_label_on_issue("cos", "johnshew/life#426", fetcher=lambda _ref: labels),
+            highest_role_label_on_issue("cos", "owner/repo#1", fetcher=lambda _ref: labels),
             12,
         )
         self.assertEqual(
-            highest_role_label_on_issue("coach", "johnshew/life#426", fetcher=lambda _ref: labels),
+            highest_role_label_on_issue("coach", "owner/repo#1", fetcher=lambda _ref: labels),
             25,
         )
         self.assertEqual(
-            highest_role_label_on_issue("life", "johnshew/life#426", fetcher=lambda _ref: labels),
+            highest_role_label_on_issue("hub", "owner/repo#1", fetcher=lambda _ref: labels),
             0,
         )
 
@@ -605,7 +605,7 @@ class BoardPostCheckTests(unittest.TestCase):
                             "--seq-file",
                             str(seq_path),
                             "--check-issue",
-                            "johnshew/life#426",
+                            "owner/repo#1",
                         ]
                     )
             self.assertEqual(rc, 2)
@@ -635,13 +635,13 @@ class AccountIsolationTests(unittest.TestCase):
             mock.patch.object(board_post_check.subprocess, "run", side_effect=run),
         ):
             self.assertEqual(
-                fetch_issue_labels("johnshew/life#426", gh_user="johnshew"),
+                fetch_issue_labels("owner/repo#1", gh_user="octocat"),
                 {"cos-6"},
             )
             self.assertNotIn("GH_TOKEN", os.environ)
         self.assertEqual(
             calls[0][0],
-            ["gh", "auth", "token", "--hostname", "github.com", "--user", "johnshew"],
+            ["gh", "auth", "token", "--hostname", "github.com", "--user", "octocat"],
         )
         self.assertEqual(calls[1][1]["env"]["GH_TOKEN"], "test-token")
         self.assertFalse(
@@ -660,7 +660,7 @@ class AccountIsolationTests(unittest.TestCase):
             ) as run,
         ):
             self.assertEqual(
-                fetch_issue_labels("johnshew/life#426", gh_user="johnshew"),
+                fetch_issue_labels("owner/repo#1", gh_user="octocat"),
                 {"cos-6"},
             )
             self.assertEqual(os.environ["GH_TOKEN"], "explicit-test-token")

@@ -18,7 +18,7 @@ def _make_gql_node(
     *,
     body: str | None = None,
     created_at: str | None = None,
-    author: str = "johnshew",
+    author: str = "octocat",
 ) -> dict:
     ts = created_at or (
         datetime(2026, 12, 18, 0, 0, 0, tzinfo=UTC) + timedelta(minutes=cid)
@@ -28,7 +28,7 @@ def _make_gql_node(
         "createdAt": ts,
         "updatedAt": ts,
         "body": body if body is not None else f"[cos @ copilot | host-11111111 | s-aaaaaaaa] STATUS cos-{cid} (TO: ALL): Post {cid}",
-        "url": f"https://github.com/johnshew/life/issues/426#issuecomment-{cid}",
+        "url": f"https://github.com/owner/repo/issues/1#issuecomment-{cid}",
         "author": {"login": author},
     }
 
@@ -70,7 +70,7 @@ def _make_fake_graphql(nodes: list[dict]):
 class HeaderParsingAndFilterTests(unittest.TestCase):
     def test_parse_standard_header_fields(self) -> None:
         body = (
-            "[aspire @ copilot | host-bce24f2e | s-deadbeef] ANSWER aspire-6 "
+            "[aspire @ copilot | host-22222222 | s-deadbeef] ANSWER aspire-6 "
             "(TO: cos, coach; CC: life@host-8bd8d5c6; RE: cos-31, cos-32): Arrived in 39s\n"
             "- All checks green"
         )
@@ -125,7 +125,7 @@ class PaginationAndTailTests(unittest.TestCase):
         nodes = [_make_gql_node(i) for i in range(1, 251)]
         fake_gql, calls = _make_fake_graphql(nodes)
         with mock.patch.object(br, "_graphql_request", side_effect=fake_gql):
-            result = br.read_board_comments("johnshew/life", 426, "tok", tail=10)
+            result = br.read_board_comments("owner/repo", 1, "tok", tail=10)
         self.assertEqual([c["id"] for c in result], list(range(241, 251)))
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["last"], 10)
@@ -135,7 +135,7 @@ class PaginationAndTailTests(unittest.TestCase):
         nodes = [_make_gql_node(i) for i in range(1, 251)]
         fake_gql, calls = _make_fake_graphql(nodes)
         with mock.patch.object(br, "_graphql_request", side_effect=fake_gql):
-            result = br.read_board_comments("johnshew/life", 426, "tok", tail=150)
+            result = br.read_board_comments("owner/repo", 1, "tok", tail=150)
         self.assertEqual([c["id"] for c in result], list(range(101, 251)))
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0]["last"], 100)
@@ -144,7 +144,7 @@ class PaginationAndTailTests(unittest.TestCase):
 
     def test_tail_0_returns_empty_without_requests(self) -> None:
         with mock.patch.object(br, "_graphql_request") as gql:
-            result = br.read_board_comments("johnshew/life", 426, "tok", tail=0)
+            result = br.read_board_comments("owner/repo", 1, "tok", tail=0)
         self.assertEqual(result, [])
         gql.assert_not_called()
 
@@ -152,7 +152,7 @@ class PaginationAndTailTests(unittest.TestCase):
         nodes = [_make_gql_node(i) for i in range(1, 251)]
         fake_gql, calls = _make_fake_graphql(nodes)
         with mock.patch.object(br, "_graphql_request", side_effect=fake_gql):
-            result = br.read_board_comments("johnshew/life", 426, "tok", since_id=120)
+            result = br.read_board_comments("owner/repo", 1, "tok", since_id=120)
         self.assertEqual([c["id"] for c in result], list(range(121, 251)))
         # Stopped as soon as page containing id <= 120 was seen (2 pages: 151..250, 51..150)
         self.assertEqual(len(calls), 2)
@@ -161,7 +161,7 @@ class PaginationAndTailTests(unittest.TestCase):
         nodes = [_make_gql_node(i) for i in range(1, 251)]
         fake_gql, calls = _make_fake_graphql(nodes)
         with mock.patch.object(br, "_graphql_request", side_effect=fake_gql):
-            result = br.read_board_comments("johnshew/life", 426, "tok", since_id=245)
+            result = br.read_board_comments("owner/repo", 1, "tok", since_id=245)
         self.assertEqual([c["id"] for c in result], [246, 247, 248, 249, 250])
         self.assertEqual(len(calls), 1)
 
@@ -169,7 +169,7 @@ class PaginationAndTailTests(unittest.TestCase):
         nodes = [_make_gql_node(i) for i in range(1, 251)]
         fake_gql, _ = _make_fake_graphql(nodes)
         with mock.patch.object(br, "_graphql_request", side_effect=fake_gql):
-            result = br.read_board_comments("johnshew/life", 426, "tok", since_id=120, tail=3)
+            result = br.read_board_comments("owner/repo", 1, "tok", since_id=120, tail=3)
         self.assertEqual([c["id"] for c in result], [248, 249, 250])
 
     def test_filtered_tail_scans_backward_across_more_than_100_comments(self) -> None:
@@ -183,7 +183,7 @@ class PaginationAndTailTests(unittest.TestCase):
         fake_gql, calls = _make_fake_graphql(nodes)
         with mock.patch.object(br, "_graphql_request", side_effect=fake_gql):
             result = br.read_board_comments(
-                "johnshew/life",
+                "owner/repo",
                 426,
                 "tok",
                 tail=2,
@@ -202,7 +202,7 @@ class PaginationAndTailTests(unittest.TestCase):
                 "created_at": "2026-12-17T00:00:00Z",
                 "updated_at": "2026-12-18T12:05:00Z",
                 "body": "[cos @ copilot | host-11111111] STATE cos-1: Edited old state",
-                "user": {"login": "johnshew"},
+                "user": {"login": "octocat"},
             },
             # Exact boundary created_at == since must be excluded (strictly newer)
             {
@@ -210,14 +210,14 @@ class PaginationAndTailTests(unittest.TestCase):
                 "created_at": "2026-12-18T12:00:00Z",
                 "updated_at": "2026-12-18T12:00:00Z",
                 "body": "[cos @ copilot | host-11111111] STATUS cos-20: Boundary",
-                "user": {"login": "johnshew"},
+                "user": {"login": "octocat"},
             },
             {
                 "id": 21,
                 "created_at": "2026-12-18T12:00:01Z",
                 "updated_at": "2026-12-18T12:00:01Z",
                 "body": "[life @ claude | host-22222222] STATUS life-21 (TO: cos): Newer 1",
-                "user": {"login": "johnshew"},
+                "user": {"login": "octocat"},
             },
         ]
         page2 = [
@@ -226,7 +226,7 @@ class PaginationAndTailTests(unittest.TestCase):
                 "created_at": "2026-12-18T12:02:00Z",
                 "updated_at": "2026-12-18T12:02:00Z",
                 "body": "[life @ claude | host-22222222] STATUS life-22 (TO: cos): Newer 2",
-                "user": {"login": "johnshew"},
+                "user": {"login": "octocat"},
             },
         ]
 
@@ -249,7 +249,7 @@ class PaginationAndTailTests(unittest.TestCase):
         responses = [
             _FakeResp(
                 page1,
-                link='<https://api.github.com/repos/johnshew/life/issues/426/comments?per_page=100&since=2026-12-18T12%3A00%3A00Z&page=2>; rel="next"',
+                link='<https://api.github.com/repos/owner/repo/issues/1/comments?per_page=100&since=2026-12-18T12%3A00%3A00Z&page=2>; rel="next"',
             ),
             _FakeResp(page2),
         ]
@@ -260,7 +260,7 @@ class PaginationAndTailTests(unittest.TestCase):
 
         with mock.patch.object(br.urllib.request, "urlopen", side_effect=fake_urlopen):
             result = br.read_board_comments(
-                "johnshew/life",
+                "owner/repo",
                 426,
                 "tok",
                 since_dt=br.parse_iso_utc("2026-12-18T12:00:00Z"),
@@ -283,7 +283,7 @@ class WaitForTests(unittest.TestCase):
         slept: list[float] = []
         with mock.patch.object(br, "_graphql_request", side_effect=fake_gql):
             hits = br.wait_for_reply(
-                "johnshew/life",
+                "owner/repo",
                 426,
                 "tok",
                 msg_id="cos-10",
@@ -329,7 +329,7 @@ class WaitForTests(unittest.TestCase):
 
         with mock.patch.object(br, "_graphql_request", side_effect=dynamic_gql):
             hits = br.wait_for_reply(
-                "johnshew/life",
+                "owner/repo",
                 426,
                 "tok",
                 msg_id="cos-50",
@@ -357,7 +357,7 @@ class WaitForTests(unittest.TestCase):
 
         with mock.patch.object(br, "_graphql_request", side_effect=fake_gql):
             hits = br.wait_for_reply(
-                "johnshew/life",
+                "owner/repo",
                 426,
                 "tok",
                 msg_id="cos-99",
@@ -378,20 +378,20 @@ class TokenResolutionTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"GH_TOKEN": "env-tok"}, clear=True),
             mock.patch.object(br.subprocess, "run", return_value=ok) as run,
         ):
-            self.assertEqual(br.resolve_gh_token("johnshew"), "stored-tok")
+            self.assertEqual(br.resolve_gh_token("octocat"), "stored-tok")
             self.assertNotIn("GH_TOKEN", run.call_args.kwargs["env"])
 
     def test_falls_back_to_copilot_account_env_var_before_gh_token(self) -> None:
         absent = subprocess.CompletedProcess([], 1, "", "no oauth token\n")
         env = {
-            "COPILOT_GH_ACCOUNT_github_2E_com_johnshew": "copilot-acct-tok",
+            "COPILOT_GH_ACCOUNT_github_2E_com_octocat": "copilot-acct-tok",
             "GH_TOKEN": "generic-gh-tok",
         }
         with (
             mock.patch.dict(os.environ, env, clear=True),
             mock.patch.object(br.subprocess, "run", return_value=absent),
         ):
-            self.assertEqual(br.resolve_gh_token("johnshew"), "copilot-acct-tok")
+            self.assertEqual(br.resolve_gh_token("octocat"), "copilot-acct-tok")
 
     def test_falls_back_to_gh_token_when_stored_absent(self) -> None:
         absent = subprocess.CompletedProcess([], 1, "", "no oauth token\n")
@@ -399,7 +399,7 @@ class TokenResolutionTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"GH_TOKEN": "env-tok"}, clear=True),
             mock.patch.object(br.subprocess, "run", return_value=absent),
         ):
-            self.assertEqual(br.resolve_gh_token("johnshew"), "env-tok")
+            self.assertEqual(br.resolve_gh_token("octocat"), "env-tok")
 
     def test_raises_without_leaking_secrets_when_no_token_available(self) -> None:
         absent = subprocess.CompletedProcess([], 1, "", "no oauth token\n")
@@ -408,7 +408,7 @@ class TokenResolutionTests(unittest.TestCase):
             mock.patch.object(br.subprocess, "run", return_value=absent),
             self.assertRaises(RuntimeError),
         ):
-            br.resolve_gh_token("johnshew")
+            br.resolve_gh_token("octocat")
 
 
 class OutputAndCliTests(unittest.TestCase):
@@ -418,8 +418,8 @@ class OutputAndCliTests(unittest.TestCase):
                 "id": 77,
                 "created_at": "2026-12-18T12:00:00Z",
                 "updated_at": "2026-12-18T12:00:00Z",
-                "html_url": "https://github.com/johnshew/life/issues/426#issuecomment-77",
-                "user": {"login": "johnshew"},
+                "html_url": "https://github.com/owner/repo/issues/1#issuecomment-77",
+                "user": {"login": "octocat"},
                 "body": (
                     "[aspire @ copilot | host-11111111] ANSWER aspire-6 (TO: cos; RE: cos-31): "
                     "Checked C:\\secret\\path\n- Second line"
@@ -433,7 +433,7 @@ class OutputAndCliTests(unittest.TestCase):
         self.assertNotIn("Second line", compact)
 
         full = br.render_output(comments, full=True)
-        self.assertIn("--- #77 | 2026-12-18T12:00:00Z | @johnshew ---", full)
+        self.assertIn("--- #77 | 2026-12-18T12:00:00Z | @octocat ---", full)
         self.assertIn("- Second line", full)
 
         parsed_json = json.loads(br.render_output(comments, as_json=True))
@@ -453,7 +453,7 @@ class OutputAndCliTests(unittest.TestCase):
             mock.patch("sys.stdout", stdout),
             mock.patch("sys.stderr", stderr),
         ):
-            rc = br.main(["--wait-for", "cos-10", "--timeout", "1", "--interval", "0.5"])
+            rc = br.main(["--repo", "owner/repo", "--issue", "1", "--wait-for", "cos-10", "--timeout", "1", "--interval", "0.5"])
         self.assertEqual(rc, 1)
         self.assertIn("Timed out", stderr.getvalue())
         self.assertEqual(stdout.getvalue(), "")
@@ -465,8 +465,8 @@ class OutputAndCliTests(unittest.TestCase):
                 "id": 99,
                 "created_at": "2026-12-18T12:34:56Z",
                 "updated_at": "2026-12-18T12:34:56Z",
-                "html_url": "https://github.com/johnshew/life/issues/426#issuecomment-99",
-                "user": {"login": "johnshew"},
+                "html_url": "https://github.com/owner/repo/issues/1#issuecomment-99",
+                "user": {"login": "octocat"},
                 "body": "[cos @ copilot | host-11111111] STATUS cos-99 (TO: ALL): Green",
             }
         ]
@@ -475,7 +475,7 @@ class OutputAndCliTests(unittest.TestCase):
             mock.patch.object(br, "read_board_comments", return_value=sample),
             mock.patch("sys.stdout", stdout),
         ):
-            rc = br.main(["--tail", "1", "--json"])
+            rc = br.main(["--repo", "owner/repo", "--issue", "1", "--tail", "1", "--json"])
         self.assertEqual(rc, 0)
         data = json.loads(stdout.getvalue())
         self.assertEqual(data[0]["id"], 99)
@@ -484,7 +484,7 @@ class OutputAndCliTests(unittest.TestCase):
     def test_cli_rejects_invalid_since_with_exit_2(self) -> None:
         stderr = io.StringIO()
         with mock.patch("sys.stderr", stderr):
-            rc = br.main(["--since", "not-a-timestamp"])
+            rc = br.main(["--repo", "owner/repo", "--issue", "1", "--since", "not-a-timestamp"])
         self.assertEqual(rc, 2)
         self.assertIn("invalid ISO-8601", stderr.getvalue())
 

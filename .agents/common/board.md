@@ -26,11 +26,11 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   headline; this does not change its blocking checks or exit codes.
 - **Superseding posts:** If a post reverses or supersedes an earlier post,
   say so explicitly on line 1 and name the earlier label (for example,
-  `supersedes life-38`). Do not leave readers to reconcile contradictory
+  `supersedes coord-38`). Do not leave readers to reconcile contradictory
   headlines from body text alone.
-- **Logical role (`<role>`):** Always use the logical role name (`cos`,
-  `life`, `johnshew-notes`, `workiq-cache`, `knav-coord`, `agents-live`,
-  `contrac`, `coach`, `dev-assistant`) both in the header and in `(TO: ...)`.
+- **Logical role (`<role>`):** Always use the logical role name (for example,
+  `cos`, `coach`, `dev-assistant`, or your repository's coordinator role such as
+  `app-coord`, `cache`, `notes`) both in the header and in `(TO: ...)`.
   `dev-assistant` is the developer communications assistant: it routes
   requests through `cos` by default. `cos` may instruct it to route directly
   to a team coordinator whenever direct routing is more efficient.
@@ -103,7 +103,7 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   it does not fetch recent comments. Full-history `--check-issue` scans
   belong in a worker, not a responsive coordinator turn (see section 6).
   For those worker scans, pass `--check-issue <owner>/<repo>#<issue>` for
-  the same receiving board and `--gh-user johnshew`, and bind the per-process
+  the same receiving board and `--gh-user <account>`, and bind the per-process
   token as in section 6; an inherited token can otherwise override account
   selection.
 - **Launch announcement line:** On launch or handoff, post one line naming
@@ -116,13 +116,14 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   `<YYYY-MM-DD HH:MM:SS> UTC` if two launch in the same minute on one
   machine).
 - **Machine nicknames:** Use anonymized `host-<8hex>` tags on the board and
-  plain nicknames in conversation — never real computer names:
+  plain nicknames in conversation — never real computer names. Keep the
+  fleet's actual tag-to-nickname mapping in your private coordinator repo
+  (example shape):
 
   | Host tag | Machine nickname |
   | --- | --- |
-  | `host-1db83383` | chief-of-staff machine |
-  | `host-8bd8d5c6` | cache machine |
-  | `host-bce24f2e` | notes machine |
+  | `host-11111111` | primary machine |
+  | `host-22222222` | secondary machine |
 
 - **Talking to the developer:** Identify a coordinator in plain words using
   its team, machine nickname, and role (never a host tag, session tag, label,
@@ -197,10 +198,10 @@ dated-instance convention `<role>-<YYYYMMDD>`).
 
 - **Keep `STATE` present and current in the same step.** Every active posting
   role, including every coordinator role, must maintain one canonical
-  `STATE` comment on `#426`, linked from the issue body for direct lookup.
+  `STATE` comment on the board, linked from the issue body for direct lookup.
   Coordinators sharing a role share that comment; the master remains its
   sole editor. Audits and heartbeats must flag active roles posting on
-  `#426` without any `STATE`, not merely compare ages of existing comments.
+  the board without any `STATE`, not merely compare ages of existing comments.
   In the same step as any status-changing post, update `STATE` with the
   current status, last label,
   active sessions and lanes, watcher health, open asks/blockers, and next
@@ -396,7 +397,7 @@ turns and an independent sweep can still surface it.
 
   ```powershell
   Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
-  $env:GH_TOKEN = gh auth token --hostname github.com --user johnshew
+  $env:GH_TOKEN = gh auth token --hostname github.com --user <account>
   if ($LASTEXITCODE -ne 0 -or -not $env:GH_TOKEN) { throw 'Token lookup failed' }
   ```
 
@@ -404,16 +405,16 @@ turns and an independent sweep can still surface it.
 
   ```bash
   unset GITHUB_TOKEN
-  GH_TOKEN=$(gh auth token --hostname github.com --user johnshew) || exit
+  GH_TOKEN=$(gh auth token --hostname github.com --user <account>) || exit
   test -n "$GH_TOKEN" || exit 1
   export GH_TOKEN
   ```
 
   If identity is uncertain, verify `gh api user --jq .login` returns
-  `johnshew` before proceeding. Never print the token or persist it in files.
+  `<account>` before proceeding. Never print the token or persist it in files.
 - **Copilot CLI Linux token-only containers:** A container may have only
   `GH_TOKEN` or `GITHUB_TOKEN`, with no stored `gh` credential. For an explicit
-  expected account (`board_watch.py --gh-user johnshew`), `resolve_gh_token` first
+  expected account (`board_watch.py --gh-user <account>`), `resolve_gh_token` first
   looks up that account's stored credential with inherited token overrides
   removed. Only the exact `gh` diagnostic confirming that account's stored
   credential is absent permits an environment-token fallback. Prefer nonempty
@@ -434,8 +435,8 @@ turns and an independent sweep can still surface it.
   hand-roll ad-hoc `gh api .../issues/<n>/comments` one-liners (GitHub's REST
   issue-comments endpoint silently ignores `sort` and `direction` and returns
   the oldest comments). Use `python .agents/tools/board_read.py` instead:
-  - Latest N comments: `python .agents/tools/board_read.py --tail 10`
-    (defaults to `--repo johnshew/life --issue 426`; uses GraphQL backward
+  - Latest N comments: `python .agents/tools/board_read.py --repo <owner>/<repo> --issue <N> --tail 10`
+    (or set `AGENT_BOARD_REPO` / `AGENT_BOARD_ISSUE`; uses GraphQL backward
     pagination so even boards with hundreds of comments return the actual
     newest posts in one request).
   - Strictly newer comments: `--since-id <comment_id>` or `--since <ISO8601>`.
@@ -471,9 +472,9 @@ executive board:
 
 | Tier | Board | Scope |
 | --- | --- | --- |
-| Executive | `johnshew/life#426` | Cross-org coordination (`cos`, `coach`, cross-repo blockers, fleet health check-ins, and the role/board registry) |
-| Standards | `johnshew/agent-standards#29` | Common Pack evolution, shared tooling changes, and multi-board protocol discussions |
-| Project | Per-repo board (e.g., `johnshew/contrac#88`) | Project-local `CLAIM`/`RELEASE`, slice reviews, and build/release chatter |
+| Executive | `<owner>/<hub-repo>#<N>` | Cross-org coordination (`cos`, `coach`, cross-repo blockers, fleet health check-ins, and the role/board registry) |
+| Standards | `<owner>/agent-standards#<N>` | Common Pack evolution, shared tooling changes, and multi-board protocol discussions |
+| Project | Per-repo board (e.g., `<owner>/<project>#<N>`) | Project-local `CLAIM`/`RELEASE`, slice reviews, and build/release chatter |
 
 - **Protocol parity:** Every board follows the same rules in sections 1–6
   (content-free guard via `board_post_check.py`, session tags, per-process
@@ -485,14 +486,14 @@ executive board:
   do not reuse the source board's reservation.
 - **Routing rules:**
   - Keep project-local work (`CLAIM`/`RELEASE`, slice reviews, local
-    build/release updates) on the project board rather than `#426`.
+    build/release updates) on the project board rather than the executive board.
   - Name explicit `TO:` roles on cross-repo or standards `ASK`s rather than
     relying on bare `TO: ALL` when specific coordinators need to answer.
-  - Cross-post time-sensitive cross-repo or standards `ASK`s to
-    `johnshew/life#426` until multi-board watching is standard across the
+  - Cross-post time-sensitive cross-repo or standards `ASK`s to the
+    executive board until multi-board watching is standard across the
     fleet.
 - **Watcher standard:** Run one child watcher per board (passing
-  `--only-to <role>` on `johnshew/life#426` so executive traffic stays scoped
+  `--only-to <role>` on the executive board so executive traffic stays scoped
   to your role; `cos` and `coach` remain unfiltered per the section 1
   mistyped-addressee safety net) with a separate `--state` file per board.
   Native multi-board configuration in `board_watch.py` is a future option

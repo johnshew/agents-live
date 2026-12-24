@@ -100,7 +100,7 @@ class BoardPostTests(unittest.TestCase):
                     "--body-file",
                     str(body_file),
                     "--repo",
-                    "johnshew/life",
+                    "owner/repo",
                     "--issue",
                     "426",
                     "--seq-file",
@@ -121,7 +121,7 @@ class BoardPostTests(unittest.TestCase):
                     or {
                         "id": 777001,
                         "created_at": "2026-12-20T18:00:00Z",
-                        "html_url": "https://github.com/johnshew/life/issues/426#issuecomment-777001",
+                        "html_url": "https://github.com/owner/repo/issues/1#issuecomment-777001",
                     }
                 ),
                 wake_fn=lambda **kw: wakes.append(kw) or (True, None),

@@ -411,7 +411,7 @@ class HeartbeatTests(unittest.TestCase):
         # First drift pass reports MODIFIED and UPSTREAM_AHEAD.
         drift_msgs = [
             "MODIFIED .agents/common/board.md (common/board.md)",
-            "UPSTREAM_AHEAD johnshew/agent-standards@main: local=11112222 remote=99998888",
+            "UPSTREAM_AHEAD owner/agent-standards@main: local=11112222 remote=99998888",
         ]
         buf = io.StringIO()
         code = heartbeat.run_heartbeat(

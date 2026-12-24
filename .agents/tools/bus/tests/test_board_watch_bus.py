@@ -31,7 +31,7 @@ def test_encrypted_bus_wake_end_to_end_and_poll_dedup(tmp_path: Path) -> None:
     """Real AES-256-GCM publish_board_wake -> AzureBusWakeListener -> run_watcher, then poll dedup."""
     transport = InMemoryTransport()
     key = decode_key(generate_key())
-    topic = bw.default_bus_topic("johnshew/life", 426)
+    topic = bw.default_bus_topic("owner/repo", 1)
 
     state_path = tmp_path / "board-watch-state.json"
     bw.save_state(state_path, {"last_comment_id": 200, "since": "2026-12-18T12:00:00Z"})
@@ -45,12 +45,12 @@ def test_encrypted_bus_wake_end_to_end_and_poll_dedup(tmp_path: Path) -> None:
     def _publisher() -> None:
         time.sleep(0.05)
         published = bw.publish_board_wake(
-            repo="johnshew/life",
-            issue=426,
-            sender="host-bce24f2e",
+            repo="owner/repo",
+            issue=1,
+            sender="host-secondary",
             comment_id=201,
             created_at="2026-12-18T12:01:00Z",
-            first_line="[knav @ copilot | host-bce24f2e | s-22222222] HANDOFF (TO: cos): done",
+            first_line="[worker @ copilot | host-secondary | s-22222222] HANDOFF (TO: cos): done",
             topic=topic,
             bus_factory=lambda: AgentBus(transport, key),
         )
@@ -62,8 +62,8 @@ def test_encrypted_bus_wake_end_to_end_and_poll_dedup(tmp_path: Path) -> None:
     sleeps: list[float] = []
     out = io.StringIO()
     rc = bw.run_watcher(
-        repo="johnshew/life",
-        issue=426,
+        repo="owner/repo",
+        issue=1,
         state_path=state_path,
         ignore_prefixes=(),
         interval=60,
@@ -85,14 +85,14 @@ def test_encrypted_bus_wake_end_to_end_and_poll_dedup(tmp_path: Path) -> None:
     assert sleeps == []
     assert out.getvalue().strip() == (
         "BOARD 201 2026-12-18T12:01:00Z "
-        "[knav @ copilot | host-bce24f2e | s-22222222] HANDOFF (TO: cos): done"
+        "[worker @ copilot | host-secondary | s-22222222] HANDOFF (TO: cos): done"
     )
 
     # Next GitHub fallback poll sees comment 201 and does NOT emit it a second time.
     out2 = io.StringIO()
     rc2 = bw.run_watcher(
-        repo="johnshew/life",
-        issue=426,
+        repo="owner/repo",
+        issue=1,
         state_path=state_path,
         ignore_prefixes=(),
         interval=60,
@@ -105,7 +105,7 @@ def test_encrypted_bus_wake_end_to_end_and_poll_dedup(tmp_path: Path) -> None:
             [
                 _comment(
                     201,
-                    "[knav @ copilot | host-bce24f2e | s-22222222] HANDOFF (TO: cos): done",
+                    "[worker @ copilot | host-secondary | s-22222222] HANDOFF (TO: cos): done",
                 )
             ],
         ),
@@ -137,7 +137,7 @@ def test_azure_bus_listener_disconnect_triggers_automatic_poll_fallback(tmp_path
     bw.save_state(state_path, {"last_comment_id": 300, "since": "2026-12-18T12:00:00Z"})
 
     listener = bw.AzureBusWakeListener(
-        topic="board.johnshew.life.426",
+        topic="board.owner.repo.1",
         state_path=state_path,
         bus_factory=_FailingBus,
     )
@@ -154,8 +154,8 @@ def test_azure_bus_listener_disconnect_triggers_automatic_poll_fallback(tmp_path
     sleeps: list[float] = []
     out = io.StringIO()
     rc = bw.run_watcher(
-        repo="johnshew/life",
-        issue=426,
+        repo="owner/repo",
+        issue=1,
         state_path=state_path,
         ignore_prefixes=(),
         interval=15,
@@ -238,7 +238,7 @@ def test_persistent_bus_spool_delivers_burst_across_watcher_restarts_with_zero_p
     """Burst replies published while board_watch.py exits and restarts all arrive via source=bus."""
     transport = InMemoryTransport()
     key = decode_key(generate_key())
-    topic = bw.default_bus_topic("johnshew/life", 426)
+    topic = bw.default_bus_topic("owner/repo", 1)
 
     state_path = tmp_path / "board-watch-state.json"
     timing_log = tmp_path / "board-timing.jsonl"
@@ -270,8 +270,8 @@ def test_persistent_bus_spool_delivers_burst_across_watcher_restarts_with_zero_p
         def _publish_reply(cid: int, role: str) -> None:
             now_iso = bw.utc_now_ms()
             ok = bw.publish_board_wake(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 sender=f"{role}-host",
                 comment_id=cid,
                 created_at=now_iso,
@@ -308,8 +308,8 @@ def test_persistent_bus_spool_delivers_burst_across_watcher_restarts_with_zero_p
         pub1.start()
         out1 = io.StringIO()
         rc1 = bw.run_watcher(
-            repo="johnshew/life",
-            issue=426,
+            repo="owner/repo",
+            issue=1,
             state_path=state_path,
             ignore_prefixes=(),
             interval=60,
@@ -350,8 +350,8 @@ def test_persistent_bus_spool_delivers_burst_across_watcher_restarts_with_zero_p
 
         out2 = io.StringIO()
         rc2 = bw.run_watcher(
-            repo="johnshew/life",
-            issue=426,
+            repo="owner/repo",
+            issue=1,
             state_path=state_path,
             ignore_prefixes=(),
             interval=60,
@@ -381,8 +381,8 @@ def test_persistent_bus_spool_delivers_burst_across_watcher_restarts_with_zero_p
         pub5.start()
         out3 = io.StringIO()
         rc3 = bw.run_watcher(
-            repo="johnshew/life",
-            issue=426,
+            repo="owner/repo",
+            issue=1,
             state_path=state_path,
             ignore_prefixes=(),
             interval=60,
@@ -419,8 +419,8 @@ def test_persistent_bus_spool_delivers_burst_across_watcher_restarts_with_zero_p
         # Subsequent GitHub poll seeing all 5 comments produces zero duplicates.
         out_poll = io.StringIO()
         rc_poll = bw.run_watcher(
-            repo="johnshew/life",
-            issue=426,
+            repo="owner/repo",
+            issue=1,
             state_path=state_path,
             ignore_prefixes=(),
             interval=60,
@@ -459,7 +459,7 @@ def test_bus_spool_daemon_single_instance_locking_and_topic_check(tmp_path: Path
     """Only one spool daemon holds the lock; ensure_bus_spool_daemon reuses live owner."""
     transport = InMemoryTransport()
     key = decode_key(generate_key())
-    topic = "board.johnshew.life.426"
+    topic = "board.owner.repo.1"
     state_path = tmp_path / "board-watch-state.json"
 
     stop_ev = threading.Event()
@@ -528,7 +528,7 @@ def test_bus_spool_compaction_preserves_cursor_and_avoids_duplicates(tmp_path: P
     """When the JSONL spool compacts to fewer bytes, SpoolBusWakeListener rescans safely."""
     transport = InMemoryTransport()
     key = decode_key(generate_key())
-    topic = "board.johnshew.life.426"
+    topic = "board.owner.repo.1"
     state_path = tmp_path / "board-watch-state.json"
 
     stop_ev = threading.Event()
@@ -610,7 +610,7 @@ def test_bus_spool_error_triggers_automatic_poll_fallback(tmp_path: Path) -> Non
         def close(self) -> None:
             pass
 
-    topic = "board.johnshew.life.426"
+    topic = "board.owner.repo.1"
     state_path = tmp_path / "board-watch-state.json"
     bw.save_state(state_path, {"last_comment_id": 600, "since": "2026-12-21T10:00:00Z"})
 
@@ -642,8 +642,8 @@ def test_bus_spool_error_triggers_automatic_poll_fallback(tmp_path: Path) -> Non
     sleeps: list[float] = []
     out = io.StringIO()
     rc = bw.run_watcher(
-        repo="johnshew/life",
-        issue=426,
+        repo="owner/repo",
+        issue=1,
         state_path=state_path,
         ignore_prefixes=(),
         interval=15,
@@ -670,7 +670,7 @@ def test_bus_spool_daemon_idle_shutdown_and_clean_restart(tmp_path: Path) -> Non
     """Idle spool daemon exits cleanly, clears lock PID, and ensure_bus_spool_daemon resets status."""
     transport = InMemoryTransport()
     key = decode_key(generate_key())
-    topic = "board.johnshew.life.426"
+    topic = "board.owner.repo.1"
     state_path = tmp_path / "board-watch-state.json"
     bw.save_state(state_path, {"last_comment_id": 700, "since": "2026-12-21T10:00:00Z"})
 
@@ -718,7 +718,7 @@ def test_bus_spool_compaction_equal_and_larger_replacement_including_line_bounda
     tmp_path: Path,
 ) -> None:
     """Compaction to an equal/larger file (or with offset on a line boundary) never skips IDs."""
-    topic = "board.johnshew.life.426"
+    topic = "board.owner.repo.1"
     state_path = tmp_path / "board-watch-state.json"
     spool_path = bw.bus_spool_path(state_path)
 
@@ -795,7 +795,7 @@ def test_bus_spool_steady_traffic_reconciles_github_only_comment_when_poll_due(
     """Under steady bus traffic, periodic GitHub reconciliation still delivers poll-only posts."""
     transport = InMemoryTransport()
     key = decode_key(generate_key())
-    topic = "board.johnshew.life.426"
+    topic = "board.owner.repo.1"
     state_path = tmp_path / "board-watch-state.json"
     bw.save_state(
         state_path,
@@ -856,8 +856,8 @@ def test_bus_spool_steady_traffic_reconciles_github_only_comment_when_poll_due(
             )
             out = io.StringIO()
             rc = bw.run_watcher(
-                repo="johnshew/life",
-                issue=426,
+                repo="owner/repo",
+                issue=1,
                 state_path=state_path,
                 ignore_prefixes=(),
                 interval=60,
@@ -880,6 +880,8 @@ def test_bus_spool_steady_traffic_reconciles_github_only_comment_when_poll_due(
                 first_line=f"[aspire @ copilot] STATUS (TO: cos): bus wake {seq}",
                 body=f"[aspire @ copilot] STATUS (TO: cos): bus wake {seq}\nbody {seq}",
                 created_at=ts,
+                repo="owner/repo",
+                issue=1,
                 topic=topic,
                 bus_factory=lambda: AgentBus(transport, key),
             )
@@ -899,6 +901,8 @@ def test_bus_spool_steady_traffic_reconciles_github_only_comment_when_poll_due(
             first_line="[aspire @ copilot] STATUS (TO: cos): bus wake 3",
             body="[aspire @ copilot] STATUS (TO: cos): bus wake 3\nbody 3",
             created_at="2026-12-21T10:01:05Z",
+            repo="owner/repo",
+            issue=1,
             topic=topic,
             bus_factory=lambda: AgentBus(transport, key),
         )
@@ -922,6 +926,8 @@ def test_bus_spool_steady_traffic_reconciles_github_only_comment_when_poll_due(
             first_line="[aspire @ copilot] STATUS (TO: cos): bus wake 4",
             body="[aspire @ copilot] STATUS (TO: cos): bus wake 4\nbody 4",
             created_at="2026-12-21T10:01:10Z",
+            repo="owner/repo",
+            issue=1,
             topic=topic,
             bus_factory=lambda: AgentBus(transport, key),
         )
@@ -944,7 +950,7 @@ def test_bus_spool_daemon_idle_shutdown_ignores_incoming_bus_traffic(tmp_path: P
 
     transport = InMemoryTransport()
     key = decode_key(generate_key())
-    topic = "board.johnshew.life.426"
+    topic = "board.owner.repo.1"
     state_path = tmp_path / "board-watch-state.json"
     bw.save_state(state_path, {"last_comment_id": 750, "since": "2026-12-21T10:00:00Z"})
 
@@ -1011,7 +1017,7 @@ def test_bus_spool_real_detached_daemon_survives_process_exits_with_multi_second
 
     key_b64 = generate_key()
     key_bytes = decode_key(key_b64)
-    topic = "board.johnshew.life.426"
+    topic = "board.owner.repo.1"
 
     ws_lock = threading.Lock()
     ws_clients: list[Any] = []
@@ -1166,9 +1172,9 @@ def test_bus_spool_real_detached_daemon_survives_process_exits_with_multi_second
             sys.executable,
             str(harness),
             "--repo",
-            "johnshew/life",
+            "owner/repo",
             "--issue",
-            "426",
+            "1",
             "--state",
             str(state_path),
             "--timing-log",
@@ -1194,6 +1200,8 @@ def test_bus_spool_real_detached_daemon_survives_process_exits_with_multi_second
             first_line=f"[aspire @ copilot] STATUS (TO: cos): {text}",
             body=f"[aspire @ copilot] STATUS (TO: cos): {text}\ndetail {cid}",
             created_at=bw.utc_now_ms(),
+            repo="owner/repo",
+            issue=1,
             topic=topic,
             bus_factory=lambda: bus,
         )
@@ -1294,7 +1302,7 @@ def test_bus_spool_legacy_state_without_last_poll_utc_reconciles_github_only_com
     """Legacy checkpoints lacking last_poll_utc still reconcile GitHub even on a busy restart."""
     transport = InMemoryTransport()
     key = decode_key(generate_key())
-    topic = "board.johnshew.life.426"
+    topic = "board.owner.repo.1"
     state_path = tmp_path / "board-watch-state.json"
     # Legacy state: has fresh last_check_utc but NO last_poll_utc key.
     bw.save_state(
@@ -1345,6 +1353,8 @@ def test_bus_spool_legacy_state_without_last_poll_utc_reconciles_github_only_com
             first_line="[aspire @ copilot] STATUS (TO: cos): bus wake 1",
             body="[aspire @ copilot] STATUS (TO: cos): bus wake 1\nbody 1",
             created_at="2026-12-21T10:00:05Z",
+            repo="owner/repo",
+            issue=1,
             topic=topic,
             bus_factory=lambda: AgentBus(transport, key),
         )
@@ -1360,8 +1370,8 @@ def test_bus_spool_legacy_state_without_last_poll_utc_reconciles_github_only_com
         )
         out1 = io.StringIO()
         rc1 = bw.run_watcher(
-            repo="johnshew/life",
-            issue=426,
+            repo="owner/repo",
+            issue=1,
             state_path=state_path,
             ignore_prefixes=(),
             interval=60,
@@ -1392,6 +1402,8 @@ def test_bus_spool_legacy_state_without_last_poll_utc_reconciles_github_only_com
             first_line="[aspire @ copilot] STATUS (TO: cos): bus wake 2",
             body="[aspire @ copilot] STATUS (TO: cos): bus wake 2\nbody 3",
             created_at="2026-12-21T10:00:15Z",
+            repo="owner/repo",
+            issue=1,
             topic=topic,
             bus_factory=lambda: AgentBus(transport, key),
         )
@@ -1409,8 +1421,8 @@ def test_bus_spool_legacy_state_without_last_poll_utc_reconciles_github_only_com
         )
         out2 = io.StringIO()
         rc2 = bw.run_watcher(
-            repo="johnshew/life",
-            issue=426,
+            repo="owner/repo",
+            issue=1,
             state_path=state_path,
             ignore_prefixes=(),
             interval=60,
@@ -1477,7 +1489,7 @@ def test_ensure_bus_spool_daemon_win32_creationflags_never_uses_detached_process
 
     ok, err = bw.ensure_bus_spool_daemon(
         state_path=state_path,
-        topic="board.johnshew.life.426",
+        topic="board.owner.repo.1",
         idle_seconds=300,
         popen_fn=_fake_popen,
     )
@@ -1515,7 +1527,7 @@ def test_ensure_bus_spool_daemon_win32_breakaway_winerror5_fallback(
 
     ok, err = bw.ensure_bus_spool_daemon(
         state_path=state_path,
-        topic="board.johnshew.life.426",
+        topic="board.owner.repo.1",
         idle_seconds=300,
         popen_fn=_access_denied_once,
     )
@@ -1541,7 +1553,7 @@ def test_ensure_bus_spool_daemon_win32_breakaway_winerror5_fallback(
 
     ok2, err2 = bw.ensure_bus_spool_daemon(
         state_path=state_path,
-        topic="board.johnshew.life.426",
+        topic="board.owner.repo.1",
         idle_seconds=300,
         popen_fn=_other_os_error,
     )
@@ -1560,7 +1572,7 @@ def test_ensure_bus_spool_daemon_posix_uses_start_new_session(
 
     ok, err = bw.ensure_bus_spool_daemon(
         state_path=state_path,
-        topic="board.johnshew.life.426",
+        topic="board.owner.repo.1",
         idle_seconds=300,
         popen_fn=lambda cmd, **kwargs: captured.append(dict(kwargs)),
     )

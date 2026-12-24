@@ -38,14 +38,19 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import importlib.util
 import json
 import os
 import re
 import shlex
+import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -83,15 +88,23 @@ _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
 )
 _QUOTED_WIN_PATH_RE = re.compile(r"""["'][A-Za-z]:[\\/][^"'`<>|\r\n]+["']""")
+_PATH_SEG_CHAR = r"""[^\s"'`<>|/\\:;,\[\]=]"""
+_PATH_FINAL_SEG = (
+    rf"""(?:{_PATH_SEG_CHAR}+(?:[ ]+{_PATH_SEG_CHAR}+)*\.[A-Za-z0-9]{{1,10}}|[^\s"'`<>|/\\]+)"""
+)
 _UNQUOTED_WIN_PATH_RE = re.compile(
-    r"""(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s'"`<>|]*"""
-    r"""(?:(?:[ ]+[^\s'"`<>|:;,\[\]()=\\/]+)+[\\/][^\s'"`<>|]*)*"""
+    rf"""(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:{_PATH_SEG_CHAR}+(?:[ ]+{_PATH_SEG_CHAR}+)*[\\/])*{_PATH_FINAL_SEG}"""
 )
 _UNC_PATH_RE = re.compile(r"""(?<!:)\\\\[^\s'"`<>|]+""")
-_UNIX_ABS_PATH_RE = re.compile(
-    r"""(?<![A-Za-z0-9_:/])/(?:Users|home|var|etc|tmp|mnt|opt|root)/[^\s'"`<>|]+"""
+_QUOTED_UNIX_PATH_RE = re.compile(
+    r"""["']/(?:[^"'`<>|\r\n/]+/)+[^"'`<>|\r\n/]+["']"""
 )
-_GIT_BASH_PATH_RE = re.compile(r"""(?<![A-Za-z0-9_:/])/[a-zA-Z]/[^\s'"`<>|]+""")
+_UNIX_ABS_PATH_RE = re.compile(
+    rf"""(?<![\w:/])/(?:{_PATH_SEG_CHAR}+(?:[ ]+{_PATH_SEG_CHAR}+)*/)+{_PATH_FINAL_SEG}"""
+)
+_GIT_BASH_PATH_RE = re.compile(
+    rf"""(?<![\w:/])/[a-zA-Z]/(?:{_PATH_SEG_CHAR}+(?:[ ]+{_PATH_SEG_CHAR}+)*/)*{_PATH_FINAL_SEG}"""
+)
 _SECRET_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
@@ -186,6 +199,33 @@ def parse_timestamp(value: Any) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
+def _local_host_tokens() -> tuple[str, ...]:
+    """Return local host identifiers to scrub from emitted health lines."""
+    candidates: list[str] = []
+    for raw in (
+        socket.gethostname(),
+        os.environ.get("COMPUTERNAME", ""),
+        os.environ.get("HOSTNAME", ""),
+    ):
+        value = raw.strip()
+        if not value:
+            continue
+        candidates.append(value)
+        if "." in value:
+            short = value.split(".", 1)[0].strip()
+            if short:
+                candidates.append(short)
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in sorted(candidates, key=len, reverse=True):
+        key = item.lower()
+        if len(key) < 3 or key in seen:
+            continue
+        seen.add(key)
+        ordered.append(item)
+    return tuple(ordered)
+
+
 def sanitize_line(text: str, limit: int = MAX_LINE_LENGTH) -> str:
     """Return a single printable, content-free line bounded to ``limit`` chars."""
     first = text.replace("\r", " ").replace("\n", " ")
@@ -197,8 +237,16 @@ def sanitize_line(text: str, limit: int = MAX_LINE_LENGTH) -> str:
     cleaned = _QUOTED_WIN_PATH_RE.sub("[path]", cleaned)
     cleaned = _UNQUOTED_WIN_PATH_RE.sub("[path]", cleaned)
     cleaned = _UNC_PATH_RE.sub("[path]", cleaned)
+    cleaned = _QUOTED_UNIX_PATH_RE.sub("[path]", cleaned)
     cleaned = _UNIX_ABS_PATH_RE.sub("[path]", cleaned)
     cleaned = _GIT_BASH_PATH_RE.sub("[path]", cleaned)
+    for host in _local_host_tokens():
+        cleaned = re.sub(
+            rf"(?<![A-Za-z0-9_-]){re.escape(host)}(?![A-Za-z0-9_-])",
+            "[host]",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
     return cleaned[:limit]
 
 
@@ -263,23 +311,177 @@ def _load_sync_common_module() -> Any:
         return module
 
 
+class MaxRuntimeExpiredError(RuntimeError):
+    """Raised when a heartbeat pass exceeds ``--max-runtime`` during subprocess launch."""
+
+
+_ACTIVE_CHILDREN_LOCK = threading.Lock()
+_ACTIVE_CHILDREN: dict[int, tuple[subprocess.Popen[str], int | None]] = {}
+_SHUTTING_DOWN = False
+
+
+def _reset_shutdown_state() -> None:
+    global _SHUTTING_DOWN
+    with _ACTIVE_CHILDREN_LOCK:
+        _SHUTTING_DOWN = False
+
+
+def _is_shutting_down() -> bool:
+    with _ACTIVE_CHILDREN_LOCK:
+        return _SHUTTING_DOWN
+
+
+def _win32_create_job_for_pid(pid: int) -> int | None:
+    """Create a Windows Job Object and assign ``pid`` so the whole child tree can be terminated."""
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        proc_handle = kernel32.OpenProcess(0x0101, False, int(pid))
+        if not proc_handle:
+            kernel32.CloseHandle(ctypes.c_void_p(job))
+            return None
+        try:
+            ok = kernel32.AssignProcessToJobObject(
+                ctypes.c_void_p(job), ctypes.c_void_p(proc_handle)
+            )
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(proc_handle))
+        if not ok:
+            kernel32.CloseHandle(ctypes.c_void_p(job))
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _win32_terminate_and_close_job(job_handle: int | None) -> bool:
+    if sys.platform != "win32" or not job_handle:
+        return False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        ok = bool(kernel32.TerminateJobObject(ctypes.c_void_p(job_handle), 9))
+        kernel32.CloseHandle(ctypes.c_void_p(job_handle))
+        return ok
+    except Exception:
+        return False
+
+
+def _win32_close_job(job_handle: int | None) -> None:
+    if sys.platform != "win32" or not job_handle:
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(job_handle))
+    except Exception:
+        pass
+
+
+def _terminate_child_tree(proc: subprocess.Popen[str], job_handle: int | None) -> None:
+    """Terminate ``proc`` and its entire descendant process tree."""
+    pid = getattr(proc, "pid", None)
+    if sys.platform == "win32":
+        if job_handle:
+            _win32_terminate_and_close_job(job_handle)
+        if isinstance(pid, int) and pid > 0 and proc.poll() is None:
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                    creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
+                )
+            except Exception:
+                pass
+    else:
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        pass
+
+
+def _begin_shutdown_and_terminate_children() -> None:
+    """Mark shutdown under the active-child lock and terminate all tracked descendants."""
+    global _SHUTTING_DOWN
+    while True:
+        with _ACTIVE_CHILDREN_LOCK:
+            _SHUTTING_DOWN = True
+            if not _ACTIVE_CHILDREN:
+                return
+            entries = list(_ACTIVE_CHILDREN.values())
+            _ACTIVE_CHILDREN.clear()
+        for proc, job_handle in entries:
+            _terminate_child_tree(proc, job_handle)
+
+
+def _terminate_all_active_children() -> None:
+    """Terminate all tracked child subprocesses and their descendants."""
+    _begin_shutdown_and_terminate_children()
+
+
 def _run_subprocess(
     cmd: Sequence[str],
     *,
     cwd: Path | None = None,
     timeout: int = DEFAULT_HOOK_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        list(cmd),
-        cwd=str(cwd) if cwd is not None else None,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(cwd) if cwd is not None else None,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    else:
+        popen_kwargs["start_new_session"] = True
+    with _ACTIVE_CHILDREN_LOCK:
+        if _SHUTTING_DOWN:
+            raise MaxRuntimeExpiredError("max runtime expired")
+        proc = subprocess.Popen(list(cmd), **popen_kwargs)
+        job_handle = _win32_create_job_for_pid(proc.pid) if sys.platform == "win32" else None
+        _ACTIVE_CHILDREN[proc.pid] = (proc, job_handle)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        if _is_shutting_down():
+            raise MaxRuntimeExpiredError("max runtime expired")
+        return subprocess.CompletedProcess(list(cmd), proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        with _ACTIVE_CHILDREN_LOCK:
+            owned = _ACTIVE_CHILDREN.pop(proc.pid, None)
+        if owned is not None:
+            _terminate_child_tree(owned[0], owned[1])
+        raise
+    finally:
+        with _ACTIVE_CHILDREN_LOCK:
+            owned = _ACTIVE_CHILDREN.pop(proc.pid, None)
+        if owned is not None and owned[1] is not None:
+            _win32_close_job(owned[1])
 
 
 @dataclass(frozen=True)
@@ -310,6 +512,13 @@ class PackDriftConfig:
     repo_root: Path | None = None
     branch: str = "main"
     local_only: bool = False
+    gh_user: str | None = None
+    alert_owner: str | None = None
+    role_id: str | None = None
+    lease_path: Path | None = None
+    lease_ttl_seconds: int = 0
+    remote_error_threshold: int = 3
+    remote_timeout: float = 8.0
 
 
 @dataclass(frozen=True)
@@ -344,6 +553,10 @@ class HeartbeatConfig:
     gap_seconds: int | None = None
     write_tick: bool = True
     repeat_interval: int = DEFAULT_REPEAT_INTERVAL_SECONDS
+    typed_health: bool = False
+    emit_recovery: bool = False
+    outbox: Path | None = None
+    max_runtime: float | None = None
 
 
 @dataclass
@@ -352,6 +565,10 @@ class CheckOutcome:
     findings: list[str] = field(default_factory=list)
     active: dict[str, tuple[str, str]] = field(default_factory=dict)
     error: str | None = None
+    skipped: bool = False
+    fingerprints: dict[str, dict[str, str]] = field(default_factory=dict)
+    health_details: dict[str, str] = field(default_factory=dict)
+    remote_error: str | None = None
 
 
 SubprocessRunner = Callable[..., subprocess.CompletedProcess[str]]
@@ -408,10 +625,10 @@ def check_board(
         if not lines:
             return CheckOutcome("board", findings=["BOARD new activity detected"])
         return CheckOutcome("board", findings=lines)
-    detail = lines[-1] if lines else sanitize_line((proc.stderr or "").strip())
+    # Never forward raw stderr in alerts; use a fixed reason code.
     return CheckOutcome(
         "board",
-        error=detail or f"board_watch exited {proc.returncode}",
+        error=f"board_watch_exit_{proc.returncode}",
     )
 
 
@@ -467,41 +684,236 @@ def _marker_key(path: Path, repo_root: Path | None) -> str:
     return path.name
 
 
+def _resolve_pack_lease_path(cfg: PackDriftConfig) -> Path | None:
+    if cfg.lease_path is not None:
+        return cfg.lease_path
+    if cfg.lease_ttl_seconds > 0 and cfg.manifest is not None:
+        root = cfg.repo_root or cfg.manifest.resolve().parent.parent.parent
+        return root / ".local" / "sync-common-lease.json"
+    return None
+
+
+def _classify_manifest_error_reason(raw_error: str) -> str:
+    lowered = raw_error.lower()
+    if "not found" in lowered:
+        return "manifest_not_found"
+    if "upstream_repo" in lowered:
+        return "manifest_missing_upstream_repo"
+    return "manifest_unreadable"
+
+
+def _pack_drift_outcome_from_detailed(
+    result: Any,
+    *,
+    local_only: bool,
+    typed_health: bool = False,
+) -> CheckOutcome:
+    if getattr(result, "manifest_error", None) is not None:
+        raw_err = str(result.manifest_error)
+        err_msg = (
+            _classify_manifest_error_reason(raw_err)
+            if typed_health
+            else sanitize_line(raw_err)
+        )
+        return CheckOutcome(
+            "pack_drift",
+            error=err_msg,
+        )
+
+    fingerprints: dict[str, dict[str, str]] = {}
+    health_details: dict[str, str] = {}
+    active: dict[str, tuple[str, str]] = {}
+
+    local_msgs = [sanitize_line(m) for m in getattr(result, "local_messages", ()) if str(m).strip()]
+    local_hash = str(getattr(result, "local_drift_hash", "") or "")
+    if local_msgs:
+        n_mod = sum(1 for m in local_msgs if "MODIFIED" in m.upper())
+        n_miss = sum(1 for m in local_msgs if "MISSING" in m.upper())
+        n_misplaced = sum(1 for m in local_msgs if "MISPLACED" in m.upper())
+        fingerprints["pack_drift.local"] = {
+            "check_key": "pack_drift.local",
+            "status": "DRIFT",
+            "upstream_sha": "",
+            "local_drift_hash": local_hash,
+        }
+        detail_parts = [
+            f"count={len(local_msgs)}",
+            f"modified={n_mod}",
+            f"missing={n_miss}",
+            f"misplaced={n_misplaced}",
+        ]
+        if local_hash:
+            detail_parts.append(f"hash={local_hash[:8]}")
+        health_details["pack_drift.local"] = " ".join(detail_parts)
+        for msg in local_msgs:
+            active[f"drift:{msg}"] = (msg, f"PACK_DRIFT {msg}")
+    else:
+        fingerprints["pack_drift.local"] = {
+            "check_key": "pack_drift.local",
+            "status": "NOMINAL",
+            "upstream_sha": "",
+            "local_drift_hash": "",
+        }
+        health_details["pack_drift.local"] = "nominal"
+
+    remote_error = getattr(result, "remote_error", None)
+    if not local_only:
+        if remote_error is None:
+            remote_msgs = [
+                sanitize_line(m)
+                for m in getattr(result, "remote_messages", ())
+                if str(m).strip()
+            ]
+            upstream_sha = str(getattr(result, "upstream_sha", "") or "")
+            if remote_msgs:
+                fingerprints["pack_drift.remote"] = {
+                    "check_key": "pack_drift.remote",
+                    "status": "UPSTREAM_AHEAD",
+                    "upstream_sha": upstream_sha,
+                    "local_drift_hash": "",
+                }
+                remote_parts = [f"count={len(remote_msgs)}"]
+                if upstream_sha:
+                    remote_parts.append(f"upstream={upstream_sha[:12]}")
+                health_details["pack_drift.remote"] = " ".join(remote_parts)
+                for msg in remote_msgs:
+                    active[f"drift:{msg}"] = (msg, f"PACK_DRIFT {msg}")
+            else:
+                fingerprints["pack_drift.remote"] = {
+                    "check_key": "pack_drift.remote",
+                    "status": "NOMINAL",
+                    "upstream_sha": upstream_sha,
+                    "local_drift_hash": "",
+                }
+                health_details["pack_drift.remote"] = "nominal"
+
+    return CheckOutcome(
+        "pack_drift",
+        active=active,
+        fingerprints=fingerprints,
+        health_details=health_details,
+        remote_error=sanitize_line(str(remote_error)) if remote_error is not None else None,
+    )
+
+
 def check_pack_drift(
     cfg: PackDriftConfig,
     *,
     sync_checker: SyncChecker | None = None,
+    now: datetime | None = None,
+    typed_health: bool = False,
 ) -> CheckOutcome:
-    """Run ``sync_common.check_sync`` and return active drift findings."""
+    """Run ``sync_common`` and return active drift findings (with optional checkout lease)."""
     if cfg.manifest is None:
         return CheckOutcome("pack_drift")
 
-    checker = sync_checker
-    if checker is None:
+    if (
+        cfg.alert_owner
+        and cfg.role_id
+        and cfg.alert_owner.strip().lower() != cfg.role_id.strip().lower()
+    ):
+        return CheckOutcome("pack_drift", skipped=True)
+
+    current = now or utc_now()
+    lease_path = _resolve_pack_lease_path(cfg)
+    lease_cm = None
+    if lease_path is not None:
+        lease_lock = lease_path.with_suffix(".lock")
         try:
-            checker = _load_sync_common_module().check_sync
-        except Exception as exc:  # noqa: BLE001
+            lease_cm = exclusive_file_lock(lease_lock)
+            lease_cm.__enter__()
+        except LockHeldError:
+            return CheckOutcome("pack_drift", skipped=True)
+        except OSError as exc:
             return CheckOutcome("pack_drift", error=sanitize_line(str(exc)))
 
     try:
-        code, messages = checker(
-            cfg.manifest,
-            repo_root=cfg.repo_root,
-            branch=cfg.branch,
-            check_remote=not cfg.local_only,
-        )
-    except Exception as exc:  # noqa: BLE001
-        return CheckOutcome("pack_drift", error=sanitize_line(str(exc)))
+        if lease_path is not None and cfg.lease_ttl_seconds > 0:
+            lease_state = load_state(lease_path)
+            last_checked = parse_timestamp(lease_state.get("last_checked_utc"))
+            lease_owner = str(lease_state.get("owner") or "")
+            my_owner = cfg.role_id or "default"
+            if (
+                last_checked is not None
+                and lease_owner
+                and lease_owner != my_owner
+                and (current - last_checked).total_seconds() < cfg.lease_ttl_seconds
+            ):
+                return CheckOutcome("pack_drift", skipped=True)
 
-    sanitized = [sanitize_line(msg) for msg in messages if msg.strip()]
-    if code == 2:
-        detail = "; ".join(sanitized) if sanitized else "sync_common error"
-        return CheckOutcome("pack_drift", error=detail)
-    if code == 0:
-        return CheckOutcome("pack_drift")
+        if sync_checker is None and typed_health:
+            try:
+                sync_mod = _load_sync_common_module()
+                result = sync_mod.check_sync_detailed(
+                    cfg.manifest,
+                    repo_root=cfg.repo_root,
+                    branch=cfg.branch,
+                    check_remote=not cfg.local_only,
+                    gh_user=cfg.gh_user,
+                    remote_timeout=cfg.remote_timeout,
+                )
+            except Exception as exc:  # noqa: BLE001
+                err_code = f"sync_check_{type(exc).__name__.lower()}" if typed_health else sanitize_line(str(exc))
+                return CheckOutcome("pack_drift", error=err_code)
+            outcome = _pack_drift_outcome_from_detailed(
+                result, local_only=cfg.local_only, typed_health=typed_health
+            )
+        else:
+            checker = sync_checker
+            if checker is None:
+                try:
+                    sync_mod = _load_sync_common_module()
+                    if cfg.gh_user:
+                        checker = lambda m, **kw: sync_mod.check_sync(  # noqa: E731
+                            m, gh_user=cfg.gh_user, **kw
+                        )
+                    else:
+                        checker = sync_mod.check_sync
+                except Exception as exc:  # noqa: BLE001
+                    return CheckOutcome("pack_drift", error=sanitize_line(str(exc)))
 
-    active = {f"drift:{msg}": (msg, f"PACK_DRIFT {msg}") for msg in sanitized}
-    return CheckOutcome("pack_drift", active=active)
+            try:
+                raw_result = checker(
+                    cfg.manifest,
+                    repo_root=cfg.repo_root,
+                    branch=cfg.branch,
+                    check_remote=not cfg.local_only,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return CheckOutcome("pack_drift", error=sanitize_line(str(exc)))
+
+            if hasattr(raw_result, "local_messages"):
+                outcome = _pack_drift_outcome_from_detailed(
+                    raw_result, local_only=cfg.local_only, typed_health=typed_health
+                )
+            else:
+                code, messages = raw_result
+                sanitized = [sanitize_line(msg) for msg in messages if msg.strip()]
+                if code == 2:
+                    detail = "; ".join(sanitized) if sanitized else "sync_common error"
+                    outcome = CheckOutcome("pack_drift", error=detail)
+                elif code == 0:
+                    outcome = CheckOutcome("pack_drift")
+                else:
+                    active = {f"drift:{msg}": (msg, f"PACK_DRIFT {msg}") for msg in sanitized}
+                    outcome = CheckOutcome("pack_drift", active=active)
+
+        if lease_path is not None:
+            try:
+                save_state(
+                    lease_path,
+                    {
+                        "owner": cfg.role_id or "default",
+                        "last_checked_utc": format_utc(current),
+                    },
+                )
+            except OSError:
+                pass
+
+        return outcome
+    finally:
+        if lease_cm is not None:
+            lease_cm.__exit__(None, None, None)
 
 
 def check_jobs(
@@ -609,6 +1021,7 @@ def check_hooks(
     *,
     runner: SubprocessRunner = _run_subprocess,
     repo_root: Path | None = None,
+    stop_event: threading.Event | None = None,
 ) -> list[CheckOutcome]:
     """Run optional repo-local read-only check commands safely.
 
@@ -617,10 +1030,14 @@ def check_hooks(
     """
     outcomes: list[CheckOutcome] = []
     for hook in hooks:
+        if _is_shutting_down() or (stop_event is not None and stop_event.is_set()):
+            raise MaxRuntimeExpiredError("max runtime expired")
         safe_name = sanitize_line(hook.name, 60)
         cwd = hook.cwd or repo_root
         try:
             proc = runner(hook.command, cwd=cwd, timeout=hook.timeout)
+        except MaxRuntimeExpiredError:
+            raise
         except subprocess.TimeoutExpired:
             outcomes.append(
                 CheckOutcome(
@@ -741,7 +1158,11 @@ def _apply_change_only(
     now: datetime,
     repeat_interval: int,
 ) -> tuple[list[str], dict[str, dict[str, str]]]:
-    """Emit new, changed, or repeat-due findings; drop resolved keys."""
+    """Emit new, changed, or repeat-due findings; drop resolved keys.
+
+    ``repeat_interval == 0`` disables timed repeats so unchanged findings are
+    never re-emitted until their signature changes or they recover and recur.
+    """
     emitted: list[str] = []
     next_map: dict[str, dict[str, str]] = {}
     now_iso = format_utc(now)
@@ -750,7 +1171,7 @@ def _apply_change_only(
         due = False
         if prev is None or prev.get("sig") != sig:
             due = True
-        else:
+        elif repeat_interval > 0:
             prev_ts = parse_timestamp(prev.get("reported_at"))
             if prev_ts is None or (now - prev_ts).total_seconds() >= repeat_interval:
                 due = True
@@ -760,6 +1181,155 @@ def _apply_change_only(
         else:
             next_map[key] = prev  # type: ignore[assignment]
     return emitted, next_map
+
+
+def _fingerprint_tuple(fp: dict[str, str] | None) -> tuple[str, str, str, str] | None:
+    if not isinstance(fp, dict):
+        return None
+    return (
+        str(fp.get("check_key", "")),
+        str(fp.get("status", "")),
+        str(fp.get("upstream_sha", "")),
+        str(fp.get("local_drift_hash", "")),
+    )
+
+
+_SAFE_HEALTH_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
+_SAFE_HEALTH_STATUS_RE = re.compile(r"^[A-Z0-9_-]{1,32}$")
+_SAFE_HEALTH_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+(?:=[A-Za-z0-9_.:+-]+)?$")
+
+
+def _structured_health_detail(detail: str, *, fallback_reason: str) -> str:
+    """Allow only structured ASCII reason codes and ``key=value`` tokens in HEALTH lines.
+
+    Any free-form or path-bearing text is replaced with a fixed structured reason code
+    rather than attempting regex redaction.
+    """
+    text = detail.strip()
+    if not text:
+        return "nominal"
+    tokens = text.split()
+    if tokens and all(_SAFE_HEALTH_TOKEN_RE.fullmatch(tok) for tok in tokens):
+        joined = " ".join(tokens)
+        if len(joined) <= 140:
+            return joined
+    clean_fallback = re.sub(r"[^a-z0-9_-]+", "_", fallback_reason.lower()).strip("_") or "alert"
+    return f"reason={clean_fallback}"
+
+
+def _format_health_line(check_key: str, status: str, detail: str) -> str:
+    raw_key = check_key.strip().replace(" ", "_")
+    safe_key = raw_key if _SAFE_HEALTH_KEY_RE.fullmatch(raw_key) else "heartbeat.check"
+    raw_status = status.strip().replace(" ", "_").upper()
+    safe_status = raw_status if _SAFE_HEALTH_STATUS_RE.fullmatch(raw_status) else "ALERT"
+    safe_detail = _structured_health_detail(detail, fallback_reason=safe_status)
+    return f"HEALTH {safe_key} {safe_status} {safe_detail}"
+
+
+def _apply_fingerprint_dedup(
+    previous_fps: dict[str, dict[str, str]],
+    current_fps: dict[str, dict[str, str]],
+    details: dict[str, str],
+    *,
+    now: datetime,
+    repeat_interval: int,
+    emit_recovery: bool,
+) -> tuple[list[str], dict[str, dict[str, str]]]:
+    """Apply structured fingerprint dedup (check_key, status, upstream_sha, local_drift_hash).
+
+    Alerts once per state/SHA/drift-hash change and once on confirmed recovery.
+    Silent when nominal.
+    """
+    emitted: list[str] = []
+    next_fps: dict[str, dict[str, str]] = dict(previous_fps)
+    now_iso = format_utc(now)
+
+    for check_key, fp in current_fps.items():
+        status = str(fp.get("status", "NOMINAL"))
+        prev = previous_fps.get(check_key)
+        prev_status = str(prev.get("status", "NOMINAL")) if isinstance(prev, dict) else "NOMINAL"
+
+        if status == "NOMINAL":
+            if emit_recovery and prev is not None and prev_status != "NOMINAL":
+                emitted.append(_format_health_line(check_key, "RECOVERED", "nominal"))
+            next_fps.pop(check_key, None)
+            continue
+
+        cur_tuple = _fingerprint_tuple(fp)
+        prev_tuple = _fingerprint_tuple(prev)
+        due = False
+        if prev_tuple != cur_tuple:
+            due = True
+        elif repeat_interval > 0 and isinstance(prev, dict):
+            prev_ts = parse_timestamp(prev.get("reported_at"))
+            if prev_ts is None or (now - prev_ts).total_seconds() >= repeat_interval:
+                due = True
+
+        if due:
+            detail = details.get(check_key, status.lower())
+            emitted.append(_format_health_line(check_key, status, detail))
+            stored = dict(fp)
+            stored["reported_at"] = now_iso
+            next_fps[check_key] = stored
+        elif isinstance(prev, dict):
+            next_fps[check_key] = prev
+
+    return emitted, next_fps
+
+
+def _outcome_to_typed_fingerprints(
+    outcome: CheckOutcome,
+) -> tuple[dict[str, dict[str, str]], dict[str, str]]:
+    """Build structured fingerprints for non-pack_drift checks in typed_health mode."""
+    if outcome.fingerprints:
+        return outcome.fingerprints, outcome.health_details
+
+    if not outcome.active:
+        return (
+            {
+                outcome.name: {
+                    "check_key": outcome.name,
+                    "status": "NOMINAL",
+                    "upstream_sha": "",
+                    "local_drift_hash": "",
+                }
+            },
+            {outcome.name: "nominal"},
+        )
+
+    ordered = sorted(outcome.active.items())
+    sig_blob = "\n".join(f"{k}={sig}" for k, (sig, _line) in ordered)
+    drift_hash = hashlib.sha256(sig_blob.encode("utf-8")).hexdigest()[:16]
+    return (
+        {
+            outcome.name: {
+                "check_key": outcome.name,
+                "status": "ALERT",
+                "upstream_sha": "",
+                "local_drift_hash": drift_hash,
+            }
+        },
+        {outcome.name: f"count={len(ordered)} hash={drift_hash[:8]}"},
+    )
+
+
+def _write_outbox_event(outbox_dir: Path, lines: Sequence[str], *, now: datetime) -> Path | None:
+    """Atomically write an immutable per-event JSON file inside ``outbox_dir``."""
+    clean_lines = [str(line) for line in lines if isinstance(line, str) and line.strip()]
+    if not clean_lines:
+        return None
+    outbox_dir.mkdir(parents=True, exist_ok=True)
+    event_name = f"{time.time_ns():020d}-{os.getpid()}-{uuid.uuid4().hex[:8]}.json"
+    event_path = outbox_dir / event_name
+    tmp_path = outbox_dir / f".{event_name}.tmp"
+    payload = json.dumps(
+        {"lines": clean_lines, "created_utc": format_utc(now)},
+        indent=2,
+        sort_keys=True,
+    ) + "\n"
+    tmp_path.write_text(payload, encoding="utf-8")
+    os.replace(tmp_path, event_path)
+    return event_path
 
 
 def run_heartbeat(
@@ -793,6 +1363,45 @@ def run_heartbeat(
         )
         return 2
 
+    _reset_shutdown_state()
+    runtime_timer: threading.Timer | None = None
+    max_runtime_expired = threading.Event()
+    timeout_done = threading.Event()
+    lock_released = threading.Event()
+
+    def _release_lock_once() -> None:
+        if not lock_released.is_set():
+            lock_released.set()
+            try:
+                lock_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+
+    if cfg.max_runtime is not None and cfg.max_runtime > 0:
+        max_rt = float(cfg.max_runtime)
+
+        def _on_max_runtime_expired() -> None:
+            max_runtime_expired.set()
+            try:
+                _begin_shutdown_and_terminate_children()
+                _release_lock_once()
+                if cfg.outbox is not None:
+                    try:
+                        _write_outbox_event(
+                            cfg.outbox,
+                            [f"HEALTH heartbeat.subprocess TIMEOUT timeout={int(round(max_rt))}s"],
+                            now=utc_now(),
+                        )
+                    except OSError:
+                        pass
+            finally:
+                timeout_done.set()
+            os._exit(2)
+
+        runtime_timer = threading.Timer(max_rt, _on_max_runtime_expired)
+        runtime_timer.daemon = True
+        runtime_timer.start()
+
     try:
         if sleep_seconds:
             sleep_fn(sleep_seconds)
@@ -817,11 +1426,38 @@ def run_heartbeat(
                         )
                     )
 
+        if max_runtime_expired.is_set():
+            timeout_done.wait(timeout=5.0)
+            return 2
+
         outcomes.append(check_board(cfg.board, runner=runner, repo_root=cfg.repo_root))
+        if max_runtime_expired.is_set():
+            timeout_done.wait(timeout=5.0)
+            return 2
         outcomes.append(check_markers(cfg.markers, repo_root=cfg.repo_root))
-        outcomes.append(check_pack_drift(cfg.pack_drift, sync_checker=sync_checker))
+        outcomes.append(
+            check_pack_drift(
+                cfg.pack_drift,
+                sync_checker=sync_checker,
+                now=current,
+                typed_health=cfg.typed_health,
+            )
+        )
+        if max_runtime_expired.is_set():
+            timeout_done.wait(timeout=5.0)
+            return 2
         outcomes.append(check_jobs(cfg.jobs, now=current))
-        outcomes.extend(check_hooks(cfg.hooks, runner=runner, repo_root=cfg.repo_root))
+        outcomes.extend(
+            check_hooks(
+                cfg.hooks,
+                runner=runner,
+                repo_root=cfg.repo_root,
+                stop_event=max_runtime_expired,
+            )
+        )
+        if max_runtime_expired.is_set():
+            timeout_done.wait(timeout=5.0)
+            return 2
 
         raw_prev_findings = state.get("reported_findings")
         prev_by_scope: dict[str, dict[str, dict[str, str]]] = {}
@@ -837,28 +1473,131 @@ def run_heartbeat(
                         if isinstance(v, dict)
                     }
 
+        raw_prev_fps = state.get("fingerprints")
+        next_fps: dict[str, dict[str, str]] = {}
+        if isinstance(raw_prev_fps, dict):
+            for k, v in raw_prev_fps.items():
+                if isinstance(v, dict):
+                    next_fps[str(k)] = {str(fk): str(fv) for fk, fv in v.items()}
+
         raw_errors = state.get("consecutive_errors")
         error_counts: dict[str, int] = (
             {str(k): int(v) for k, v in raw_errors.items() if isinstance(v, int)}
             if isinstance(raw_errors, dict)
             else {}
         )
+        remote_error_alerted = bool(state.get("remote_error_alerted", False))
         findings: list[str] = []
         fatal_errors: list[str] = []
         next_reported: dict[str, dict[str, dict[str, str]]] = {}
 
         for outcome in outcomes:
+            if outcome.skipped:
+                if outcome.name in prev_by_scope:
+                    next_reported[outcome.name] = prev_by_scope[outcome.name]
+                continue
+
             if outcome.error is not None:
                 count = error_counts.get(outcome.name, 0) + 1
                 error_counts[outcome.name] = count
                 if outcome.name in prev_by_scope:
                     next_reported[outcome.name] = prev_by_scope[outcome.name]
                 if count >= cfg.error_threshold:
-                    fatal_errors.append(
-                        f"ERROR {sanitize_line(outcome.name, 60)}: {sanitize_line(outcome.error)}"
+                    if cfg.typed_health:
+                        err_key = f"{outcome.name}.error"
+                        err_reason = sanitize_line(outcome.error, 120)
+                        err_fp = {
+                            err_key: {
+                                "check_key": err_key,
+                                "status": "ERROR",
+                                "upstream_sha": "",
+                                "local_drift_hash": err_reason,
+                            }
+                        }
+                        emitted_err, next_fps = _apply_fingerprint_dedup(
+                            next_fps,
+                            err_fp,
+                            {err_key: err_reason},
+                            now=current,
+                            repeat_interval=cfg.repeat_interval,
+                            emit_recovery=cfg.emit_recovery,
+                        )
+                        findings.extend(emitted_err)
+                    else:
+                        fatal_errors.append(
+                            f"ERROR {sanitize_line(outcome.name, 60)}: {sanitize_line(outcome.error)}"
+                        )
+                continue
+
+            error_counts.pop(outcome.name, None)
+
+            if cfg.typed_health:
+                err_key = f"{outcome.name}.error"
+                if err_key in next_fps:
+                    emitted_rec, next_fps = _apply_fingerprint_dedup(
+                        next_fps,
+                        {
+                            err_key: {
+                                "check_key": err_key,
+                                "status": "NOMINAL",
+                                "upstream_sha": "",
+                                "local_drift_hash": "",
+                            }
+                        },
+                        {err_key: "error_cleared"},
+                        now=current,
+                        repeat_interval=cfg.repeat_interval,
+                        emit_recovery=cfg.emit_recovery,
                     )
+                    findings.extend(emitted_rec)
+                if outcome.name == "gap":
+                    for line in outcome.findings:
+                        findings.append(_format_health_line("heartbeat.gap", "GAP", line))
+                    continue
+                if outcome.name == "board":
+                    findings.extend(outcome.findings)
+                    continue
+
+                if outcome.name == "pack_drift":
+                    if outcome.remote_error is not None:
+                        rcount = error_counts.get("pack_drift.remote", 0) + 1
+                        error_counts["pack_drift.remote"] = rcount
+                        if (
+                            rcount >= cfg.pack_drift.remote_error_threshold
+                            and not remote_error_alerted
+                        ):
+                            findings.append(
+                                _format_health_line(
+                                    "pack_drift.remote",
+                                    "REMOTE_UNAVAILABLE",
+                                    f"upstream_lookup_failed count={rcount}",
+                                )
+                            )
+                            remote_error_alerted = True
+                    elif "pack_drift.remote" in outcome.fingerprints:
+                        error_counts.pop("pack_drift.remote", None)
+                        if remote_error_alerted:
+                            remote_error_alerted = False
+                            if cfg.emit_recovery:
+                                findings.append(
+                                    _format_health_line(
+                                        "pack_drift.remote",
+                                        "RECOVERED",
+                                        "upstream_lookup_restored",
+                                    )
+                                )
+
+                cur_fps, cur_details = _outcome_to_typed_fingerprints(outcome)
+                emitted_fps, next_fps = _apply_fingerprint_dedup(
+                    next_fps,
+                    cur_fps,
+                    cur_details,
+                    now=current,
+                    repeat_interval=cfg.repeat_interval,
+                    emit_recovery=cfg.emit_recovery,
+                )
+                findings.extend(emitted_fps)
             else:
-                error_counts.pop(outcome.name, None)
                 findings.extend(outcome.findings)
                 if outcome.name != "board" and outcome.name != "gap":
                     emitted, updated_scope = _apply_change_only(
@@ -871,14 +1610,22 @@ def run_heartbeat(
                     if updated_scope:
                         next_reported[outcome.name] = updated_scope
 
+        # Persist pending alerts as an immutable event file in the outbox directory
+        # BEFORE committing dedup state so concurrent reads/acks or parent wakes
+        # can never lose an alert whose fingerprint was committed.
+        if cfg.outbox is not None and findings:
+            _write_outbox_event(cfg.outbox, findings, now=current)
+
         for line in findings:
             print(line, file=stream, flush=True)
         for line in fatal_errors:
             print(line, file=stream, flush=True)
 
-        # Persist tick and deduplication watermarks only after output is flushed.
+        # Persist tick and deduplication watermarks only after outbox/output is flushed.
         if cfg.write_tick:
             next_state["reported_findings"] = next_reported
+            next_state["fingerprints"] = next_fps
+            next_state["remote_error_alerted"] = remote_error_alerted
             next_state["consecutive_errors"] = error_counts
             next_state["last_tick_utc"] = format_utc(current)
             save_state(cfg.state, next_state)
@@ -888,8 +1635,15 @@ def run_heartbeat(
         if findings:
             return 1
         return 0
+    except MaxRuntimeExpiredError:
+        timeout_done.wait(timeout=5.0)
+        return 2
     finally:
-        lock_cm.__exit__(None, None, None)
+        if runtime_timer is not None:
+            runtime_timer.cancel()
+        _release_lock_once()
+        if not max_runtime_expired.is_set():
+            _reset_shutdown_state()
 
 
 def parse_job_arg(raw: str, *, base: Path | None = None) -> JobSpec:
@@ -953,12 +1707,15 @@ def load_config_file(config_path: Path, *, base: Path | None = None) -> Heartbea
     )
 
     drift_raw = raw.get("pack_drift") or {}
+    manifest_cfg_path = (
+        _resolve_path(drift_raw["manifest"], repo_root)
+        if drift_raw.get("manifest")
+        else None
+    )
+    if repo_root is None and manifest_cfg_path is not None:
+        repo_root = manifest_cfg_path.resolve().parent.parent.parent
     pack_drift = PackDriftConfig(
-        manifest=(
-            _resolve_path(drift_raw["manifest"], repo_root)
-            if drift_raw.get("manifest")
-            else None
-        ),
+        manifest=manifest_cfg_path,
         repo_root=(
             _resolve_path(drift_raw["repo_root"], repo_root)
             if drift_raw.get("repo_root")
@@ -966,6 +1723,17 @@ def load_config_file(config_path: Path, *, base: Path | None = None) -> Heartbea
         ),
         branch=str(drift_raw.get("branch", "main")),
         local_only=bool(drift_raw.get("local_only", False)),
+        gh_user=drift_raw.get("gh_user"),
+        alert_owner=drift_raw.get("alert_owner"),
+        role_id=drift_raw.get("role_id"),
+        lease_path=(
+            _resolve_path(drift_raw["lease_path"], repo_root)
+            if drift_raw.get("lease_path")
+            else None
+        ),
+        lease_ttl_seconds=max(0, int(drift_raw.get("lease_ttl_seconds", 0))),
+        remote_error_threshold=max(1, int(drift_raw.get("remote_error_threshold", 3))),
+        remote_timeout=max(0.5, float(drift_raw.get("remote_timeout", 8.0))),
     )
 
     jobs_list: list[JobSpec] = []
@@ -1026,6 +1794,8 @@ def load_config_file(config_path: Path, *, base: Path | None = None) -> Heartbea
         repeat_interval=max(
             0, int(raw.get("repeat_interval", DEFAULT_REPEAT_INTERVAL_SECONDS))
         ),
+        typed_health=bool(raw.get("typed_health", False)),
+        emit_recovery=bool(raw.get("emit_recovery", False)),
     )
 
 
@@ -1113,6 +1883,67 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--manifest", type=Path, default=None, help="Path to UPSTREAM.json.")
     parser.add_argument("--sync-branch", default=None)
     parser.add_argument("--sync-local-only", action="store_true")
+    parser.add_argument(
+        "--sync-gh-user",
+        default=None,
+        help="GitHub.com username to bind GH_TOKEN per subprocess for sync_common.",
+    )
+    parser.add_argument(
+        "--alert-owner",
+        default=None,
+        help="Designated role ID that owns pack-drift alerts in a shared checkout.",
+    )
+    parser.add_argument(
+        "--role-id",
+        default=None,
+        help="Current role ID for shared-checkout lease and alert ownership.",
+    )
+    parser.add_argument(
+        "--pack-lease-path",
+        type=Path,
+        default=None,
+        help="Checkout-level sync_common lease file path.",
+    )
+    parser.add_argument(
+        "--pack-lease-ttl",
+        type=int,
+        default=None,
+        help="Seconds another role's checkout lease remains fresh before re-checking.",
+    )
+    parser.add_argument(
+        "--remote-error-threshold",
+        type=int,
+        default=None,
+        help="Consecutive remote GitHub lookup failures before emitting REMOTE_UNAVAILABLE (default: 3).",
+    )
+    parser.add_argument(
+        "--remote-timeout",
+        type=float,
+        default=None,
+        help="Timeout in seconds for remote GitHub API lookup in sync_common (default: 8.0).",
+    )
+    parser.add_argument(
+        "--outbox",
+        type=Path,
+        default=None,
+        help="Durable outbox directory for immutable per-event HEALTH files persisted before dedup commit.",
+    )
+    parser.add_argument(
+        "--max-runtime",
+        type=float,
+        default=None,
+        help="Self-enforcing wall-clock runtime limit in seconds (writes TIMEOUT to --outbox and exits on expiry).",
+    )
+    parser.add_argument(
+        "--typed-health",
+        action="store_true",
+        help="Emit typed 'HEALTH <check_key> <status> <detail>' lines with structured fingerprint dedup.",
+    )
+    parser.add_argument(
+        "--emit-recovery",
+        action="store_true",
+        help="With --typed-health, emit a single RECOVERED line when a drifted check returns to nominal.",
+    )
 
     # Check 4: Scheduled jobs
     parser.add_argument(
@@ -1158,7 +1989,10 @@ def build_config(args: argparse.Namespace) -> HeartbeatConfig:
     else:
         cfg = HeartbeatConfig(repo_root=args.repo_root)
 
+    manifest = args.manifest or cfg.pack_drift.manifest
     repo_root = args.repo_root or cfg.repo_root
+    if repo_root is None and manifest is not None:
+        repo_root = manifest.resolve().parent.parent.parent
     state = args.state if args.state is not None else cfg.state
 
     board = BoardConfig(
@@ -1182,10 +2016,29 @@ def build_config(args: argparse.Namespace) -> HeartbeatConfig:
     )
 
     pack_drift = PackDriftConfig(
-        manifest=args.manifest or cfg.pack_drift.manifest,
+        manifest=manifest,
         repo_root=repo_root or cfg.pack_drift.repo_root,
         branch=args.sync_branch or cfg.pack_drift.branch,
         local_only=cfg.pack_drift.local_only or bool(args.sync_local_only),
+        gh_user=args.sync_gh_user or cfg.pack_drift.gh_user,
+        alert_owner=args.alert_owner or cfg.pack_drift.alert_owner,
+        role_id=args.role_id or cfg.pack_drift.role_id,
+        lease_path=args.pack_lease_path or cfg.pack_drift.lease_path,
+        lease_ttl_seconds=(
+            args.pack_lease_ttl
+            if args.pack_lease_ttl is not None
+            else cfg.pack_drift.lease_ttl_seconds
+        ),
+        remote_error_threshold=(
+            args.remote_error_threshold
+            if args.remote_error_threshold is not None
+            else cfg.pack_drift.remote_error_threshold
+        ),
+        remote_timeout=(
+            args.remote_timeout
+            if args.remote_timeout is not None
+            else cfg.pack_drift.remote_timeout
+        ),
     )
 
     cli_jobs = tuple(parse_job_arg(raw, base=repo_root) for raw in (args.jobs or ()))
@@ -1216,6 +2069,10 @@ def build_config(args: argparse.Namespace) -> HeartbeatConfig:
             if args.repeat_interval is not None
             else cfg.repeat_interval
         ),
+        typed_health=cfg.typed_health or bool(args.typed_health),
+        emit_recovery=cfg.emit_recovery or bool(args.emit_recovery),
+        outbox=args.outbox or cfg.outbox,
+        max_runtime=args.max_runtime if args.max_runtime is not None else cfg.max_runtime,
     )
 
 

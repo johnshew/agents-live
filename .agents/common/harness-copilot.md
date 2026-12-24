@@ -26,7 +26,7 @@ shell, watcher, or subagent edge cases.
 
 Copilot CLI Linux containers may expose only `GH_TOKEN` or `GITHUB_TOKEN`
 and have no stored `gh` credential. Follow [board authentication](board.md#6-board-authentication-filtered-reads-and-rollover):
-`board_watch.py --gh-user johnshew` prefers the stored expected-account
+`board_watch.py --gh-user <account>` prefers the stored expected-account
 credential, then permits environment-token fallback only after its absence is
 confirmed. Nonempty `GH_TOKEN` takes precedence over `GITHUB_TOKEN`, matching
 native `gh` precedence. A failed selected candidate never triggers a retry
@@ -49,7 +49,7 @@ token=$(python3 - <<'PY'
 import sys
 sys.path.insert(0, ".agents/tools")
 from board_watch import resolve_gh_token
-print(resolve_gh_token("johnshew"))
+print(resolve_gh_token("<account>"))
 PY
 ) || exit 1
 test -n "$token" || exit 1
@@ -136,36 +136,52 @@ simpler loop only checks that the tick advances. Replace `<state>` with
 To generate exact `create_session` payloads for both child sessions, run:
 
 ```powershell
-python .agents/tools/board_watch.py --print-child-prompts --state <state> --session s-<8hex> --parent <session-uri>
+uv run --no-project --script .agents/tools/board_watch.py --print-child-prompts --repo <owner/repo> --issue <N> --state <state> --session s-<8hex> --parent <session-uri> --manifest <abs-path-to-UPSTREAM.json>
 ```
 
 Before launching either child, verify its command uses the existing
 `board_watch.py` file (underscore, not `board-watch.py`), including the
-watchdog prompt; prefer the generated payloads over retyping paths.
+watchdog prompt; prefer the generated payloads over retyping paths. Pass
+`--repo <owner/repo> --issue <N>` explicitly (or set `AGENT_BOARD_REPO` and
+`AGENT_BOARD_ISSUE` in the environment).
+
+### Startup matrix (Copilot `ghcpa` / `ghcp`, keyed by OS)
+
+| OS | Watcher launch & environment |
+| --- | --- |
+| Windows | Parent-owned child session using the `copilot` `watcher` default from `delegation_models.py show copilot` (`reasoning_effort: "high"` where exposed). Load User-scope `AGENT_BUS_*`, `AGENT_BOARD_REPO` / `AGENT_BOARD_ISSUE` (or pass `--repo` / `--issue`), and the board account `GH_TOKEN` into the shell environment before launching `uv run --no-project --script .agents/tools/board_watch.py ...`; use `.agents/tools/run_hidden.py` for hidden subprocesses (zero terminal popups). |
+| POSIX (Linux / macOS) | Parent-owned child session using the `copilot` `watcher` default from `delegation_models.py show copilot` (`reasoning_effort: "high"` where exposed) running `uv run --no-project --script .agents/tools/board_watch.py ...` with `AGENT_BUS_*`, `AGENT_BOARD_REPO` / `AGENT_BOARD_ISSUE` (or `--repo` / `--issue`), and board account `GH_TOKEN` bound per subprocess. |
+
+**Reboot note:** Nothing auto-restarts after a machine reboot. Re-arm the
+primary watcher child and the separate external watchdog child on coordinator
+startup.
 
 Periodic monitors (such as stall monitors) stay silent when healthy, or send
 at most a terse `nominal` pulse if liveness confirmation is configured;
 report full detail only on real anomalies.
 
-1. **Primary loop.** Start a separate child session via `create_session`
-   (`relationship: "currentSession"`, use the generated model; omit `worktree`
-   unless `workspace` is also set) whose only tools are the shell and
-   `send_message`. Each cycle it runs exactly one command and nothing else
-   (no `gh`, no ad-hoc checks):
+1. **Primary loop (unified board + optional non-blocking heartbeat).** Start a
+   separate child session via `create_session` (`relationship: "currentSession"`,
+   use the generated model; omit `worktree` unless `workspace` is also set)
+   whose only tools are the shell and `send_message`. Each cycle it runs
+   exactly one command and nothing else (no `gh`, no ad-hoc checks):
 
    ```powershell
-   python .agents/tools/board_watch.py --state <state> --session s-<8hex> --interval 60 --max-seconds 1200
+   uv run --no-project --script .agents/tools/board_watch.py --repo <owner/repo> --issue <N> --state <state> --session s-<8hex> --manifest <abs-path-to-UPSTREAM.json> --heartbeat-interval 900 --heartbeat-timeout 20 --interval 60 --max-seconds 1200
    ```
 
-   Quiet poll (empty output): emit nothing, run it again. Non-empty output:
-   forward it verbatim to the parent with `delivery: "steer"` if the parent is mid-turn
-   or `delivery: "queue"` if it is waiting, then run the command again.
-   If stdout starts with `ERROR`, forward it once and pause before retrying;
-   never tight-loop on errors. Exit `2` means lookup or TLS failure, an
-   unreadable checkpoint, a lock or owner-record error, or a live old-session
-   owner; follow the reported reason and the recovery steps below.
-2. **Watchdog loop.** A second child, same model and tools, runs
-   `python .agents/tools/board_watch.py --check-liveness --state <state> --session s-<8hex> --max-age 2700 --sleep 900`
+   Quiet poll (exit `0`, empty output): emit nothing, run it again. Non-empty
+   output (exit `1` for `BOARD`/`EDIT` plus any simultaneous `HEALTH`, or exit
+   `3` for deduplicated `HEALTH` alerts): forward it verbatim to the parent
+   with `delivery: steer` if the parent is mid-turn or `delivery: queue`
+   if it is waiting, then run the command again.
+   If stdout starts with `ERROR` (exit `2`), forward it once and pause before
+   retrying; never tight-loop on errors. Exit `2` means lookup or TLS failure,
+   an unreadable checkpoint, a lock or owner-record error, or a live
+   old-session owner; follow the reported reason and the recovery steps below.
+2. **External watchdog loop (kept separate).** A second child, same model and
+   tools, runs
+   `uv run --no-project --script .agents/tools/board_watch.py --check-liveness --state <state> --session s-<8hex> --max-age 2700 --sleep 900`
    each cycle, forwards only non-empty output, then loops again (sleeping
    900s via `--sleep 900` before re-checking), and never restarts the primary.
 3. **Coordinator.** On healthy monitor and watcher relays only, reply at most
@@ -301,7 +317,7 @@ Follow [board.md](board.md#coordinator-ownership-and-transitions)
 - **Harness / model / effort / size on launch:** Include short-form
   `harness / model / effort / size` (for example,
   `copilot / <model> / med / default` or
-  `claude / <model> / med / default`) in the `#426` launch/handoff
+  `claude / <model> / med / default`) in the board launch/handoff
   announcement so `cos` can track fleet settings across machines.
 - **Archive predecessor as the final rotation step:** Once the successor
   has confirmed handover locally, posted its launch/handoff announcement,

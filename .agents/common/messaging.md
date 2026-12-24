@@ -33,7 +33,7 @@ invitation on the developer's behalf.
 
 - Before messaging or assigning actions to people, check their live presence
   and out-of-office (OOF/DTO) status wherever a live lookup is available
-  (such as M365 / WorkIQ). When no lookup is available (for example,
+  (such as M365 or your directory provider). When no lookup is available (for example,
   personal email), explicitly tell the developer that availability was not
   checked.
 - Use that check to inform the developer or pause and ask — never silently
