@@ -499,7 +499,6 @@ COMMANDS = (
                         "Sliding window in seconds for bounded recovery.",
                         kind="value"),
                     Arg(("--model",), "Optional model override.", kind="value"),
-                    Arg(("--owner-pid",), "Optional live owner PID.", kind="value"),
                     Arg(("--reset",),
                         "Clear degraded or waiting-for-user/auth hold."),
                 ),

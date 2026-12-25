@@ -24,20 +24,40 @@ from unittest import mock
 from agents_live.cli import main as cli_main
 from agents_live.runtime.hosts import system
 from agents_live.runtime.supervisor import (
+    ALLOWED_ERROR_CODES,
+    ERROR_AUTH_REQUIRED,
+    ERROR_BACKOFF_ACTIVE,
+    ERROR_CHALLENGE_MISMATCH,
+    ERROR_FENCE_TERMINATION_UNCONFIRMED,
+    ERROR_INVALID_WORKER_OWNER,
+    ERROR_LOCK_CONTENTION,
+    ERROR_PERMISSION_DENIED,
+    ERROR_RESUME_SESSION_MISMATCH,
+    ERROR_UNKNOWN_PROCESS_IDENTITY,
+    OWNER_ALIVE,
+    OWNER_DEAD,
+    OWNER_UNKNOWN,
     STATE_BUSY,
     STATE_DEGRADED,
     STATE_READY_IDLE,
     STATE_WAITING_AUTH,
     STATE_WEDGED,
+    CopilotCliBackend,
+    FenceError,
     HostProcessOps,
+    LockContentionError,
     RoleSupervisor,
     StaleEpochError,
+    SupervisedWorker,
     SupervisorConfig,
     WorkerHandle,
+    _extract_copilot_json_response,
     build_challenge_prompt,
     classify_failure,
     compute_backoff_s,
+    expected_challenge_line,
     sanitize_text,
+    verify_challenge_response,
 )
 
 
@@ -290,7 +310,7 @@ class TestSupervisorSpike2(unittest.TestCase):
 
         self.assertEqual(2, len(results))
         actions = sorted(r.action for r in results)
-        self.assertEqual(["joined", "started"], actions)
+        self.assertEqual(["lock_contention", "started"], actions)
         self.assertEqual(1, len(backend.calls))
         self.assertEqual(0, len(backend.resume_calls))
 
@@ -434,7 +454,7 @@ class TestSupervisorSpike2(unittest.TestCase):
 
         events = supervisor.store.fencing_events(self.host, "release-coord")
         event_actions = [e.action for e in events]
-        self.assertIn("fence_wedged", event_actions)
+        self.assertIn("fence_pending", event_actions)
         self.assertIn("fence_killed", event_actions)
 
     def test_recycled_pid_is_not_terminated(self) -> None:
@@ -499,6 +519,10 @@ class TestSupervisorSpike2(unittest.TestCase):
                 "should never be reached",
             ],
         )
+        def advance_sleep(delay_s: float) -> None:
+            sleeps.append(delay_s)
+            clock.advance(delay_s)
+
         supervisor = RoleSupervisor(
             self.state_dir,
             config=SupervisorConfig(
@@ -511,7 +535,7 @@ class TestSupervisorSpike2(unittest.TestCase):
             ),
             process_ops=procs,
             clock=clock,
-            sleeper=sleeps.append,
+            sleeper=advance_sleep,
             rng=random.Random(42),
         )
 
@@ -544,7 +568,7 @@ class TestSupervisorSpike2(unittest.TestCase):
         degraded_alerts = [e for e in events if e.action == "degraded_alert"]
         self.assertEqual(1, len(degraded_alerts))
 
-        # Verify no secrets were persisted anywhere in lease or fencing audit.
+        # Verify no secrets or raw CLI text were persisted; only allowlisted codes.
         serialized = json.dumps({
             "lease": blocked.lease.to_dict() if blocked.lease else None,
             "events": [e.to_dict() for e in events],
@@ -552,7 +576,10 @@ class TestSupervisorSpike2(unittest.TestCase):
         self.assertNotIn(fake_gh, serialized)
         self.assertNotIn(fake_bearer, serialized)
         self.assertNotIn("supersecretvalue999", serialized)
-        self.assertIn("[REDACTED", serialized)
+        assert blocked.lease is not None
+        self.assertIn(blocked.lease.last_error, ALLOWED_ERROR_CODES)
+        for ev in events:
+            self.assertIn(ev.detail, ALLOWED_ERROR_CODES)
 
         # After the 15-minute window expires, recovery is allowed again.
         clock.advance(901.0)
@@ -684,6 +711,496 @@ class TestSupervisorSpike2(unittest.TestCase):
         self.assertEqual(0, code)
         self.assertEqual(3, payload["lease"]["epoch"])
         self.assertEqual(STATE_DEGRADED, payload["lease"]["state"])
+
+    # --- Coach blocker 1: durable pending_fence before kill ---
+
+    def test_pending_fence_blocks_second_ensure_and_preserves_prior_pid_on_failed_kill(self) -> None:
+        clock = _FakeClock()
+        procs = _FakeProcessOps()
+        backend = _FakeBackend(procs, refuse_terminate_worker=True)
+        supervisor = RoleSupervisor(
+            self.state_dir,
+            config=SupervisorConfig(wedge_threshold_s=30.0, base_backoff_s=0.0, jitter_ratio=0.0),
+            process_ops=procs,
+            clock=clock,
+        )
+
+        first = supervisor.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        assert first.lease is not None and first.lease.owner_pid is not None
+        prior_pid = first.lease.owner_pid
+        prior_token = first.lease.owner_start_token
+
+        clock.advance(45.0)
+        attempt1 = supervisor.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual("failed", attempt1.action)
+        self.assertEqual(ERROR_FENCE_TERMINATION_UNCONFIRMED, attempt1.detail)
+
+        # Pending fence MUST remain durable and prior owner PID/token MUST NOT be erased.
+        pf = supervisor.store.get_pending_fence(self.host, "release-coord")
+        self.assertIsNotNone(pf)
+        assert pf is not None
+        self.assertEqual(prior_pid, pf.prior_pid)
+        self.assertEqual(prior_token, pf.prior_start_token)
+        lease = supervisor.store.get_lease(self.host, "release-coord")
+        assert lease is not None
+        self.assertEqual(prior_pid, lease.owner_pid)
+        self.assertEqual(prior_token, lease.owner_start_token)
+
+        # Second ensure_role while pending_fence is unresolved MUST still refuse to resume.
+        clock.advance(5.0)
+        attempt2 = supervisor.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual("failed", attempt2.action)
+        self.assertEqual(1, len(backend.calls))
+        self.assertEqual(0, len(backend.resume_calls))
+        self.assertIsNotNone(supervisor.store.get_pending_fence(self.host, "release-coord"))
+
+    def test_supervisor_crash_recovery_mid_fence_resolves_pending_fence_before_resume(self) -> None:
+        clock = _FakeClock()
+        procs = _FakeProcessOps()
+        backend = _FakeBackend(procs)
+        sup1 = RoleSupervisor(
+            self.state_dir,
+            config=SupervisorConfig(wedge_threshold_s=30.0),
+            process_ops=procs,
+            clock=clock,
+        )
+
+        first = sup1.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        assert first.lease is not None and first.lease.owner_pid is not None
+        prior_pid = first.lease.owner_pid
+        session_id = first.lease.session_id
+
+        # Simulate supervisor crashing immediately after claim_epoch persisted pending_fence,
+        # BEFORE terminate_owned ran.
+        clock.advance(45.0)
+        claim = sup1.store.claim_epoch(
+            self.host, "release-coord", now=clock(), config=sup1.config, process_ops=procs,
+        )
+        self.assertEqual("pending_fence", claim.action)
+        self.assertIsNotNone(sup1.store.get_pending_fence(self.host, "release-coord"))
+        self.assertTrue(procs.is_alive(prior_pid))
+
+        # Brand-new supervisor instance starts up after crash: must fence prior_pid first,
+        # clear pending_fence, and cleanly resume the exact same session_id.
+        sup2 = RoleSupervisor(
+            self.state_dir,
+            config=SupervisorConfig(wedge_threshold_s=30.0),
+            process_ops=procs,
+            clock=clock,
+        )
+        recovered = sup2.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual("recovered", recovered.action)
+        self.assertEqual(prior_pid, recovered.fenced_pid)
+        self.assertFalse(procs.is_alive(prior_pid))
+        self.assertIsNone(sup2.store.get_pending_fence(self.host, "release-coord"))
+        assert recovered.lease is not None
+        self.assertEqual(session_id, recovered.lease.session_id)
+        self.assertEqual(claim.lease.epoch, recovered.epoch)
+
+    # --- Coach blocker 2: lock + epoch guard on stop and fence ---
+
+    def test_stop_and_fence_acquire_role_lock_and_guard_expected_epoch(self) -> None:
+        procs = _FakeProcessOps()
+        started_event = threading.Event()
+        release_event = threading.Event()
+
+        class _BlockingBackend(_FakeBackend):
+            def start_or_resume(self, **kwargs):
+                started_event.set()
+                release_event.wait(timeout=5.0)
+                return super().start_or_resume(**kwargs)
+
+        backend = _BlockingBackend(procs)
+        supervisor = RoleSupervisor(self.state_dir, process_ops=procs)
+
+        ensure_out: list[object] = []
+
+        def run_ensure() -> None:
+            ensure_out.append(
+                supervisor.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+            )
+
+        t = threading.Thread(target=run_ensure)
+        t.start()
+        self.assertTrue(started_event.wait(timeout=5.0))
+        try:
+            # While ensure_role holds the per-role lock, stop and fence MUST fail with LockContentionError.
+            with self.assertRaises(LockContentionError):
+                supervisor.stop("release-coord", host=self.host)
+            with self.assertRaises(LockContentionError):
+                supervisor.fence("release-coord", host=self.host)
+        finally:
+            release_event.set()
+            t.join(timeout=5.0)
+
+        self.assertEqual(1, len(ensure_out))
+        first = ensure_out[0]
+        self.assertEqual("started", first.action)
+        assert first.lease is not None
+
+        # Replace owner so epoch advances to 2.
+        procs.crash(first.lease.owner_pid)
+        recovered = supervisor.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual(2, recovered.epoch)
+        assert recovered.lease is not None and recovered.lease.owner_pid is not None
+        replacement_pid = recovered.lease.owner_pid
+
+        # Stale expected_epoch=1 MUST NOT clear or terminate the epoch=2 replacement owner.
+        with self.assertRaises(StaleEpochError):
+            supervisor.stop("release-coord", host=self.host, expected_epoch=1)
+        with self.assertRaises(StaleEpochError):
+            supervisor.fence("release-coord", host=self.host, expected_epoch=1)
+        self.assertTrue(procs.is_alive(replacement_pid))
+        current = supervisor.store.get_lease(self.host, "release-coord")
+        assert current is not None
+        self.assertEqual(2, current.epoch)
+        self.assertEqual(replacement_pid, current.owner_pid)
+
+    # --- Coach blocker 3: unknown process identity fails closed + cross-platform is_alive ---
+
+    def test_unknown_process_identity_fails_closed_on_liveness_and_kill_paths(self) -> None:
+        host_ops = HostProcessOps()
+
+        # Verify HostProcessOps.is_alive calls system.is_alive(pid) with no unknown= kwarg (Ubuntu compat).
+        with mock.patch.object(system, "is_alive", return_value=True) as mock_alive:
+            self.assertTrue(host_ops.is_alive(12345))
+            mock_alive.assert_called_once_with(12345)
+
+        # Kill path: live PID with unreadable start token -> OWNER_UNKNOWN -> raises FenceError, NEVER kills.
+        with (
+            mock.patch.object(host_ops, "is_alive", return_value=True),
+            mock.patch.object(host_ops, "start_token", return_value=""),
+            mock.patch.object(system, "terminate") as mock_terminate,
+        ):
+            self.assertEqual(OWNER_UNKNOWN, host_ops.owner_status(4242, "tok:expected"))
+            self.assertEqual(OWNER_UNKNOWN, host_ops.owner_status(4242, ""))
+            with self.assertRaises(FenceError):
+                host_ops.terminate_owned(4242, "tok:expected")
+            mock_terminate.assert_not_called()
+
+        # Liveness path: claim_epoch encountering OWNER_UNKNOWN must NOT treat as dead or launch replacement.
+        class _UnknownIdentityOps(_FakeProcessOps):
+            def __init__(self) -> None:
+                super().__init__()
+                self.force_unknown = False
+
+            def owner_status(self, pid: int, expected_token: str) -> str:
+                if self.force_unknown:
+                    return OWNER_UNKNOWN
+                if not self.is_alive(pid):
+                    return OWNER_DEAD
+                if not expected_token:
+                    return OWNER_UNKNOWN
+                actual = self.start_token(pid)
+                if not actual:
+                    return OWNER_UNKNOWN
+                return OWNER_ALIVE if actual == expected_token else OWNER_DEAD
+
+        clock = _FakeClock()
+        uprocs = _UnknownIdentityOps()
+        backend = _FakeBackend(uprocs)
+        supervisor = RoleSupervisor(self.state_dir, process_ops=uprocs, clock=clock)
+
+        first = supervisor.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual("started", first.action)
+        uprocs.force_unknown = True
+        clock.advance(10.0)
+
+        blocked = supervisor.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual("blocked_degraded", blocked.action)
+        self.assertEqual(ERROR_UNKNOWN_PROCESS_IDENTITY, blocked.detail)
+        self.assertEqual(1, len(backend.calls))
+        self.assertEqual(0, len(uprocs.terminated))
+        assert blocked.lease is not None
+        self.assertEqual(STATE_DEGRADED, blocked.lease.state)
+        self.assertEqual(ERROR_UNKNOWN_PROCESS_IDENTITY, blocked.lease.last_error)
+
+    # --- Coach blocker 4: reject None/dead owner PID + real owned worker heartbeat & fencing ---
+
+    def test_missing_or_dead_owner_pid_is_rejected_and_owned_worker_exits_when_fenced(self) -> None:
+        procs = _FakeProcessOps()
+
+        class _NoPidBackend:
+            def start_or_resume(self, *, role, epoch, session_id, challenge_prompt, challenge_token, cwd):
+                return WorkerHandle(
+                    pid=None,
+                    start_token="",
+                    session_id="sess-no-pid",
+                    challenge_response=expected_challenge_line(
+                        role=role, epoch=epoch, session_id=session_id, challenge_token=challenge_token,
+                    ),
+                )
+
+        supervisor = RoleSupervisor(
+            self.state_dir,
+            config=SupervisorConfig(base_backoff_s=0.0, jitter_ratio=0.0),
+            process_ops=procs,
+        )
+        res = supervisor.ensure_role("release-coord", backend=_NoPidBackend(), host=self.host, cwd=self.root)
+        self.assertEqual("failed", res.action)
+        self.assertEqual(ERROR_INVALID_WORKER_OWNER, res.detail)
+        assert res.lease is not None
+        self.assertNotEqual(STATE_READY_IDLE, res.lease.state)
+
+        # Real owned worker subprocess (--worker) updates heartbeat and exits cleanly once fenced.
+        host_ops = HostProcessOps()
+        real_sup = RoleSupervisor(
+            self.state_dir / "real-worker",
+            config=SupervisorConfig(wedge_threshold_s=60.0),
+            process_ops=host_ops,
+        )
+        spawned: list[subprocess.Popen[bytes]] = []
+
+        class _RealWorkerBackend:
+            def start_or_resume(self, *, role, epoch, session_id, challenge_prompt, challenge_token, cwd):
+                proc = system.spawn_detached(
+                    [
+                        sys.executable, "-m", "agents_live.runtime.supervisor",
+                        "--worker",
+                        "--db", str(real_sup.state_dir / "leases.db"),
+                        "--host", self.host,
+                        "--role", role,
+                        "--epoch", str(epoch),
+                        "--heartbeat-interval", "0.1",
+                    ],
+                    cwd=str(cwd),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                spawned.append(proc)
+                return WorkerHandle(
+                    pid=proc.pid,
+                    start_token=host_ops.start_token(proc.pid),
+                    session_id=session_id or "sess-owned-worker",
+                    challenge_response=expected_challenge_line(
+                        role=role, epoch=epoch, session_id=session_id, challenge_token=challenge_token,
+                    ),
+                )
+
+            host = self.host
+
+        try:
+            started = real_sup.ensure_role(
+                "release-coord", backend=_RealWorkerBackend(), host=self.host, cwd=self.root,
+            )
+            self.assertEqual("started", started.action)
+            assert started.lease is not None and started.lease.owner_pid is not None
+            initial_hb = started.lease.heartbeat_at
+            assert initial_hb is not None
+
+            # Wait for the owned worker process to emit a real heartbeat.
+            deadline = time.time() + 5.0
+            updated_hb = initial_hb
+            while time.time() < deadline:
+                cur = real_sup.store.get_lease(self.host, "release-coord")
+                if cur is not None and cur.heartbeat_at is not None and cur.heartbeat_at > initial_hb:
+                    updated_hb = cur.heartbeat_at
+                    break
+                time.sleep(0.1)
+            self.assertGreater(updated_hb, initial_hb)
+
+            # SupervisedWorker fenced action succeeds at epoch=1, fails after fencing.
+            sw = SupervisedWorker(real_sup.store, host=self.host, role="release-coord", epoch=1)
+            self.assertEqual("ran", sw.run_fenced_action(lambda: "ran"))
+
+            real_sup.fence("release-coord", host=self.host)
+            with self.assertRaises(StaleEpochError):
+                sw.run_fenced_action(lambda: "should-not-run")
+        finally:
+            for proc in spawned:
+                if host_ops.is_alive(proc.pid):
+                    system.terminate(proc.pid, grace_s=2.0)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=2.0)
+
+    # --- Coach blocker 5: strict challenge-token & --resume session validation ---
+
+    def test_strict_challenge_rejects_echoed_prompt_and_resume_validates_session_id(self) -> None:
+        # Echoed prompt substring spoofing MUST be rejected.
+        prompt = build_challenge_prompt(
+            role="release-coord", epoch=1, session_id=None, challenge_token="chk-1234567890ab",
+        )
+        self.assertFalse(verify_challenge_response(
+            prompt, role="release-coord", epoch=1, session_id=None, challenge_token="chk-1234567890ab",
+        ))
+        self.assertFalse(verify_challenge_response(
+            "Sure! " + expected_challenge_line(
+                role="release-coord", epoch=1, session_id=None, challenge_token="chk-1234567890ab",
+            ),
+            role="release-coord", epoch=1, session_id=None, challenge_token="chk-1234567890ab",
+        ))
+
+        # _extract_copilot_json_response MUST ignore user.message / deltas / raw stdout and read only final assistant.message.
+        expected_line = expected_challenge_line(
+            role="release-coord", epoch=1, session_id=None, challenge_token="chk-abcdef123456",
+        )
+        spoofed_stdout = "\n".join([
+            json.dumps({"type": "session.start", "data": {"sessionId": "sess-99"}}),
+            json.dumps({"type": "user.message", "data": {"content": expected_line}}),
+            json.dumps({"type": "assistant.message_delta", "data": {"deltaContent": expected_line}}),
+            expected_line,
+        ])
+        sid, msg = _extract_copilot_json_response(spoofed_stdout)
+        self.assertEqual("sess-99", sid)
+        self.assertEqual("", msg)
+
+        valid_stdout = "\n".join([
+            json.dumps({"type": "session.start", "data": {"sessionId": "sess-99"}}),
+            json.dumps({"type": "assistant.message", "data": {"content": "thinking..."}}),
+            json.dumps({"type": "assistant.message", "data": {"content": expected_line}}),
+        ])
+        sid2, msg2 = _extract_copilot_json_response(valid_stdout)
+        self.assertEqual("sess-99", sid2)
+        self.assertEqual(expected_line, msg2)
+
+        # --resume with missing or mismatched returned sessionId MUST fail with resume_session_mismatch.
+        clock = _FakeClock()
+        procs = _FakeProcessOps()
+        good_backend = _FakeBackend(procs)
+        supervisor = RoleSupervisor(
+            self.state_dir,
+            config=SupervisorConfig(base_backoff_s=0.0, jitter_ratio=0.0),
+            process_ops=procs,
+            clock=clock,
+        )
+        first = supervisor.ensure_role("release-coord", backend=good_backend, host=self.host, cwd=self.root)
+        assert first.lease is not None and first.lease.owner_pid is not None
+        procs.crash(first.lease.owner_pid)
+
+        for bad_sid in ("", "different-session-id"):
+            with self.subTest(bad_sid=bad_sid):
+                class _BadResumeBackend:
+                    def __init__(self, returned_sid: str) -> None:
+                        self._returned_sid = returned_sid
+
+                    def start_or_resume(self, *, role, epoch, session_id, challenge_prompt, challenge_token, cwd):
+                        p = procs.spawn()
+                        return WorkerHandle(
+                            pid=p.pid,
+                            start_token=p.start_token,
+                            session_id=self._returned_sid,
+                            challenge_response=expected_challenge_line(
+                                role=role, epoch=epoch, session_id=session_id, challenge_token=challenge_token,
+                            ),
+                        )
+
+                attempt = supervisor.ensure_role(
+                    "release-coord", backend=_BadResumeBackend(bad_sid), host=self.host, cwd=self.root,
+                )
+                self.assertEqual("failed", attempt.action)
+                self.assertEqual(ERROR_RESUME_SESSION_MISMATCH, attempt.detail)
+                self.assertFalse(attempt.resumed)
+
+    # --- Coach blocker 6: lock contention returns non-zero CLI exit code ---
+
+    def test_cli_lock_contention_without_active_lease_returns_nonzero_exit_code(self) -> None:
+        supervisor = RoleSupervisor(self.state_dir)
+        lock_path = supervisor._lock_path(self.host, "release-coord")
+        with system.exclusive_lock(
+            lock_path, blocking=False, kind="supervisor-role-lock", operation="test-hold",
+        ):
+            stdout = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"AGENTS_LIVE_JSON": "1"}),
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = cli_main([
+                    "--json", "supervisor", "ensure-role", "release-coord",
+                    "--host", self.host, "--state-dir", str(self.state_dir),
+                ])
+        payload = json.loads(stdout.getvalue())
+        self.assertNotEqual(0, code)
+        self.assertFalse(payload["ok"])
+        self.assertEqual("lock_contention", payload["action"])
+        self.assertEqual(ERROR_LOCK_CONTENTION, payload["detail"])
+
+    # --- Coach blocker 7: persisted backoff, exit-0 stdout auth detection, allowlisted error codes ---
+
+    def test_persisted_backoff_across_separate_supervisor_invocations(self) -> None:
+        clock = _FakeClock()
+        procs = _FakeProcessOps()
+        backend = _FakeBackend(procs, fail_errors=["transient_err"])
+
+        sup1 = RoleSupervisor(
+            self.state_dir,
+            config=SupervisorConfig(base_backoff_s=10.0, max_backoff_s=60.0, jitter_ratio=0.0),
+            process_ops=procs,
+            clock=clock,
+        )
+        r1 = sup1.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual("failed", r1.action)
+        assert r1.lease is not None and r1.lease.next_retry_at is not None
+        self.assertAlmostEqual(clock() + 10.0, r1.lease.next_retry_at, places=3)
+
+        # New RoleSupervisor instance (simulating a separate CLI retry) before backoff expires.
+        clock.advance(4.0)
+        sup2 = RoleSupervisor(
+            self.state_dir,
+            config=SupervisorConfig(base_backoff_s=10.0, max_backoff_s=60.0, jitter_ratio=0.0),
+            process_ops=procs,
+            clock=clock,
+        )
+        r2 = sup2.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual("backoff", r2.action)
+        self.assertEqual(ERROR_BACKOFF_ACTIVE, r2.detail)
+        self.assertEqual(1, len(backend.calls))
+
+        # Advancing clock past persisted next_retry_at allows the retry to proceed.
+        clock.advance(7.0)
+        r3 = sup2.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual("started", r3.action)
+        self.assertEqual(2, len(backend.calls))
+        assert r3.lease is not None
+        self.assertIsNone(r3.lease.next_retry_at)
+
+    def test_exit_zero_stdout_auth_prompt_routes_to_waiting_auth_not_challenge_mismatch(self) -> None:
+        backend = CopilotCliBackend(
+            executable="copilot-fake",
+            state_dir=self.state_dir,
+            host=self.host,
+        )
+        completed = subprocess.CompletedProcess(
+            args=["copilot-fake"],
+            returncode=0,
+            stdout="Please sign in to GitHub Copilot: login required to continue.",
+            stderr="",
+        )
+        with mock.patch("agents_live.runtime.supervisor.subprocess.run", return_value=completed):
+            supervisor = RoleSupervisor(self.state_dir)
+            result = supervisor.ensure_role(
+                "release-coord", backend=backend, host=self.host, cwd=self.root,
+            )
+        self.assertEqual("blocked_auth", result.action)
+        assert result.lease is not None
+        self.assertEqual(STATE_WAITING_AUTH, result.lease.state)
+        self.assertEqual(ERROR_AUTH_REQUIRED, result.lease.last_error)
+        self.assertNotEqual(ERROR_CHALLENGE_MISMATCH, result.lease.last_error)
+        self.assertNotIn("Please sign in", result.lease.alert_message)
+
+        # Also test exit-0 permission denied prompt directly through a custom backend.
+        procs = _FakeProcessOps()
+
+        class _ExitZeroPermBackend:
+            def start_or_resume(self, **kwargs):
+                p = procs.spawn()
+                return WorkerHandle(
+                    pid=p.pid,
+                    start_token=p.start_token,
+                    session_id="sess-perm",
+                    challenge_response="HTTP 403 Forbidden: permission denied for secret-repo-xyz",
+                )
+
+        sup2 = RoleSupervisor(self.state_dir / "perm", process_ops=procs)
+        res2 = sup2.ensure_role(
+            "release-coord", backend=_ExitZeroPermBackend(), host=self.host, cwd=self.root,
+        )
+        self.assertEqual("blocked_auth", res2.action)
+        assert res2.lease is not None
+        self.assertEqual(STATE_WAITING_AUTH, res2.lease.state)
+        self.assertEqual(ERROR_PERMISSION_DENIED, res2.lease.last_error)
+        self.assertNotIn("secret-repo-xyz", res2.lease.last_error)
+        self.assertNotIn("secret-repo-xyz", res2.lease.alert_message)
 
 
 if __name__ == "__main__":

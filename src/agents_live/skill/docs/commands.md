@@ -508,7 +508,7 @@ migrate      ::= "migrate" [ PATHS ] [ "--dry-run" ] [ "--bundle" ]
 uninstall    ::= "uninstall" [ "--distro" VALUE ] [ "--retain-state" ]
 repos        ::= "repos" ( "list" | "add" PATH | "default" [ REPO ] [ "--clear" ] | "remove" REPO )
 ownership    ::= "ownership" ( "status" | "enable" )
-supervisor   ::= "supervisor" ( "ensure-role" ROLE [ "--host" VALUE ] [ "--state-dir" VALUE ] [ "--cwd" VALUE ] [ "--wedge-threshold" VALUE ] [ "--max-failures" VALUE ] [ "--failure-window" VALUE ] [ "--model" VALUE ] [ "--owner-pid" VALUE ] [ "--reset" ] | "status" [ ROLE ] [ "--host" VALUE ] [ "--state-dir" VALUE ] [ "--wedge-threshold" VALUE ] | "fence" ROLE [ "--host" VALUE ] [ "--state-dir" VALUE ] [ "--reason" VALUE ] | "stop" ROLE [ "--host" VALUE ] [ "--state-dir" VALUE ] )
+supervisor   ::= "supervisor" ( "ensure-role" ROLE [ "--host" VALUE ] [ "--state-dir" VALUE ] [ "--cwd" VALUE ] [ "--wedge-threshold" VALUE ] [ "--max-failures" VALUE ] [ "--failure-window" VALUE ] [ "--model" VALUE ] [ "--reset" ] | "status" [ ROLE ] [ "--host" VALUE ] [ "--state-dir" VALUE ] [ "--wedge-threshold" VALUE ] | "fence" ROLE [ "--host" VALUE ] [ "--state-dir" VALUE ] [ "--reason" VALUE ] | "stop" ROLE [ "--host" VALUE ] [ "--state-dir" VALUE ] )
 completions  ::= "completions" ( "bash" | "zsh" | "powershell" | "--update" )
 dashboard    ::= "dashboard" ( dashboard_query | "list" | "stop" stop_args )
 dashboard_query ::= [ PROJECT ] [ "--native" ] [ "--open" ] [ "--no-open" ] [ "--dev" ] [ "--port" VALUE ] [ "--all-repos" ]
@@ -554,7 +554,7 @@ stop_args ::= [ "--port" VALUE ] [ "--all" ]
 | ownership status | in-process | required |  | yes |  |  |  | Report local, registry enabled, or unavailable state. |
 | ownership enable | in-process | required |  | yes |  |  |  | Explicitly enable registry ownership for this project. |
 | supervisor | in-process | none |  | yes |  |  |  | Manage single-owner headless coordinator leases. |
-| supervisor ensure-role | in-process | none |  | yes |  |  | --host, --state-dir, --cwd, --wedge-threshold, --max-failures, --failure-window, --model, --owner-pid, --reset | Ensure one healthy coordinator owns (host, role). |
+| supervisor ensure-role | in-process | none |  | yes |  |  | --host, --state-dir, --cwd, --wedge-threshold, --max-failures, --failure-window, --model, --reset | Ensure one healthy coordinator owns (host, role). |
 | supervisor status | in-process | none |  | yes |  |  | --host, --state-dir, --wedge-threshold | Inspect coordinator leases and health state. |
 | supervisor fence | in-process | none |  | yes |  |  | --host, --state-dir, --reason | Fence the current owner of a role and bump its epoch. |
 | supervisor stop | in-process | none |  | yes |  |  | --host, --state-dir | Stop and fence the current owner of a role. |

@@ -11,8 +11,12 @@ from ...runtime.supervisor import (
     DEFAULT_FAILURE_WINDOW_S,
     DEFAULT_MAX_FAILURES,
     DEFAULT_WEDGE_THRESHOLD_S,
+    ERROR_LOCK_CONTENTION,
     CopilotCliBackend,
+    FenceError,
+    LockContentionError,
     RoleSupervisor,
+    StaleEpochError,
     SupervisorConfig,
     default_host_id,
 )
@@ -58,10 +62,6 @@ def _build_parser() -> argparse.ArgumentParser:
     ensure.add_argument(
         "--model", default=None,
         help="Optional model override for the Copilot CLI backend.",
-    )
-    ensure.add_argument(
-        "--owner-pid", type=int, default=None,
-        help="Optional live owner PID to bind to the lease after verification.",
     )
     ensure.add_argument(
         "--reset", action="store_true",
@@ -111,7 +111,11 @@ def main(argv: list[str] | None = None) -> int:
             failure_window_s=args.failure_window,
         )
         supervisor = RoleSupervisor(state_dir=args.state_dir, config=config)
-        backend = CopilotCliBackend(model=args.model, owner_pid=args.owner_pid)
+        backend = CopilotCliBackend(
+            model=args.model,
+            state_dir=supervisor.state_dir,
+            host=host,
+        )
         result = supervisor.ensure_role(
             args.role,
             backend=backend,
@@ -149,7 +153,27 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.subcommand == "fence":
         supervisor = RoleSupervisor(state_dir=args.state_dir)
-        lease = supervisor.fence(args.role, host=host, reason=args.reason)
+        try:
+            lease = supervisor.fence(args.role, host=host, reason=args.reason)
+        except LockContentionError as exc:
+            payload = {
+                "ok": False,
+                "operation": "supervisor fence",
+                "action": "lock_contention",
+                "error_code": ERROR_LOCK_CONTENTION,
+                "detail": str(exc),
+            }
+            _emit(payload, f"lock_contention: {exc}")
+            return 1
+        except (FenceError, StaleEpochError) as exc:
+            payload = {
+                "ok": False,
+                "operation": "supervisor fence",
+                "action": "failed",
+                "detail": str(exc),
+            }
+            _emit(payload, f"failed: {exc}")
+            return 1
         if lease is None:
             payload = {
                 "ok": False,
@@ -164,7 +188,27 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.subcommand == "stop":
         supervisor = RoleSupervisor(state_dir=args.state_dir)
-        lease = supervisor.stop(args.role, host=host)
+        try:
+            lease = supervisor.stop(args.role, host=host)
+        except LockContentionError as exc:
+            payload = {
+                "ok": False,
+                "operation": "supervisor stop",
+                "action": "lock_contention",
+                "error_code": ERROR_LOCK_CONTENTION,
+                "detail": str(exc),
+            }
+            _emit(payload, f"lock_contention: {exc}")
+            return 1
+        except (FenceError, StaleEpochError) as exc:
+            payload = {
+                "ok": False,
+                "operation": "supervisor stop",
+                "action": "failed",
+                "detail": str(exc),
+            }
+            _emit(payload, f"failed: {exc}")
+            return 1
         if lease is None:
             payload = {
                 "ok": False,
