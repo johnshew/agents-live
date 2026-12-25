@@ -79,6 +79,13 @@ uv run --script tools/release.py --publish --attempt <final-attempt> --yes
 - **Keep the tree and GitHub writes export-clean.** Everything ships to PyPI: no
   PII, secrets, hostnames, or machine-specific paths in code, docs, commits,
   issues, or PRs.
+- **Explicit approval for significant new features.** Significant new features
+  require explicit developer approval before implementation or merge.
+- **Strict repository-boundary hygiene.** Commits, pull requests, code,
+  comments, docstrings, filenames, and tests must remain strictly self-contained
+  to this repository and must never reference external projects, agents,
+  requirements, investigation codes, internal workflows, or sibling repositories
+  unless part of this repository's public contract.
 - **Isolate branch work in a dedicated worktree.** Use the primary checkout only
   when clean and on the target branch; otherwise create a worktree from the
   target, verify ancestry before committing or pushing, and remove it when done.
