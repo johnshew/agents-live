@@ -98,6 +98,7 @@ jobs:
           - tests/test_smoke.py
           - tests/test_seams.py
           - tests/test_behaviors.py
+          - tests/test_supervisor_spike2.py
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

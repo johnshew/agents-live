@@ -2249,6 +2249,8 @@ def _gate_commands() -> list[list[str]]:
          "tests/test_seams.py"],
         ["uv", "run", "--with-editable", ".", "--script",
          "tests/test_behaviors.py"],
+        ["uv", "run", "--with-editable", ".", "--script",
+         "tests/test_supervisor_spike2.py"],
         _smoketest_command(),
         ["uv", "run", "--script", "tools/release.py", "--build-artifacts"],
         ["uv", "run", "--script", "tools/dashboard-readiness.py"],
