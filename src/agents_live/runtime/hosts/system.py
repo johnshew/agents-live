@@ -1193,13 +1193,33 @@ else:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def is_alive(pid: int) -> bool:
-        """Return whether *pid* names a process that has not exited."""
+        """Return whether *pid* names a process that has not exited.
+
+        Reaps exited direct children (avoiding false positives on zombies
+        spawned by this process) and treats Linux ``Z``/``X`` zombie/dead
+        states in ``/proc/<pid>/stat`` as exited.
+        """
+        if pid <= 0:
+            return False
+        try:
+            waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == pid:
+                return False
+        except (ChildProcessError, OSError):
+            pass
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
         except PermissionError:
             return True
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text(
+                encoding="utf-8").rsplit(")", 1)[-1].split()
+            if fields and fields[0] in ("Z", "X"):
+                return False
+        except OSError:
+            pass
         return True
 
     def process_start_time(pid: int) -> float | None:
@@ -1251,10 +1271,10 @@ else:
                     os.kill(pid, sig)
             except (ProcessLookupError, PermissionError):
                 return
-            if sig is signal.SIGTERM:
-                deadline = time.monotonic() + grace_s
-                while time.monotonic() < deadline and is_alive(pid):
-                    time.sleep(0.05)
+            wait_s = grace_s if sig is signal.SIGTERM else 1.0
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline and is_alive(pid):
+                time.sleep(0.05)
 
     def process_command_lines() -> list[tuple[int, str]]:
         """Every visible process as ``(pid, command line)``."""
