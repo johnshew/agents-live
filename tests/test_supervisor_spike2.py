@@ -33,7 +33,9 @@ from agents_live.runtime.supervisor import (
     ERROR_LOCK_CONTENTION,
     ERROR_PERMISSION_DENIED,
     ERROR_RESUME_SESSION_MISMATCH,
+    ERROR_SESSION_ID_CONFLICT,
     ERROR_UNKNOWN_PROCESS_IDENTITY,
+    ERROR_WORKER_ACK_TIMEOUT,
     OWNER_ALIVE,
     OWNER_DEAD,
     OWNER_UNKNOWN,
@@ -52,6 +54,7 @@ from agents_live.runtime.supervisor import (
     SupervisorConfig,
     WorkerHandle,
     _extract_copilot_json_response,
+    _parse_copilot_json_stream,
     build_challenge_prompt,
     classify_failure,
     compute_backoff_s,
@@ -220,6 +223,7 @@ class _FakeBackend:
                 start_token=proc.start_token,
                 session_id=effective_session,
                 challenge_response=response,
+                requires_worker_ack=False,
             )
         finally:
             if session_id:
@@ -414,6 +418,7 @@ class TestSupervisorSpike2(unittest.TestCase):
                         f"OK role={role} epoch={epoch} "
                         f"session={sess_label} token={challenge_token}"
                     ),
+                    requires_worker_ack=False,
                 )
 
         backend = _RealSubprocessBackend()
@@ -868,7 +873,7 @@ class TestSupervisorSpike2(unittest.TestCase):
 
         # Kill path: live PID with unreadable start token -> OWNER_UNKNOWN -> raises FenceError, NEVER kills.
         with (
-            mock.patch.object(host_ops, "is_alive", return_value=True),
+            mock.patch.object(host_ops, "liveness", return_value=True),
             mock.patch.object(host_ops, "start_token", return_value=""),
             mock.patch.object(system, "terminate") as mock_terminate,
         ):
@@ -1160,13 +1165,11 @@ class TestSupervisorSpike2(unittest.TestCase):
             state_dir=self.state_dir,
             host=self.host,
         )
-        completed = subprocess.CompletedProcess(
-            args=["copilot-fake"],
-            returncode=0,
-            stdout="Please sign in to GitHub Copilot: login required to continue.",
-            stderr="",
-        )
-        with mock.patch("agents_live.runtime.supervisor.subprocess.run", return_value=completed):
+        with mock.patch.object(
+            backend,
+            "_run_journaled_challenge",
+            return_value=(0, "Please sign in to GitHub Copilot: login required to continue.", "", ""),
+        ):
             supervisor = RoleSupervisor(self.state_dir)
             result = supervisor.ensure_role(
                 "release-coord", backend=backend, host=self.host, cwd=self.root,
@@ -1201,6 +1204,366 @@ class TestSupervisorSpike2(unittest.TestCase):
         self.assertEqual(ERROR_PERMISSION_DENIED, res2.lease.last_error)
         self.assertNotIn("secret-repo-xyz", res2.lease.last_error)
         self.assertNotIn("secret-repo-xyz", res2.lease.alert_message)
+
+    # --- Coach re-review blocker 1: Windows tri-state liveness on access/query denied ---
+
+    def test_tristate_liveness_access_denied_maps_to_owner_unknown_never_dead(self) -> None:
+        host_ops = HostProcessOps()
+
+        # When system.liveness returns None (e.g. Windows ERROR_ACCESS_DENIED / GetExitCodeProcess failure),
+        # owner_status MUST return OWNER_UNKNOWN (never OWNER_DEAD) and terminate_owned MUST refuse to kill.
+        with (
+            mock.patch.object(system, "liveness", return_value=None),
+            mock.patch.object(system, "terminate") as mock_terminate,
+        ):
+            self.assertEqual(OWNER_UNKNOWN, host_ops.owner_status(99999, "tok:known-good"))
+            with self.assertRaises(FenceError):
+                host_ops.terminate_owned(99999, "tok:known-good")
+            mock_terminate.assert_not_called()
+
+        # End-to-end through RoleSupervisor: query/access-denied on live owner transitions to degraded
+        # with unknown_process_identity and NEVER launches a concurrent resume.
+        procs = _FakeProcessOps()
+        backend = _FakeBackend(procs)
+        supervisor = RoleSupervisor(self.state_dir, process_ops=procs)
+        first = supervisor.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual("started", first.action)
+        assert first.lease is not None and first.lease.owner_pid is not None
+
+        sup_real_ops = RoleSupervisor(self.state_dir, process_ops=host_ops)
+        with mock.patch.object(system, "liveness", return_value=None):
+            blocked = sup_real_ops.ensure_role(
+                "release-coord", backend=backend, host=self.host, cwd=self.root,
+            )
+        self.assertEqual("blocked_degraded", blocked.action)
+        self.assertEqual(ERROR_UNKNOWN_PROCESS_IDENTITY, blocked.detail)
+        self.assertEqual(1, len(backend.calls))
+        self.assertEqual(0, len(backend.resume_calls))
+
+    # --- Coach re-review blocker 2: cap & backoff on pending_fence retries without dropping fence ---
+
+    def test_pending_fence_enforces_retry_cap_and_backoff_without_dropping_fence(self) -> None:
+        clock = _FakeClock()
+        procs = _FakeProcessOps()
+        backend = _FakeBackend(procs, refuse_terminate_worker=True)
+        supervisor = RoleSupervisor(
+            self.state_dir,
+            config=SupervisorConfig(
+                wedge_threshold_s=30.0,
+                max_failures=3,
+                failure_window_s=900.0,
+                base_backoff_s=10.0,
+                max_backoff_s=60.0,
+                jitter_ratio=0.0,
+            ),
+            process_ops=procs,
+            clock=clock,
+        )
+
+        first = supervisor.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        assert first.lease is not None and first.lease.owner_pid is not None
+        prior_pid = first.lease.owner_pid
+
+        # Failure 1 on pending_fence sets persisted backoff (10s).
+        clock.advance(45.0)
+        r1 = supervisor.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual("failed", r1.action)
+        self.assertEqual(1, len(procs.terminated))
+        self.assertIsNotNone(supervisor.store.get_pending_fence(self.host, "release-coord"))
+
+        # Retry before backoff expires MUST return backoff, NOT retry terminate, and KEEP pending_fence.
+        clock.advance(4.0)
+        r_backoff = supervisor.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual("backoff", r_backoff.action)
+        self.assertEqual(1, len(procs.terminated))
+        self.assertIsNotNone(supervisor.store.get_pending_fence(self.host, "release-coord"))
+
+        # Advance past backoff for failures 2 and 3 (hitting the 3-in-15m cap).
+        clock.advance(10.0)
+        r2 = supervisor.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual("failed", r2.action)
+        self.assertEqual(2, len(procs.terminated))
+
+        clock.advance(25.0)
+        r3 = supervisor.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual("blocked_degraded", r3.action)
+        self.assertTrue(r3.alert_emitted)
+        self.assertEqual(3, len(procs.terminated))
+        self.assertIsNotNone(supervisor.store.get_pending_fence(self.host, "release-coord"))
+
+        # Even if the wedged worker would now allow termination, the 4th ensure under the cap
+        # MUST remain blocked_degraded, NEVER retry terminate, NEVER resume, and KEEP pending_fence.
+        procs._procs[prior_pid].refuse_terminate = False
+        clock.advance(120.0)
+        r4 = supervisor.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual("blocked_degraded", r4.action)
+        self.assertFalse(r4.alert_emitted)
+        self.assertEqual(3, len(procs.terminated))
+        self.assertEqual(1, len(backend.calls))
+        self.assertEqual(0, len(backend.resume_calls))
+        pf = supervisor.store.get_pending_fence(self.host, "release-coord")
+        self.assertIsNotNone(pf)
+        assert pf is not None
+        self.assertEqual(prior_pid, pf.prior_pid)
+
+    # --- Coach re-review blocker 3: challenge PID journaling, absolute --db, worker first-heartbeat ack ---
+
+    def test_challenge_pid_journaled_relative_db_resolved_and_unacked_worker_rejected(self) -> None:
+        host_ops = HostProcessOps()
+        spawned_pids: list[int] = []
+        spawned_procs: list[subprocess.Popen[bytes]] = []
+        try:
+            # (a0) Direct _run_journaled_challenge exercises real spawn_detached + pending_fence journaling + cleanup.
+            direct_state = self.state_dir / "direct-challenge"
+            direct_backend = CopilotCliBackend(
+                executable=sys.executable,
+                state_dir=direct_state,
+                host=self.host,
+                timeout_s=10.0,
+                process_ops=host_ops,
+            )
+            rc, out, err, err_code = direct_backend._run_journaled_challenge(
+                [sys.executable, "-c", "import sys; print('hello-challenge')"],
+                role="direct-role",
+                epoch=1,
+                cwd=self.root,
+                env=dict(os.environ),
+            )
+            self.assertEqual(0, rc)
+            self.assertEqual("hello-challenge", out.strip())
+            self.assertEqual("", err)
+            self.assertEqual("", err_code)
+            self.assertIsNone(
+                RoleSupervisor(direct_state, process_ops=host_ops).store.get_pending_fence(
+                    self.host, "direct-role",
+                )
+            )
+
+            # (a) Challenge child PID journaling + mid-challenge supervisor crash recovery.
+            challenge_state = self.state_dir / "challenge-journal"
+            sup_c = RoleSupervisor(challenge_state, process_ops=host_ops)
+            # Create initial epoch=1 lease in starting state, then simulate a challenge CLI
+            # spawned and journaled in pending_fences before the supervisor crashed mid-challenge.
+            claim = sup_c.store.claim_epoch(
+                self.host, "release-coord", now=time.time(),
+                config=sup_c.config, process_ops=host_ops,
+            )
+            orphan_proc = system.spawn_detached(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                cwd=str(self.root),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            spawned_procs.append(orphan_proc)
+            spawned_pids.append(orphan_proc.pid)
+            orphan_token = host_ops.start_token(orphan_proc.pid)
+            sup_c.store.record_pending_fence(
+                self.host,
+                "release-coord",
+                prior_pid=orphan_proc.pid,
+                prior_start_token=orphan_token,
+                prior_epoch=claim.lease.epoch,
+                fence_epoch=claim.lease.epoch,
+                reason="challenge_in_flight",
+            )
+            self.assertTrue(host_ops.is_alive(orphan_proc.pid))
+
+            # Fresh supervisor after crash MUST fence the orphaned challenge child before starting.
+            sup_c2 = RoleSupervisor(challenge_state, process_ops=host_ops)
+
+            class _AckedRealWorkerBackend:
+                def start_or_resume(self, *, role, epoch, session_id, challenge_prompt, challenge_token, cwd):
+                    p = system.spawn_detached(
+                        [
+                            sys.executable, "-m", "agents_live.runtime.supervisor",
+                            "--worker",
+                            "--db", str((challenge_state / "leases.db").resolve()),
+                            "--host", self.host,
+                            "--role", role,
+                            "--epoch", str(epoch),
+                            "--heartbeat-interval", "0.1",
+                        ],
+                        cwd=str(cwd),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    spawned_procs.append(p)
+                    spawned_pids.append(p.pid)
+                    return WorkerHandle(
+                        pid=p.pid,
+                        start_token=host_ops.start_token(p.pid),
+                        session_id=session_id or "sess-after-crash",
+                        challenge_response=expected_challenge_line(
+                            role=role, epoch=epoch, session_id=session_id, challenge_token=challenge_token,
+                        ),
+                        requires_worker_ack=True,
+                    )
+
+                host = self.host
+
+            recovered = sup_c2.ensure_role(
+                "release-coord", backend=_AckedRealWorkerBackend(), host=self.host, cwd=self.root,
+            )
+            self.assertEqual("started", recovered.action)
+            self.assertEqual(orphan_proc.pid, recovered.fenced_pid)
+            self.assertFalse(host_ops.is_alive(orphan_proc.pid))
+            self.assertIsNone(sup_c2.store.get_pending_fence(self.host, "release-coord"))
+            sup_c2.stop("release-coord", host=self.host)
+
+            # (b) Relative --state-dir resolves --db to an absolute path even when worker cwd differs.
+            rel_cwd = self.root / "caller-cwd"
+            worker_cwd = self.root / "different-worker-cwd"
+            rel_cwd.mkdir(parents=True, exist_ok=True)
+            worker_cwd.mkdir(parents=True, exist_ok=True)
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(rel_cwd)
+                rel_backend = CopilotCliBackend(
+                    executable="copilot-fake",
+                    state_dir=Path("rel-state"),
+                    host=self.host,
+                    heartbeat_interval_s=0.1,
+                    process_ops=host_ops,
+                )
+            finally:
+                os.chdir(prev_cwd)
+            self.assertTrue(rel_backend.state_dir.is_absolute())
+            self.assertTrue(rel_backend._db_path().is_absolute())
+            self.assertEqual((rel_cwd / "rel-state" / "leases.db").resolve(), rel_backend._db_path())
+
+            # Verify spawned --worker receives absolute --db and acks into that DB from a different cwd.
+            rel_sup = RoleSupervisor(rel_backend.state_dir, process_ops=host_ops)
+            rel_claim = rel_sup.store.claim_epoch(
+                self.host, "rel-role", now=time.time(),
+                config=rel_sup.config, process_ops=host_ops,
+            )
+            wpid, _wtoken = rel_backend._spawn_owned_worker(
+                role="rel-role", epoch=rel_claim.lease.epoch, cwd=worker_cwd,
+            )
+            spawned_pids.append(wpid)
+            deadline = time.time() + 5.0
+            while time.time() < deadline and not rel_sup.store.has_worker_ack(
+                self.host, "rel-role", rel_claim.lease.epoch,
+            ):
+                time.sleep(0.05)
+            self.assertTrue(rel_sup.store.has_worker_ack(self.host, "rel-role", rel_claim.lease.epoch))
+            system.terminate(wpid, grace_s=2.0)
+
+            # (c) Un-acked live worker process MUST fail with worker_ack_timeout, be terminated,
+            # and NEVER mark the role ready-idle.
+            unacked_state = self.state_dir / "unacked"
+            unacked_sup = RoleSupervisor(
+                unacked_state,
+                config=SupervisorConfig(
+                    worker_ack_timeout_s=0.4,
+                    base_backoff_s=0.0,
+                    jitter_ratio=0.0,
+                ),
+                process_ops=host_ops,
+            )
+            unacked_pids: list[int] = []
+
+            class _SilentWorkerBackend:
+                def start_or_resume(self, *, role, epoch, session_id, challenge_prompt, challenge_token, cwd):
+                    p = system.spawn_detached(
+                        [sys.executable, "-c", "import time; time.sleep(60)"],
+                        cwd=str(cwd),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    unacked_pids.append(p.pid)
+                    spawned_procs.append(p)
+                    spawned_pids.append(p.pid)
+                    return WorkerHandle(
+                        pid=p.pid,
+                        start_token=host_ops.start_token(p.pid),
+                        session_id=session_id or "sess-unacked",
+                        challenge_response=expected_challenge_line(
+                            role=role, epoch=epoch, session_id=session_id, challenge_token=challenge_token,
+                        ),
+                        requires_worker_ack=True,
+                    )
+
+            unacked_res = unacked_sup.ensure_role(
+                "release-coord", backend=_SilentWorkerBackend(), host=self.host, cwd=self.root,
+            )
+            self.assertEqual("failed", unacked_res.action)
+            self.assertEqual(ERROR_WORKER_ACK_TIMEOUT, unacked_res.detail)
+            assert unacked_res.lease is not None
+            self.assertNotEqual(STATE_READY_IDLE, unacked_res.lease.state)
+            self.assertEqual(1, len(unacked_pids))
+            self.assertFalse(host_ops.is_alive(unacked_pids[0]))
+        finally:
+            for pid in spawned_pids:
+                if host_ops.is_alive(pid):
+                    system.terminate(pid, grace_s=2.0)
+            for p in spawned_procs:
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    p.wait(timeout=5.0)
+
+    # --- Coach re-review blocker 4: authoritative sessionId extraction & conflict rejection ---
+
+    def test_authoritative_session_id_ignores_non_lifecycle_events_and_rejects_conflicts(self) -> None:
+        expected_line = expected_challenge_line(
+            role="release-coord", epoch=1, session_id=None, challenge_token="chk-auth12345678",
+        )
+
+        # Non-lifecycle events carrying sessionId MUST be ignored.
+        non_auth_stream = "\n".join([
+            json.dumps({"type": "user.message", "sessionId": "spoofed-sid", "data": {"content": "hi"}}),
+            json.dumps({"type": "assistant.message", "data": {"sessionId": "spoofed-sid", "content": expected_line}}),
+        ])
+        sid, msg, conflict = _parse_copilot_json_stream(non_auth_stream)
+        self.assertEqual("", sid)
+        self.assertEqual(expected_line, msg)
+        self.assertFalse(conflict)
+
+        # Consistent authoritative session.start + result MUST succeed.
+        consistent_stream = "\n".join([
+            json.dumps({"type": "session.start", "data": {"sessionId": "sess-real-1"}}),
+            json.dumps({"type": "assistant.message", "data": {"content": expected_line}}),
+            json.dumps({"type": "result", "sessionId": "sess-real-1"}),
+        ])
+        sid_ok, msg_ok, conflict_ok = _parse_copilot_json_stream(consistent_stream)
+        self.assertEqual("sess-real-1", sid_ok)
+        self.assertEqual(expected_line, msg_ok)
+        self.assertFalse(conflict_ok)
+
+        # Conflicting authoritative session IDs MUST be rejected.
+        conflicting_stream = "\n".join([
+            json.dumps({"type": "session.start", "data": {"sessionId": "sess-A"}}),
+            json.dumps({"type": "assistant.message", "data": {"content": expected_line}}),
+            json.dumps({"type": "result", "sessionId": "sess-B"}),
+        ])
+        sid_c, msg_c, conflict_c = _parse_copilot_json_stream(conflicting_stream)
+        self.assertEqual("", sid_c)
+        self.assertEqual(expected_line, msg_c)
+        self.assertTrue(conflict_c)
+        self.assertEqual(("", expected_line), _extract_copilot_json_response(conflicting_stream))
+
+        # End-to-end through CopilotCliBackend -> RoleSupervisor fails with session_id_conflict.
+        backend = CopilotCliBackend(
+            executable="copilot-fake",
+            state_dir=self.state_dir / "conflict",
+            host=self.host,
+        )
+        with mock.patch.object(
+            backend,
+            "_run_journaled_challenge",
+            return_value=(0, conflicting_stream, "", ""),
+        ):
+            sup = RoleSupervisor(
+                self.state_dir / "conflict",
+                config=SupervisorConfig(base_backoff_s=0.0, jitter_ratio=0.0),
+            )
+            res = sup.ensure_role("release-coord", backend=backend, host=self.host, cwd=self.root)
+        self.assertEqual("failed", res.action)
+        self.assertEqual(ERROR_SESSION_ID_CONFLICT, res.detail)
+        assert res.lease is not None
+        self.assertEqual(ERROR_SESSION_ID_CONFLICT, res.lease.last_error)
 
 
 if __name__ == "__main__":

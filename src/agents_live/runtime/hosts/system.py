@@ -898,19 +898,32 @@ if _IS_WINDOWS:
         _kernel32.UnlockFileEx(_os_handle(lock_file), 0, 1, 0,
                                ctypes.byref(_overlapped()))
 
-    def is_alive(pid: int, *, unknown: bool = False) -> bool:
-        """Return whether *pid* names a process that has not exited."""
+    def liveness(pid: int) -> bool | None:
+        """Tri-state liveness for *pid*: ``True`` alive, ``False`` dead, ``None`` unknown.
+
+        ``OpenProcess`` failing with ``ERROR_INVALID_PARAMETER`` (87) proves
+        the PID does not exist (``False``). Any other open/query failure
+        (such as ``ERROR_ACCESS_DENIED``) returns ``None`` so callers fail
+        closed rather than treating an unqueryable process as confirmed dead.
+        """
+        if pid <= 0:
+            return False
         handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
                                        False, pid)
         if not handle:
-            return unknown and ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER
+            return False if ctypes.get_last_error() == 87 else None
         try:
             code = wintypes.DWORD()
             if not _kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return unknown
+                return None
             return code.value == STILL_ACTIVE
         finally:
             _kernel32.CloseHandle(handle)
+
+    def is_alive(pid: int, *, unknown: bool = False) -> bool:
+        """Return whether *pid* names a process that has not exited."""
+        state = liveness(pid)
+        return unknown if state is None else state
 
     def process_start_time(pid: int) -> float | None:
         """When *pid*'s process started, as a Unix timestamp.
@@ -1191,6 +1204,10 @@ else:
 
     def _lock_release(lock_file) -> None:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def liveness(pid: int) -> bool | None:
+        """Tri-state liveness for *pid*: ``True`` alive, ``False`` dead, ``None`` unknown."""
+        return is_alive(pid)
 
     def is_alive(pid: int) -> bool:
         """Return whether *pid* names a process that has not exited.

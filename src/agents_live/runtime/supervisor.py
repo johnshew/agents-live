@@ -77,6 +77,7 @@ DEFAULT_JITTER_RATIO = 0.25
 DEFAULT_TERMINATE_GRACE_S = 5.0
 DEFAULT_CHALLENGE_TIMEOUT_S = 60.0
 DEFAULT_WORKER_HEARTBEAT_S = 5.0
+DEFAULT_WORKER_ACK_TIMEOUT_S = 5.0
 
 # Owner process identity states (fail-closed on unknown)
 OWNER_ALIVE = "alive"
@@ -96,8 +97,10 @@ ERROR_FENCE_TERMINATION_UNCONFIRMED = "fence_termination_unconfirmed"
 ERROR_UNKNOWN_PROCESS_IDENTITY = "unknown_process_identity"
 ERROR_CHALLENGE_MISMATCH = "challenge_mismatch"
 ERROR_RESUME_SESSION_MISMATCH = "resume_session_mismatch"
+ERROR_SESSION_ID_CONFLICT = "session_id_conflict"
 ERROR_MISSING_SESSION_ID = "missing_session_id"
 ERROR_INVALID_WORKER_OWNER = "invalid_worker_owner"
+ERROR_WORKER_ACK_TIMEOUT = "worker_ack_timeout"
 ERROR_WORKER_LAUNCH_FAILED = "worker_launch_failed"
 ERROR_WORKER_TIMEOUT = "worker_timeout"
 ERROR_EXECUTABLE_NOT_FOUND = "executable_not_found"
@@ -118,8 +121,10 @@ ALLOWED_ERROR_CODES = frozenset({
     ERROR_UNKNOWN_PROCESS_IDENTITY,
     ERROR_CHALLENGE_MISMATCH,
     ERROR_RESUME_SESSION_MISMATCH,
+    ERROR_SESSION_ID_CONFLICT,
     ERROR_MISSING_SESSION_ID,
     ERROR_INVALID_WORKER_OWNER,
+    ERROR_WORKER_ACK_TIMEOUT,
     ERROR_WORKER_LAUNCH_FAILED,
     ERROR_WORKER_TIMEOUT,
     ERROR_EXECUTABLE_NOT_FOUND,
@@ -379,6 +384,7 @@ class SupervisorConfig:
     max_backoff_s: float = DEFAULT_MAX_BACKOFF_S
     jitter_ratio: float = DEFAULT_JITTER_RATIO
     terminate_grace_s: float = DEFAULT_TERMINATE_GRACE_S
+    worker_ack_timeout_s: float = DEFAULT_WORKER_ACK_TIMEOUT_S
 
 
 @dataclass(frozen=True)
@@ -389,6 +395,7 @@ class WorkerHandle:
     challenge_response: str
     error: str = ""
     auth_error: str = ""
+    requires_worker_ack: bool = True
 
 
 @dataclass(frozen=True)
@@ -448,6 +455,14 @@ def check_owner_status(
 class HostProcessOps:
     """Real OS process liveness and owned-PID termination via ``hosts.system``."""
 
+    def liveness(self, pid: int) -> bool | None:
+        if pid <= 0:
+            return False
+        liveness_fn = getattr(system, "liveness", None)
+        if liveness_fn is not None:
+            return liveness_fn(pid)
+        return system.is_alive(pid)
+
     def is_alive(self, pid: int) -> bool:
         if pid <= 0:
             return False
@@ -469,12 +484,17 @@ class HostProcessOps:
     def owner_status(self, pid: int, expected_token: str) -> str:
         """Fail-closed owner identity check.
 
-        Returns ``OWNER_DEAD`` only when the PID is confirmed exited or
-        confirmed recycled with a different non-empty start token. Returns
-        ``OWNER_UNKNOWN`` when the PID is alive and either *expected_token*
-        or the live process's start token is unavailable.
+        Uses tri-state liveness so OS access/query failures (such as Windows
+        ``ERROR_ACCESS_DENIED``) map to ``OWNER_UNKNOWN`` rather than
+        ``OWNER_DEAD``. Returns ``OWNER_DEAD`` only when the PID is confirmed
+        exited or confirmed recycled with a different non-empty start token.
         """
-        if pid <= 0 or not self.is_alive(pid):
+        if pid <= 0:
+            return OWNER_DEAD
+        alive = self.liveness(pid)
+        if alive is None:
+            return OWNER_UNKNOWN
+        if not alive:
             return OWNER_DEAD
         if not expected_token:
             return OWNER_UNKNOWN
@@ -582,6 +602,7 @@ class LeaseStore:
                     alert_emitted INTEGER NOT NULL DEFAULT 0,
                     alert_message TEXT NOT NULL DEFAULT '',
                     next_retry_at REAL,
+                    worker_ack_at REAL,
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (host, role)
                 );
@@ -632,6 +653,8 @@ class LeaseStore:
             }
             if "next_retry_at" not in columns:
                 conn.execute("ALTER TABLE leases ADD COLUMN next_retry_at REAL")
+            if "worker_ack_at" not in columns:
+                conn.execute("ALTER TABLE leases ADD COLUMN worker_ack_at REAL")
 
     @staticmethod
     def _row_to_lease(row: sqlite3.Row) -> LeaseRecord:
@@ -750,6 +773,76 @@ class LeaseStore:
             )
         return lease
 
+    def has_worker_ack(self, host: str, role: str, epoch: int) -> bool:
+        """Return whether the spawned worker has written an epoch-matched heartbeat."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT worker_ack_at FROM leases
+                WHERE host = ? AND role = ? AND epoch = ?
+                """,
+                (host, role, epoch),
+            ).fetchone()
+            return row is not None and row["worker_ack_at"] is not None
+
+    def record_pending_fence(
+        self,
+        host: str,
+        role: str,
+        *,
+        prior_pid: int,
+        prior_start_token: str,
+        prior_epoch: int,
+        fence_epoch: int,
+        reason: str,
+        now: float | None = None,
+    ) -> PendingFence:
+        """Persist a durable pending fence for an active child process (e.g. challenge CLI)."""
+        ts = time.time() if now is None else now
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO pending_fences (
+                        host, role, prior_pid, prior_start_token,
+                        prior_epoch, fence_epoch, reason, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        host, role, prior_pid, prior_start_token,
+                        prior_epoch, fence_epoch, reason, ts,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM pending_fences WHERE host = ? AND role = ?",
+                    (host, role),
+                ).fetchone()
+                conn.execute("COMMIT")
+                return self._row_to_pending_fence(row)
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    def clear_pending_fence_if_pid(
+        self, host: str, role: str, prior_pid: int,
+    ) -> bool:
+        """Remove a pending fence only when it matches *prior_pid*."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = conn.execute(
+                    "DELETE FROM pending_fences WHERE host = ? AND role = ? AND prior_pid = ?",
+                    (host, role, prior_pid),
+                )
+                conn.execute("COMMIT")
+                return cursor.rowcount > 0
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
     def heartbeat(
         self,
         host: str,
@@ -770,19 +863,19 @@ class LeaseStore:
                     cursor = conn.execute(
                         """
                         UPDATE leases
-                        SET heartbeat_at = ?, updated_at = ?
+                        SET heartbeat_at = ?, worker_ack_at = ?, updated_at = ?
                         WHERE host = ? AND role = ? AND epoch = ?
                         """,
-                        (ts, ts, host, role, epoch),
+                        (ts, ts, ts, host, role, epoch),
                     )
                 else:
                     cursor = conn.execute(
                         """
                         UPDATE leases
-                        SET heartbeat_at = ?, state = ?, updated_at = ?
+                        SET heartbeat_at = ?, worker_ack_at = ?, state = ?, updated_at = ?
                         WHERE host = ? AND role = ? AND epoch = ?
                         """,
-                        (ts, state, ts, host, role, epoch),
+                        (ts, ts, state, ts, host, role, epoch),
                     )
                 if cursor.rowcount != 1:
                     conn.execute("ROLLBACK")
@@ -893,12 +986,39 @@ class LeaseStore:
                 existing = self._row_to_lease(row)
 
                 # Never launch or resume while a prior fence is unresolved.
+                # Still enforce the failure cap and persisted backoff without dropping the fence.
                 pf_row = conn.execute(
                     "SELECT * FROM pending_fences WHERE host = ? AND role = ?",
                     (host, role),
                 ).fetchone()
                 if pf_row is not None:
                     pending = self._row_to_pending_fence(pf_row)
+                    if not reset:
+                        cutoff = now - config.failure_window_s
+                        fail_row = conn.execute(
+                            """
+                            SELECT COUNT(*) AS count FROM recovery_attempts
+                            WHERE host = ? AND role = ? AND outcome = 'failed'
+                              AND attempted_at >= ?
+                            """,
+                            (host, role, cutoff),
+                        ).fetchone()
+                        if int(fail_row["count"]) >= config.max_failures:
+                            conn.execute("COMMIT")
+                            return _ClaimDecision(
+                                action="blocked_degraded",
+                                lease=existing,
+                                pending_fence=pending,
+                                reason=ERROR_RECOVERY_CAP_REACHED,
+                            )
+                        if existing.next_retry_at is not None and now < existing.next_retry_at:
+                            conn.execute("COMMIT")
+                            return _ClaimDecision(
+                                action="backoff",
+                                lease=existing,
+                                pending_fence=pending,
+                                reason=ERROR_BACKOFF_ACTIVE,
+                            )
                     conn.execute("COMMIT")
                     return _ClaimDecision(
                         action="pending_fence",
@@ -1104,6 +1224,7 @@ class LeaseStore:
                         epoch = ?,
                         started_at = ?,
                         heartbeat_at = ?,
+                        worker_ack_at = NULL,
                         state = ?,
                         challenge_token = '',
                         next_retry_at = NULL,
@@ -1176,6 +1297,7 @@ class LeaseStore:
                         owner_start_token = '',
                         started_at = ?,
                         heartbeat_at = ?,
+                        worker_ack_at = NULL,
                         state = ?,
                         last_error = ?,
                         next_retry_at = NULL,
@@ -1257,6 +1379,7 @@ class LeaseStore:
         session_id: str,
         challenge_token: str,
         now: float,
+        require_worker_ack: bool = True,
     ) -> LeaseRecord:
         if owner_pid <= 0 or not owner_start_token:
             raise SupervisorError(
@@ -1274,6 +1397,21 @@ class LeaseStore:
                     raise FenceError(
                         f"cannot complete startup for ({host}, {role}) while pending fence is unresolved"
                     )
+                if require_worker_ack:
+                    ack_row = conn.execute(
+                        "SELECT worker_ack_at FROM leases WHERE host = ? AND role = ? AND epoch = ?",
+                        (host, role, epoch),
+                    ).fetchone()
+                    if ack_row is None:
+                        conn.execute("ROLLBACK")
+                        raise StaleEpochError(
+                            f"startup completion rejected for ({host}, {role}) at stale epoch={epoch}"
+                        )
+                    if ack_row["worker_ack_at"] is None:
+                        conn.execute("ROLLBACK")
+                        raise SupervisorError(
+                            f"cannot mark ({host}, {role}) ready-idle without epoch-matched worker heartbeat ack"
+                        )
                 cursor = conn.execute(
                     """
                     UPDATE leases
@@ -2157,6 +2295,37 @@ class RoleSupervisor:
                     return last_result
                 continue
 
+            # Wait for the spawned worker's first epoch-matched heartbeat ack in SQLite.
+            if handle.requires_worker_ack:
+                acked = self._await_worker_ack(
+                    host, role, active_epoch,
+                    pid=handle.pid,
+                    start_token=handle.start_token,
+                )
+                if not acked:
+                    self._terminate_spawned_handle(handle)
+                    lease, newly_alerted = self.store.record_recovery_failure(
+                        host,
+                        role,
+                        active_epoch,
+                        error_code=ERROR_WORKER_ACK_TIMEOUT,
+                        now=self._clock(),
+                        config=self.config,
+                        rng=self._rng,
+                    )
+                    last_result = EnsureResult(
+                        action="blocked_degraded" if newly_alerted else "failed",
+                        lease=lease,
+                        epoch=lease.epoch,
+                        resumed=False,
+                        fenced_pid=fenced_pid,
+                        alert_emitted=newly_alerted,
+                        detail=ERROR_WORKER_ACK_TIMEOUT,
+                    )
+                    if self._recovery_cap_reached(host, role):
+                        return last_result
+                    continue
+
             lease = self.store.complete_startup(
                 host,
                 role,
@@ -2166,6 +2335,7 @@ class RoleSupervisor:
                 session_id=handle.session_id,
                 challenge_token=challenge_token,
                 now=self._clock(),
+                require_worker_ack=handle.requires_worker_ack,
             )
             return EnsureResult(
                 action="recovered" if prior_session else "started",
@@ -2178,6 +2348,25 @@ class RoleSupervisor:
 
         assert last_result is not None
         return last_result
+
+    def _await_worker_ack(
+        self,
+        host: str,
+        role: str,
+        epoch: int,
+        *,
+        pid: int,
+        start_token: str,
+    ) -> bool:
+        deadline = time.monotonic() + max(0.0, self.config.worker_ack_timeout_s)
+        while True:
+            if self.store.has_worker_ack(host, role, epoch):
+                return check_owner_status(self.process_ops, pid, start_token) == OWNER_ALIVE
+            if check_owner_status(self.process_ops, pid, start_token) != OWNER_ALIVE:
+                return False
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
 
     def _terminate_spawned_handle(self, handle: WorkerHandle) -> None:
         if handle.pid is None or handle.pid <= 0 or not handle.start_token:
@@ -2325,15 +2514,23 @@ class RoleSupervisor:
             ) from exc
 
 
-def _extract_copilot_json_response(stdout: str) -> tuple[str, str]:
-    """Extract ``(session_id, final_assistant_message)`` from ``copilot --output-format json``.
+_AUTHORITATIVE_SESSION_EVENT_TYPES = frozenset({
+    "session.start",
+    "session.resume",
+    "session.info",
+    "result",
+})
 
-    Only structured JSONL events are inspected: ``sessionId`` from session
-    metadata and the final ``assistant.message`` event's ``data.content``.
-    Echoed prompt lines, deltas, and non-assistant events are never returned
-    as the challenge response.
+
+def _parse_copilot_json_stream(stdout: str) -> tuple[str, str, bool]:
+    """Parse ``copilot --output-format json`` JSONL events strictly.
+
+    Returns ``(session_id, final_assistant_message, session_conflict)``.
+    ``sessionId`` is read ONLY from authoritative session lifecycle metadata
+    events (``session.start``, ``session.resume``, ``session.info``, ``result``),
+    and conflicting authoritative session IDs are rejected.
     """
-    session_id = ""
+    authoritative_session_ids: set[str] = set()
     final_assistant_message = ""
     for raw_line in stdout.splitlines():
         line = raw_line.strip()
@@ -2345,28 +2542,37 @@ def _extract_copilot_json_response(stdout: str) -> tuple[str, str]:
             continue
         if not isinstance(event, dict):
             continue
-        if not session_id:
-            for key in ("sessionId", "session_id"):
-                val = event.get(key)
-                if isinstance(val, str) and val:
-                    session_id = val
-                    break
-            data = event.get("data")
-            if not session_id and isinstance(data, dict):
-                for key in ("sessionId", "session_id"):
-                    val = data.get(key)
-                    if isinstance(val, str) and val:
-                        session_id = val
-                        break
         event_type = str(event.get("type", ""))
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        if event_type in _AUTHORITATIVE_SESSION_EVENT_TYPES:
+            for container in (data, event):
+                for key in ("sessionId", "session_id"):
+                    val = container.get(key)
+                    if isinstance(val, str) and val.strip():
+                        authoritative_session_ids.add(val.strip())
         if event_type == "assistant.message":
             content = data.get("content")
             if not isinstance(content, str):
                 content = event.get("content")
             if isinstance(content, str):
                 final_assistant_message = content.strip()
-    return session_id, final_assistant_message
+    if len(authoritative_session_ids) > 1:
+        return "", final_assistant_message, True
+    session_id = next(iter(authoritative_session_ids), "")
+    return session_id, final_assistant_message, False
+
+
+def _extract_copilot_json_response(stdout: str) -> tuple[str, str]:
+    """Extract ``(session_id, final_assistant_message)`` from ``copilot --output-format json``.
+
+    Only structured JSONL events are inspected: authoritative session lifecycle
+    metadata for ``sessionId`` (rejecting conflicts) and the final
+    ``assistant.message`` event's ``data.content``.
+    """
+    session_id, message, conflict = _parse_copilot_json_stream(stdout)
+    if conflict:
+        return "", message
+    return session_id, message
 
 
 class SupervisedWorker:
@@ -2452,7 +2658,9 @@ class CopilotCliBackend:
         self.model = model
         self.timeout_s = timeout_s
         self.copilot_home = copilot_home
-        self.state_dir = Path(state_dir) if state_dir is not None else default_state_dir()
+        self.state_dir = (
+            Path(state_dir) if state_dir is not None else default_state_dir()
+        ).resolve()
         self.host = host or default_host_id()
         self.heartbeat_interval_s = heartbeat_interval_s
         self._process_ops = process_ops or HostProcessOps()
@@ -2462,10 +2670,13 @@ class CopilotCliBackend:
             return self.executable
         return system.pin_executable("copilot")
 
+    def _db_path(self) -> Path:
+        return (self.state_dir / "leases.db").resolve()
+
     def _spawn_owned_worker(
         self, *, role: str, epoch: int, cwd: Path,
     ) -> tuple[int, str]:
-        db_path = self.state_dir / "leases.db"
+        db_path = self._db_path()
         argv = [
             sys.executable,
             "-m", "agents_live.runtime.supervisor",
@@ -2485,6 +2696,66 @@ class CopilotCliBackend:
         )
         token = self._process_ops.start_token(proc.pid)
         return proc.pid, token
+
+    def _run_journaled_challenge(
+        self,
+        argv: list[str],
+        *,
+        role: str,
+        epoch: int,
+        cwd: Path,
+        env: dict[str, str],
+    ) -> tuple[int | None, str, str, str]:
+        """Spawn the challenge CLI, journal its PID/token before waiting, and clean up only once dead.
+
+        Returns ``(returncode, stdout, stderr, error_code)``.
+        """
+        store = LeaseStore(self._db_path())
+        try:
+            proc = system.spawn_detached(
+                argv,
+                cwd=str(cwd),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except OSError:
+            return None, "", "", ERROR_WORKER_LAUNCH_FAILED
+
+        child_pid = proc.pid
+        child_token = self._process_ops.start_token(child_pid)
+        store.record_pending_fence(
+            self.host,
+            role,
+            prior_pid=child_pid,
+            prior_start_token=child_token,
+            prior_epoch=epoch,
+            fence_epoch=epoch,
+            reason="challenge_in_flight",
+        )
+        try:
+            raw_out, raw_err = proc.communicate(timeout=self.timeout_s)
+            stdout = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else (raw_out or "")
+            stderr = raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, bytes) else (raw_err or "")
+            return proc.returncode, stdout, stderr, ""
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(FenceError):
+                self._process_ops.terminate_owned(
+                    child_pid, child_token, grace_s=DEFAULT_TERMINATE_GRACE_S,
+                )
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=2.0)
+            return None, "", "", ERROR_WORKER_TIMEOUT
+        except BaseException:
+            with contextlib.suppress(FenceError):
+                self._process_ops.terminate_owned(
+                    child_pid, child_token, grace_s=DEFAULT_TERMINATE_GRACE_S,
+                )
+            raise
+        finally:
+            if check_owner_status(self._process_ops, child_pid, child_token) == OWNER_DEAD:
+                store.clear_pending_fence_if_pid(self.host, role, child_pid)
 
     def start_or_resume(
         self,
@@ -2527,37 +2798,19 @@ class CopilotCliBackend:
             self.copilot_home.mkdir(parents=True, exist_ok=True)
             env["COPILOT_HOME"] = str(self.copilot_home)
 
-        try:
-            completed = subprocess.run(
-                argv,
-                cwd=str(cwd),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=self.timeout_s,
-                check=False,
-                **system.CHILD_TEXT,
-            )
-        except subprocess.TimeoutExpired:
+        returncode, stdout, stderr, launch_error = self._run_journaled_challenge(
+            argv, role=role, epoch=epoch, cwd=cwd, env=env,
+        )
+        if launch_error:
             return WorkerHandle(
                 pid=None,
                 start_token="",
                 session_id="",
                 challenge_response="",
-                error=ERROR_WORKER_TIMEOUT,
-            )
-        except OSError:
-            return WorkerHandle(
-                pid=None,
-                start_token="",
-                session_id="",
-                challenge_response="",
-                error=ERROR_WORKER_LAUNCH_FAILED,
+                error=launch_error,
             )
 
-        stdout = completed.stdout or ""
-        stderr = completed.stderr or ""
-        parsed_session, response_text = _extract_copilot_json_response(stdout)
+        parsed_session, response_text, session_conflict = _parse_copilot_json_stream(stdout)
 
         # Detect auth/permission/untrusted prompts on stderr OR stdout even when exit code is 0.
         auth_code = (
@@ -2574,13 +2827,22 @@ class CopilotCliBackend:
                 auth_error=auth_code,
             )
 
-        if completed.returncode != 0:
+        if returncode != 0:
             return WorkerHandle(
                 pid=None,
                 start_token="",
                 session_id="",
                 challenge_response="",
                 error=ERROR_WORKER_LAUNCH_FAILED,
+            )
+
+        if session_conflict:
+            return WorkerHandle(
+                pid=None,
+                start_token="",
+                session_id="",
+                challenge_response=response_text,
+                error=ERROR_SESSION_ID_CONFLICT,
             )
 
         if session_id is not None:
@@ -2624,6 +2886,7 @@ class CopilotCliBackend:
             start_token=start_token,
             session_id=parsed_session,
             challenge_response=response_text,
+            requires_worker_ack=True,
         )
 
 
