@@ -1195,18 +1195,12 @@ else:
     def is_alive(pid: int) -> bool:
         """Return whether *pid* names a process that has not exited.
 
-        Reaps exited direct children (avoiding false positives on zombies
-        spawned by this process) and treats Linux ``Z``/``X`` zombie/dead
-        states in ``/proc/<pid>/stat`` as exited.
+        Treats Linux ``Z``/``X`` zombie/dead states in ``/proc/<pid>/stat``
+        as exited without reaping the child, so any owning ``Popen`` still
+        observes its real exit status.
         """
         if pid <= 0:
             return False
-        try:
-            waited_pid, _ = os.waitpid(pid, os.WNOHANG)
-            if waited_pid == pid:
-                return False
-        except (ChildProcessError, OSError):
-            pass
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
