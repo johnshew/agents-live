@@ -2697,6 +2697,24 @@ class CopilotCliBackend:
         token = self._process_ops.start_token(proc.pid)
         return proc.pid, token
 
+    @staticmethod
+    def _abort_unreleased_gate(proc: subprocess.Popen[bytes]) -> None:
+        """Close stdin without sending GO, wait/kill the gate wrapper, and close pipes."""
+        if proc.stdin is not None:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=2.0)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+
     def _run_journaled_challenge(
         self,
         argv: list[str],
@@ -2706,17 +2724,30 @@ class CopilotCliBackend:
         cwd: Path,
         env: dict[str, str],
     ) -> tuple[int | None, str, str, str]:
-        """Spawn the challenge CLI, journal its PID/token before waiting, and clean up only once dead.
+        """Spawn a gated wrapper, journal its PID/token BEFORE releasing it to exec the CLI.
+
+        The wrapper blocks on stdin waiting for ``GO\\n`` and exits without ever
+        launching ``argv`` on EOF or mismatch. Thus a supervisor crash or
+        ``pending_fences`` commit failure before ``GO\\n`` can never leave an
+        untracked ``copilot --resume`` running.
 
         Returns ``(returncode, stdout, stderr, error_code)``.
         """
         store = LeaseStore(self._db_path())
+        gate_argv = [
+            sys.executable,
+            "-m",
+            "agents_live.runtime.supervisor",
+            "--challenge-gate",
+            "--",
+            *argv,
+        ]
         try:
             proc = system.spawn_detached(
-                argv,
+                gate_argv,
                 cwd=str(cwd),
                 env=env,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -2724,18 +2755,27 @@ class CopilotCliBackend:
             return None, "", "", ERROR_WORKER_LAUNCH_FAILED
 
         child_pid = proc.pid
-        child_token = self._process_ops.start_token(child_pid)
-        store.record_pending_fence(
-            self.host,
-            role,
-            prior_pid=child_pid,
-            prior_start_token=child_token,
-            prior_epoch=epoch,
-            fence_epoch=epoch,
-            reason="challenge_in_flight",
-        )
+        child_token = ""
+        journaled = False
         try:
-            raw_out, raw_err = proc.communicate(timeout=self.timeout_s)
+            child_token = self._process_ops.start_token(child_pid)
+            if not child_token:
+                self._abort_unreleased_gate(proc)
+                return None, "", "", ERROR_WORKER_LAUNCH_FAILED
+            store.record_pending_fence(
+                self.host,
+                role,
+                prior_pid=child_pid,
+                prior_start_token=child_token,
+                prior_epoch=epoch,
+                fence_epoch=epoch,
+                reason="challenge_in_flight",
+            )
+            journaled = True
+            raw_out, raw_err = proc.communicate(
+                input=CHALLENGE_GATE_RELEASE_TOKEN,
+                timeout=self.timeout_s,
+            )
             stdout = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else (raw_out or "")
             stderr = raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, bytes) else (raw_err or "")
             return proc.returncode, stdout, stderr, ""
@@ -2748,13 +2788,18 @@ class CopilotCliBackend:
                 proc.wait(timeout=2.0)
             return None, "", "", ERROR_WORKER_TIMEOUT
         except BaseException:
-            with contextlib.suppress(FenceError):
-                self._process_ops.terminate_owned(
-                    child_pid, child_token, grace_s=DEFAULT_TERMINATE_GRACE_S,
-                )
+            if not journaled:
+                self._abort_unreleased_gate(proc)
+            else:
+                with contextlib.suppress(FenceError):
+                    self._process_ops.terminate_owned(
+                        child_pid, child_token, grace_s=DEFAULT_TERMINATE_GRACE_S,
+                    )
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=2.0)
             raise
         finally:
-            if check_owner_status(self._process_ops, child_pid, child_token) == OWNER_DEAD:
+            if journaled and check_owner_status(self._process_ops, child_pid, child_token) == OWNER_DEAD:
                 store.clear_pending_fence_if_pid(self.host, role, child_pid)
 
     def start_or_resume(
@@ -2890,8 +2935,35 @@ class CopilotCliBackend:
         )
 
 
+CHALLENGE_GATE_RELEASE_TOKEN = b"GO\n"
+
+
+def _run_challenge_gate(child_argv: list[str]) -> int:
+    """Block until the supervisor writes ``GO\\n`` on stdin after committing pending_fences.
+
+    Any EOF (parent crash/close) or non-matching line exits immediately without
+    ever executing ``child_argv``.
+    """
+    if not child_argv:
+        return 2
+    try:
+        line = sys.stdin.buffer.readline()
+    except OSError:
+        return 2
+    if line != CHALLENGE_GATE_RELEASE_TOKEN:
+        return 2
+    return system.exec_or_run_bound_child(child_argv)
+
+
 def _worker_cli_main(argv: list[str] | None = None) -> int:
     import argparse
+
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] == "--challenge-gate":
+        rest = raw[1:]
+        if rest and rest[0] == "--":
+            rest = rest[1:]
+        return _run_challenge_gate(rest)
 
     parser = argparse.ArgumentParser(prog="agents_live.runtime.supervisor")
     parser.add_argument("--worker", action="store_true", required=True)
@@ -2902,7 +2974,7 @@ def _worker_cli_main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--heartbeat-interval", type=float, default=DEFAULT_WORKER_HEARTBEAT_S,
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw)
     return run_worker_loop(
         args.db,
         host=args.host,

@@ -11,6 +11,7 @@ import io
 import json
 import os
 import random
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,7 @@ from agents_live.runtime.supervisor import (
     CopilotCliBackend,
     FenceError,
     HostProcessOps,
+    LeaseStore,
     LockContentionError,
     RoleSupervisor,
     StaleEpochError,
@@ -1564,6 +1566,149 @@ class TestSupervisorSpike2(unittest.TestCase):
         self.assertEqual(ERROR_SESSION_ID_CONFLICT, res.detail)
         assert res.lease is not None
         self.assertEqual(ERROR_SESSION_ID_CONFLICT, res.lease.last_error)
+
+    # --- Coach final blocker: gate challenge CLI execution on durable pending_fences commit ---
+
+    def test_challenge_gate_blocks_cli_on_stdin_eof_and_journal_failure(self) -> None:
+        host_ops = HostProcessOps()
+        marker_eof = self.root / "cli-ran-on-eof.txt"
+        marker_bad = self.root / "cli-ran-on-mismatch.txt"
+        marker_journal_fail = self.root / "cli-ran-on-journal-fail.txt"
+        marker_pid = self.root / "bound-child-pid.txt"
+
+        def _gate_cmd(marker: Path) -> list[str]:
+            return [
+                sys.executable,
+                "-m",
+                "agents_live.runtime.supervisor",
+                "--challenge-gate",
+                "--",
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).write_text('RAN', encoding='utf-8')",
+            ]
+
+        # (a1) Parent loss / stdin EOF before GO: wrapper exits non-zero, underlying CLI NEVER runs.
+        proc_eof = system.spawn_detached(
+            _gate_cmd(marker_eof),
+            cwd=str(self.root),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc_eof.stdin is not None
+        proc_eof.stdin.close()
+        rc_eof = proc_eof.wait(timeout=10.0)
+        for pipe in (proc_eof.stdout, proc_eof.stderr):
+            if pipe is not None:
+                pipe.close()
+        self.assertNotEqual(0, rc_eof)
+        self.assertFalse(marker_eof.exists())
+
+        # (a2) Non-GO line on stdin: wrapper exits non-zero, underlying CLI NEVER runs.
+        proc_bad = system.spawn_detached(
+            _gate_cmd(marker_bad),
+            cwd=str(self.root),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        proc_bad.communicate(input=b"ABORT\n", timeout=10.0)
+        self.assertNotEqual(0, proc_bad.returncode)
+        self.assertFalse(marker_bad.exists())
+
+        # (b) pending_fences journal failure before commit: _run_journaled_challenge aborts gate,
+        # wrapper is dead, and underlying CLI NEVER runs.
+        gate_state = self.state_dir / "gate-journal-fail"
+        backend = CopilotCliBackend(
+            executable=sys.executable,
+            state_dir=gate_state,
+            host=self.host,
+            timeout_s=10.0,
+            process_ops=host_ops,
+        )
+        spawned_gate_pids: list[int] = []
+        orig_spawn = system.spawn_detached
+
+        def _track_spawn(*args, **kwargs):
+            p = orig_spawn(*args, **kwargs)
+            spawned_gate_pids.append(p.pid)
+            return p
+
+        with (
+            mock.patch.object(system, "spawn_detached", side_effect=_track_spawn),
+            mock.patch.object(
+                LeaseStore,
+                "record_pending_fence",
+                side_effect=sqlite3.OperationalError("simulated journal commit failure"),
+            ),
+            self.assertRaises(sqlite3.OperationalError),
+        ):
+            backend._run_journaled_challenge(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        f"from pathlib import Path; "
+                        f"Path({str(marker_journal_fail)!r}).write_text('RAN', encoding='utf-8')"
+                    ),
+                ],
+                role="release-coord",
+                epoch=1,
+                cwd=self.root,
+                env=dict(os.environ),
+            )
+
+        self.assertEqual(1, len(spawned_gate_pids))
+        self.assertFalse(host_ops.is_alive(spawned_gate_pids[0]))
+        self.assertFalse(marker_journal_fail.exists())
+        self.assertIsNone(LeaseStore(backend._db_path()).get_pending_fence(self.host, "release-coord"))
+
+        # (c) After GO is sent, terminating the journaled gate PID terminates the bound child cleanly.
+        proc_bound = system.spawn_detached(
+            [
+                sys.executable,
+                "-m",
+                "agents_live.runtime.supervisor",
+                "--challenge-gate",
+                "--",
+                sys.executable,
+                "-c",
+                (
+                    f"import os, time; from pathlib import Path; "
+                    f"Path({str(marker_pid)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+                    f"time.sleep(60)"
+                ),
+            ],
+            cwd=str(self.root),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            assert proc_bound.stdin is not None
+            proc_bound.stdin.write(b"GO\n")
+            proc_bound.stdin.flush()
+            proc_bound.stdin.close()
+            deadline = time.time() + 10.0
+            while time.time() < deadline and not marker_pid.exists():
+                time.sleep(0.05)
+            self.assertTrue(marker_pid.exists(), "bound child never started after GO")
+            bound_child_pid = int(marker_pid.read_text(encoding="utf-8").strip())
+            self.assertTrue(host_ops.is_alive(bound_child_pid))
+
+            # Terminating the journaled gate wrapper PID MUST also kill the bound child.
+            system.terminate(proc_bound.pid, grace_s=3.0)
+            proc_bound.wait(timeout=5.0)
+            kill_deadline = time.time() + 5.0
+            while time.time() < kill_deadline and host_ops.is_alive(bound_child_pid):
+                time.sleep(0.05)
+            self.assertFalse(host_ops.is_alive(bound_child_pid))
+        finally:
+            if host_ops.is_alive(proc_bound.pid):
+                system.terminate(proc_bound.pid, grace_s=2.0)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc_bound.wait(timeout=5.0)
 
 
 if __name__ == "__main__":

@@ -1540,6 +1540,41 @@ def spawn_detached(
     )
 
 
+def exec_or_run_bound_child(argv: Sequence[str]) -> int:
+    """Replace this process with *argv* on POSIX, or run it bound to a Windows Job Object.
+
+    On POSIX, stdin is redirected to ``os.devnull`` and ``os.execvp`` replaces
+    this process in-place at the same PID and start token.
+    On Windows, *argv* is launched suspended with ``stdin=DEVNULL`` inheriting
+    stdout/stderr, assigned to a ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` Job
+    Object via :func:`supervise_child`, resumed, and waited on so terminating
+    this wrapper PID atomically terminates the entire child process tree.
+    """
+    cmd = list(argv)
+    if not cmd:
+        return 2
+    if not _IS_WINDOWS:
+        devnull = os.open(os.devnull, os.O_RDONLY)
+        try:
+            os.dup2(devnull, 0)
+        finally:
+            if devnull > 2:
+                os.close(devnull)
+        os.execvp(cmd[0], cmd)
+    proc = spawn_detached(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=None,
+        stderr=None,
+        suspended=True,
+    )
+    stop_job = supervise_child(proc)
+    try:
+        return int(proc.wait())
+    finally:
+        stop_job()
+
+
 def defer_remove_tree(root: Path | str, *,
                       wait_timeout_s: int = WAIT_FOR_ENVIRONMENT_S) -> bool:
     """Queue removal of a Windows installation after its processes exit."""
