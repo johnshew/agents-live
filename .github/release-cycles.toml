@@ -3,12 +3,30 @@ development_branch = "main"
 default_cycle = "6.9.7"
 
 [cycles."6.9.7"]
-branch = "main"
-next_rc = "6.9.7rc1"
-recommendation = "Prepare 6.9.7rc1 from main for operational evaluation."
+branch = "release/6.9.7"
+source_ref = "fa4b3f09beb61b5e2168145744e233b65593a72b"
+selected_rc = "6.9.7rc1"
+recommendation = "6.9.7 is published from developer-approved RC1 (ASK cos-689, 2026-12-26) through retained final attempt 6.9.7-final-1 (final commit 92db7acf6dbf23c2fa1c90c706702e15c9e18035; annotated tag v6.9.7, tag object 89f7c475b30aba2239cff3c367fb5b74b69df09b, points to that commit). GitHub Release and PyPI publication and exact package hashes were independently verified on 2026-12-26: wheel 54676306db91137d6befbff43c96aab75c1acd80319466989983410bba5815c4; sdist 7cec32ec18a26f78fba217be6ce590ca7131dc47e6d4176247077a3ad0b1cb58. Do not prepare or publish this version again. Preserve consumed RC1, stable artifacts and approval; publication did not rebuild RC bytes, retest functionality or change the local runtime."
+
+[cycles."6.9.7".approval]
+decision = "approved"
+attempt = "6.9.7rc1"
+commit = "fa4b3f09beb61b5e2168145744e233b65593a72b"
+wheel_sha256 = "12686b6fc76ccfe80894a4f0d3a3c423a07a4f6268c6e0a5dea7150990db4dcf"
+decided_on = "2026-12-26"
 
 [cycles."6.9.7".issues]
 delivered = [702]
+
+[cycles."6.9.7".history."6.9.7rc1"]
+status = "prepared"
+kind = "numbered-rc"
+artifact_version = "6.9.7rc1"
+commit = "405a5de13129b7e924c8e471f6daedd56be58afb"
+source_commit = "fa4b3f09beb61b5e2168145744e233b65593a72b"
+wheel_sha256 = "12686b6fc76ccfe80894a4f0d3a3c423a07a4f6268c6e0a5dea7150990db4dcf"
+sdist_sha256 = "d5336ad9e4bf2f457871277ba24f15583694c4e89b65ad0e1858ed96e1dcd564"
+evidence = "Prepared from main and tagged on 2026-12-21 as rc/6.9.7rc1 (tag object 12645ff56c8617152b82c9ae060e52fedd386e1e) with #702. Source and packaged gates passed. Isolated hello-world acceptance passed through copilot (accepted=true, operational=true, run_id=f0b0ad7369ae4b6fa824d24fbd415588, list_cost_usd=0.00062727). Developer approved this exact RC for stable 6.9.7 publication on 2026-12-26 (ASK cos-689); stable 6.9.7 was published through retained attempt 6.9.7-final-1."
 
 [cycles."6.9.6"]
 branch = "release/6.9.6"
