@@ -24,7 +24,10 @@ ms.date: 2026-12-11
   coordinator posts (see [board.md](board.md#coordinator-ownership-and-transitions)).
 - **Coordinator verification ownership:** verify every worker's key claim
   against the actual source (diff, test output, commit on `origin`) before
-  reporting it as done, and name any workers still running at handoff.
+  reporting its stage, report the exact lifecycle stage per
+  [Definition of Done (`Merged != Done`)](core-principles.md#definition-of-done-merged--done)
+  (never collapsing a merged PR into Done), and name any workers still running
+  at handoff.
 - **Terse `Ack.` on non-actionable updates:** Reply with a terse `Ack.` (and
   nothing else) on non-actionable status updates or relays from background
   agents, watchers, and workers to minimize turn and token overhead.
@@ -34,7 +37,11 @@ ms.date: 2026-12-11
   exact goal, files in scope, out-of-scope boundaries, and verification
   criteria before execution starts.
 - State each slice's writer authority and exact worktree; reviewers write only when explicitly authorized.
-- For Copilot child sessions, include the [explicit `send_message` callback](harness-copilot.md#4-subagent--slice-hygiene) in the slice prompt.
+- For Copilot child sessions, include the [explicit `send_message` callback and no-blocking-dialog rule](harness-copilot.md#4-subagent--slice-hygiene)
+  in every kickoff prompt (explicitly forbidding `ask_user`,
+  `relay_session_input`, and blocking dialog tools; report blockers
+  asynchronously with a concrete recommendation, end the turn, and never infer
+  consent).
 - **Auto-archive finished one-shot `ghcpa` child sessions:** `ghcpa`
   coordinators must automatically call `archive_session` on finished one-shot
   child sessions immediately after their task or PR is verified merged or

@@ -3,6 +3,7 @@
 # dependencies = [
 #   "cryptography",
 #   "websockets",
+#   "nats-py",
 # ]
 # ///
 """Deterministic, conditional-GET watcher for the agent collaboration board.
@@ -47,6 +48,18 @@ Design:
     ``--check-liveness [--max-age 600]`` from the coordinator check: it reads
     the state and lock ownership metadata and prints one ``STALE`` line
     (exit 1) when the watcher has died, hung or was never re-armed.
+  - Deterministic pre-wake bus hooks (``--on-bus-hint SOURCE=CMD``, repeatable):
+    When a Plane 1 bus hint (e.g. ``voipms``, ``graph``, ``github``, ``remote``,
+    or an ``--extra-bus-topic``) matches a registered ``SOURCE``, ``board_watch``
+    splits ``CMD`` safely (``shell=False``, never interpolating untrusted webhook
+    payloads) and runs it immediately with a bounded ``--bus-hint-timeout``
+    (default 60s) before waking the parent agent:
+      * exit ``0``: handled deterministically — suppress ``BUS <source>`` and
+        keep waiting without waking an LLM;
+      * exit ``20``: explicit escalation — emit ``BUS <source>`` and exit 1;
+      * any other non-zero exit code, timeout, or launch error: fail-open by
+        logging a sanitized warning to stderr, emitting ``BUS <source>``, and
+        exiting 1.
   - Exits immediately with code 1 and compact content-free lines
     (``BOARD <id> <created_at> <first_line>``) when new external comments
     arrive; exits 0 with empty stdout on quiet completion; exits 2 after 3
@@ -56,6 +69,8 @@ Design:
 from __future__ import annotations
 
 import argparse
+import asyncio
+import base64
 import errno
 import hashlib
 import inspect
@@ -63,6 +78,7 @@ import io
 import json
 import os
 import re
+import shlex
 import signal
 import ssl
 import subprocess
@@ -74,12 +90,17 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator, TypedDict
+
+if __package__:
+    from .board_post_check import HOST_TAG_PATTERN
+else:
+    from board_post_check import HOST_TAG_PATTERN
 
 if sys.platform == "win32":
     import msvcrt
@@ -96,6 +117,20 @@ MIN_INTERVAL_SECONDS = 15
 MAX_WINDOW_SECONDS = 7200
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 900
 DEFAULT_HEARTBEAT_TIMEOUT_SECONDS = 20
+DEFAULT_ROLLOVER_CHECK_INTERVAL_SECONDS = 3600
+DEFAULT_ROLLOVER_THRESHOLD = 2300
+DEFAULT_BUS_HINT_TIMEOUT_SECONDS = 60
+BUS_HINT_EXIT_HANDLED = 0
+BUS_HINT_EXIT_WAKE = 20
+_BUS_HINT_SOURCE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_KNOWN_BUS_HINTS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("voipms", "sms"),
+        ("graph", "change"),
+        ("github", "change"),
+        ("remote", "wake"),
+    }
+)
 EXIT_QUIET = 0
 EXIT_BOARD = 1
 EXIT_ERROR = 2
@@ -129,8 +164,8 @@ _UNTRUSTED_FENCE_RE = re.compile(
 )
 _HEADER_SENDER_RE = re.compile(
     r"^`?\s*\[(?P<role>[a-z0-9][a-z0-9_-]*)\s+@\s+[a-z0-9][a-z0-9_.-]*"
-    r"(?:\s+\|\s+(?P<host>host-[a-f0-9]{8}))?",
-    re.IGNORECASE,
+    rf"(?:\s+\|\s+(?P<host>{HOST_TAG_PATTERN})(?=\s*[\]|])|\s*\])",
+    re.IGNORECASE | re.ASCII,
 )
 
 
@@ -139,6 +174,27 @@ class FetchResult:
     status: int
     etag: str | None
     comments: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class IssueMetadataResult:
+    status: int
+    etag: str | None
+    state: str | None = None
+    comments: int | None = None
+    body: str | None = None
+
+
+@dataclass(frozen=True)
+class RolloverTarget:
+    repo: str
+    issue: int
+
+
+@dataclass(frozen=True)
+class IssueCheckOutcome:
+    rollover_line: str | None = None
+    health_line: str | None = None
 
 
 @dataclass(frozen=True)
@@ -292,8 +348,8 @@ def build_ignore_prefixes(
 
 
 _HEADER_TYPE_RE = re.compile(r"^`?\s*\[[^\]]+\]\s+([A-Z]+)\b")
-_TO_GROUP_RE = re.compile(r"\(\s*TO:\s*([^)]*)\)", re.IGNORECASE)
-_TO_SPLIT_RE = re.compile(r"[,&/]|\band\b", re.IGNORECASE)
+_TO_OPEN_RE = re.compile(r"\(\s*TO:\s*", re.IGNORECASE)
+_TO_SPLIT_RE = re.compile(r"[,&/]|(?<!\S)and(?!\S)", re.IGNORECASE)
 _ADDR_PREFIX_RE = re.compile(r"^(?:to|cc|fyi):\s*", re.IGNORECASE)
 _HOST_QUALIFIED_ADDR_RE = re.compile(
     r"^([a-z0-9][a-z0-9_-]*)@([a-z0-9][a-z0-9_-]*)$", re.IGNORECASE
@@ -307,19 +363,38 @@ def _header_post_type(first_line: str) -> str | None:
 
 
 def _header_routing_block(first_line: str) -> str | None:
-    """Return the contents of the header's parenthesized ``(TO: ...)`` block."""
-    match = _TO_GROUP_RE.search(first_line)
+    """Return the top-level contents of the header's ``(TO: ...)`` block.
+
+    Uses a balanced-parenthesis scanner so nested parenthetical notes at any
+    depth (in ``TO:``, ``CC:``, or ``RE:``) do not truncate matching or inject
+    delimiter punctuation into recipient parsing. Returns ``None`` when no
+    balanced ``(TO: ...)`` block precedes ``: ``.
+    """
+    match = _TO_OPEN_RE.search(first_line)
     if match is None:
         return None
     # Ignore ``(TO: ...)`` that only appears inside summary text after ``: ``.
     if ": " in first_line[: match.start()]:
         return None
-    return match.group(1)
+    depth = 1
+    out: list[str] = []
+    for ch in first_line[match.end():]:
+        if ch == "(":
+            if depth == 1:
+                out.append(" ")
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return "".join(out)
+        elif depth == 1:
+            out.append(ch)
+    return None
 
 
 def _has_truncated_routing_block(first_line: str) -> bool:
     """Return True when a header opens `(TO:` before `: ` but was truncated before `)`."""
-    to_open = re.search(r"\(\s*TO:", first_line, re.IGNORECASE)
+    to_open = _TO_OPEN_RE.search(first_line)
     if to_open is None:
         return False
     if ": " in first_line[: to_open.start()]:
@@ -675,6 +750,285 @@ def fetch_comments_http(
     return FetchResult(status=200, etag=first_etag, comments=all_comments)
 
 
+_ROLLOVER_MARKER_RE = re.compile(
+    r"<!--\s*board-rollover\s*:\s*(?:(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\s*)?#?(?P<issue>\d+)\s*-->",
+    re.IGNORECASE,
+)
+_ROLLOVER_HUMAN_RE = re.compile(
+    r"(?i)\b(?:moved\s+to|rolled\s+over\s+to|rollover\s*(?:to|:)|continued\s+(?:in|at|on)|superseded\s+by|new\s+board\s*:|active\s+board\s*(?:is\s+(?:now\s+)?|moved\s+to\s+|:))\s*"
+    r"(?:(?:the\s+)?(?:new\s+)?(?:board|issue)\s*:?\s*)?"
+    r"(?:[*`\[\s]*)"
+    r"(?:(?:https?://github\.com/(?P<url_repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(?P<url_issue>\d+))"
+    r"|(?:(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(?P<repo_issue>\d+))"
+    r"|(?:#(?P<local_issue>\d+)))"
+)
+
+
+def parse_rollover_target(
+    body: str | None,
+    *,
+    current_repo: str = "",
+    current_issue: int = 0,
+) -> RolloverTarget | None:
+    """Parse a canonical rollover target from a closed board's issue body.
+
+    Supports machine markers (``<!-- board-rollover: 444 -->``,
+    ``<!-- board-rollover: owner/repo#444 -->``) with highest priority, falling
+    back to human banner text (e.g. ``Moved to #444``, ``Moved to owner/repo#444``,
+    or GitHub issue URLs). Rejects non-positive issue numbers and self-references.
+    """
+    if not isinstance(body, str) or not body.strip():
+        return None
+
+    def _validate(raw_repo: str | None, raw_issue: str | None) -> RolloverTarget | None:
+        if not raw_issue:
+            return None
+        try:
+            target_issue = int(raw_issue)
+        except ValueError:
+            return None
+        if target_issue <= 0:
+            return None
+        target_repo = (raw_repo or "").strip() or current_repo.strip()
+        if (
+            current_issue > 0
+            and target_issue == current_issue
+            and target_repo.lower() == current_repo.strip().lower()
+        ):
+            return None
+        return RolloverTarget(repo=target_repo, issue=target_issue)
+
+    for match in _ROLLOVER_MARKER_RE.finditer(body):
+        target = _validate(match.group("repo"), match.group("issue"))
+        if target is not None:
+            return target
+
+    for match in _ROLLOVER_HUMAN_RE.finditer(body):
+        target = _validate(
+            match.group("url_repo") or match.group("repo"),
+            match.group("url_issue") or match.group("repo_issue") or match.group("local_issue"),
+        )
+        if target is not None:
+            return target
+
+    return None
+
+
+def fetch_issue_metadata_http(
+    repo: str,
+    issue: int,
+    token: str,
+    *,
+    etag: str | None = None,
+    timeout: int = REQUEST_TIMEOUT_SECONDS,
+) -> IssueMetadataResult:
+    """Fetch issue metadata (state, comment count, body) with conditional GET (ETag)."""
+    url = f"https://api.github.com/repos/{repo}/issues/{issue}"
+    try:
+        context = create_ssl_context()
+    except FileNotFoundError:
+        raise RuntimeError(f"GitHub TLS CA bundle missing; {TLS_REMEDIATION}") from None
+
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "cos-board-watch/1.0",
+    }
+    if etag:
+        headers["If-None-Match"] = etag
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=context) as resp:
+            new_etag = resp.headers.get("ETag")
+            payload = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("GitHub returned non-object issue payload")
+            raw_state = payload.get("state")
+            issue_state = raw_state.strip().lower() if isinstance(raw_state, str) else None
+            raw_comments = payload.get("comments")
+            comments_count = (
+                raw_comments
+                if isinstance(raw_comments, int) and not isinstance(raw_comments, bool)
+                else None
+            )
+            raw_body = payload.get("body")
+            body = raw_body if isinstance(raw_body, str) else ""
+            return IssueMetadataResult(
+                status=200,
+                etag=new_etag,
+                state=issue_state,
+                comments=comments_count,
+                body=body,
+            )
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304:
+            return IssueMetadataResult(status=304, etag=etag)
+        raise RuntimeError(f"GitHub HTTP {exc.code}") from None
+    except (ssl.SSLCertVerificationError, urllib.error.URLError) as exc:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            raise RuntimeError(
+                f"GitHub TLS certificate verification failed; {TLS_REMEDIATION}"
+            ) from None
+        raise RuntimeError(f"GitHub request failed: {type(exc).__name__}") from None
+    except (TimeoutError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"GitHub request failed: {type(exc).__name__}") from None
+
+
+def _format_rollover_line(
+    repo: str,
+    issue: int,
+    *,
+    target_repo: str | None,
+    target_issue: int | None,
+) -> str:
+    if isinstance(target_issue, int) and target_issue > 0:
+        resolved_repo = (target_repo or "").strip() or repo
+        return f"ROLLOVER {repo}#{issue} -> {resolved_repo}#{target_issue} state=closed"
+    return f"ROLLOVER {repo}#{issue} -> unknown state=closed reason=no_target_in_body"
+
+
+def evaluate_issue_metadata(
+    result: IssueMetadataResult,
+    state: dict[str, Any],
+    *,
+    repo: str,
+    issue: int,
+    now_iso: str,
+    rollover_threshold: int = DEFAULT_ROLLOVER_THRESHOLD,
+) -> tuple[IssueCheckOutcome, dict[str, Any]]:
+    """Evaluate one issue-metadata poll for closed-board rollover and proactive cap alerts."""
+    next_state = dict(state)
+    next_state["last_issue_check_utc"] = now_iso
+
+    if result.status == 304:
+        if next_state.get("issue_state") == "closed":
+            saved_repo = next_state.get("rollover_target_repo")
+            saved_issue = next_state.get("rollover_target_issue")
+            line = _format_rollover_line(
+                repo,
+                issue,
+                target_repo=saved_repo if isinstance(saved_repo, str) else None,
+                target_issue=(
+                    saved_issue
+                    if isinstance(saved_issue, int) and not isinstance(saved_issue, bool)
+                    else None
+                ),
+            )
+            return IssueCheckOutcome(rollover_line=line), next_state
+        return IssueCheckOutcome(), next_state
+
+    if result.etag is not None:
+        next_state["issue_etag"] = result.etag
+    if result.state is not None:
+        next_state["issue_state"] = result.state
+    if result.comments is not None:
+        next_state["issue_comments_count"] = result.comments
+
+    if result.state == "closed":
+        target = parse_rollover_target(
+            result.body,
+            current_repo=repo,
+            current_issue=issue,
+        )
+        next_state["rollover_target_repo"] = target.repo if target is not None else None
+        next_state["rollover_target_issue"] = target.issue if target is not None else None
+        line = _format_rollover_line(
+            repo,
+            issue,
+            target_repo=target.repo if target is not None else None,
+            target_issue=target.issue if target is not None else None,
+        )
+        return IssueCheckOutcome(rollover_line=line), next_state
+
+    next_state.pop("rollover_target_repo", None)
+    next_state.pop("rollover_target_issue", None)
+
+    if rollover_threshold > 0 and result.comments is not None:
+        if result.comments >= rollover_threshold:
+            already_alerted = (
+                next_state.get("rollover_soon_alerted") is True
+                and next_state.get("rollover_soon_alerted_threshold") == rollover_threshold
+                and next_state.get("rollover_soon_alerted_issue") == issue
+            )
+            if not already_alerted:
+                next_state["rollover_soon_alerted"] = True
+                next_state["rollover_soon_alerted_issue"] = issue
+                next_state["rollover_soon_alerted_threshold"] = rollover_threshold
+                next_state["rollover_soon_alerted_comments"] = result.comments
+                next_state["rollover_soon_alerted_utc"] = now_iso
+                health_line = (
+                    f"HEALTH board.rollover ROLLOVER_SOON "
+                    f"repo={repo} issue={issue} comments={result.comments} "
+                    f"threshold={rollover_threshold}"
+                )
+                return IssueCheckOutcome(health_line=health_line), next_state
+        elif next_state.get("rollover_soon_alerted"):
+            next_state["rollover_soon_alerted"] = False
+
+    return IssueCheckOutcome(), next_state
+
+
+def _is_issue_check_due(
+    state: Mapping[str, Any],
+    interval: int,
+    now_dt: datetime | None,
+) -> bool:
+    if interval <= 0 or now_dt is None:
+        return False
+    raw_last = state.get("last_issue_check_utc")
+    if not isinstance(raw_last, str) or not raw_last.strip():
+        return True
+    last_dt = _parse_iso_utc(raw_last)
+    if last_dt is None:
+        return True
+    return (now_dt - last_dt).total_seconds() >= interval
+
+
+def _seconds_until_issue_check_due(
+    state: Mapping[str, Any],
+    interval: int,
+    now_dt: datetime | None,
+) -> float:
+    if interval <= 0 or now_dt is None:
+        return float("inf")
+    raw_last = state.get("last_issue_check_utc")
+    if not isinstance(raw_last, str) or not raw_last.strip():
+        return 0.0
+    last_dt = _parse_iso_utc(raw_last)
+    if last_dt is None:
+        return 0.0
+    elapsed = (now_dt - last_dt).total_seconds()
+    return max(0.0, float(interval) - elapsed)
+
+
+def is_rollover_bus_event(
+    event: Mapping[str, Any],
+    *,
+    repo: str,
+    issue: int,
+) -> bool:
+    """Return True when a Plane 1 bus event on the board topic signals a board rollover.
+
+    Security invariant: this only triggers an authoritative GitHub issue-metadata
+    verification check; callers MUST NOT trust ``payload.rollover_to`` directly.
+    """
+    ev_repo = event.get("repo")
+    if isinstance(ev_repo, str) and ev_repo.strip() and ev_repo.strip().lower() != repo.lower():
+        return False
+    ev_issue = event.get("issue")
+    if ev_issue is not None:
+        try:
+            if int(ev_issue) != issue:
+                return False
+        except (TypeError, ValueError):
+            return False
+    env_kind = str(event.get("envelope_kind") or "").strip().lower()
+    ev_kind = str(event.get("kind") or "").strip().lower()
+    return env_kind == "rollover" or ev_kind == "rollover" or event.get("rollover_to") is not None
+
+
 def _next_link(link_header: str | None) -> str | None:
     if not link_header:
         return None
@@ -990,6 +1344,120 @@ def default_bus_topic(repo: str, issue: int) -> str:
     return f"board.{safe_repo or 'default'}.{issue}"
 
 
+def resolve_bus_topic(
+    repo: str,
+    issue: int,
+    *,
+    explicit_topic: str | None = None,
+    env: Mapping[str, str] | None = None,
+    err: Any = None,
+    warn_env: bool = True,
+) -> str:
+    """Resolve the Plane 1 board bus topic deterministically from ``repo`` and ``issue``.
+
+    An explicit ``--bus-topic`` override always wins (preserving rollback/testing).
+    Otherwise the topic is derived from ``(repo, issue)`` and any stale
+    ``AGENT_BUS_TOPIC`` environment variable is warned and overridden.
+    """
+    explicit = explicit_topic.strip() if isinstance(explicit_topic, str) else ""
+    if explicit:
+        return explicit
+    derived = default_bus_topic(repo, issue)
+    source = os.environ if env is None else env
+    env_topic = (source.get("AGENT_BUS_TOPIC") or "").strip()
+    if env_topic and env_topic != derived and warn_env:
+        err_stream = sys.stderr if err is None else err
+        print(
+            f"WARNING board_watch: ignoring stale AGENT_BUS_TOPIC={env_topic!r}; "
+            f"using deterministic topic {derived!r} (pass --bus-topic to override explicitly)",
+            file=err_stream,
+            flush=True,
+        )
+    return derived
+
+
+def _bus_key_fingerprint_from_b64(raw_b64: str) -> str | None:
+    """Return the non-secret 8-hex-char SHA-256 fingerprint for a base64url 32-byte key."""
+    text = raw_b64.strip()
+    if not text:
+        return None
+    padded = text + "=" * (-len(text) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except Exception:
+        return None
+    if len(raw) != 32:
+        return None
+    return hashlib.sha256(raw).hexdigest()[:8]
+
+
+def inspect_bus_key_config(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Inspect Plane 1 board/webhook key presence and non-secret fingerprints.
+
+    Matches ``tools/bus/crypto.py:load_key`` precedence (``AGENT_BUS_KEY`` before
+    ``AGENT_BUS_KEY_FILE``) and never returns raw secret values.
+    """
+    source = os.environ if env is None else env
+    board_key_source: str | None = None
+    board_key_present = False
+    board_key_fp: str | None = None
+    board_key_error: str | None = None
+
+    raw_board_env = (source.get("AGENT_BUS_KEY") or "").strip()
+    raw_board_file = (source.get("AGENT_BUS_KEY_FILE") or "").strip()
+    if raw_board_env:
+        board_key_present = True
+        board_key_source = "env:AGENT_BUS_KEY"
+        board_key_fp = _bus_key_fingerprint_from_b64(raw_board_env)
+        if board_key_fp is None:
+            board_key_error = "invalid_key_format"
+    elif raw_board_file:
+        board_key_present = True
+        board_key_source = "file:AGENT_BUS_KEY_FILE"
+        key_path = Path(raw_board_file)
+        if not key_path.is_file():
+            board_key_error = "key_file_not_found"
+        else:
+            try:
+                file_text = key_path.read_text(encoding="utf-8").strip()
+            except OSError:
+                board_key_error = "key_file_unreadable"
+            else:
+                board_key_fp = _bus_key_fingerprint_from_b64(file_text)
+                if board_key_fp is None:
+                    board_key_error = "invalid_key_format"
+
+    webhook_topic = (source.get("AGENT_BUS_WEBHOOK_TOPIC") or "cos.webhooks").strip() or "cos.webhooks"
+    raw_webhook_key = (source.get("AGENT_BUS_WEBHOOK_KEY") or "").strip()
+    webhook_key_present = bool(raw_webhook_key)
+    webhook_key_fp: str | None = None
+    webhook_key_error: str | None = None
+    if webhook_key_present:
+        webhook_key_fp = _bus_key_fingerprint_from_b64(raw_webhook_key)
+        if webhook_key_fp is None:
+            webhook_key_error = "invalid_key_format"
+
+    return {
+        "board_key_present": board_key_present,
+        "board_key_source": board_key_source,
+        "board_key_fingerprint": board_key_fp,
+        "board_key_error": board_key_error,
+        "webhook_topic": webhook_topic,
+        "webhook_key_present": webhook_key_present,
+        "webhook_key_fingerprint": webhook_key_fp,
+        "webhook_key_error": webhook_key_error,
+    }
+
+
+def bus_key_fingerprints(env: Mapping[str, str] | None = None) -> dict[str, str | None]:
+    """Return non-secret key fingerprints ``{'board': ..., 'webhook': ...}``."""
+    info = inspect_bus_key_config(env)
+    return {
+        "board": info["board_key_fingerprint"],
+        "webhook": info["webhook_key_fingerprint"],
+    }
+
+
 def is_bus_configured(env: Mapping[str, str] | None = None) -> bool:
     """Return True when Plane 1 Azure Web PubSub bus env vars are configured."""
     source = os.environ if env is None else env
@@ -1024,6 +1492,171 @@ def _import_bus_components() -> tuple[Any, Any, Any, Any] | None:
             return None
 
 
+def normalize_extra_bus_topics(topics: Sequence[str] | None) -> tuple[str, ...]:
+    """Validate and deduplicate repeatable ``--extra-bus-topic`` values."""
+    if not topics:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in topics:
+        topic = raw.strip() if isinstance(raw, str) else ""
+        if not topic or not _BUS_HINT_SOURCE_RE.fullmatch(topic):
+            raise ValueError(
+                f"invalid --extra-bus-topic {raw!r}: expected non-empty [A-Za-z0-9._-]+"
+            )
+        if topic not in seen:
+            seen.add(topic)
+            out.append(topic)
+    return tuple(out)
+
+
+def parse_bus_hint_command(cmd: str) -> tuple[str, ...]:
+    """Safely split a ``--on-bus-hint`` command string into an argv tuple (never ``shell=True``)."""
+    text = cmd.strip() if isinstance(cmd, str) else ""
+    if not text:
+        raise ValueError("bus hint command must not be empty")
+    try:
+        tokens = shlex.split(text, posix=(sys.platform != "win32"))
+    except ValueError as exc:
+        raise ValueError(f"invalid bus hint command syntax: {exc}") from exc
+    if sys.platform == "win32":
+        cleaned: list[str] = []
+        for tok in tokens:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+                tok = tok[1:-1]
+            cleaned.append(tok)
+        tokens = cleaned
+    if not tokens or not tokens[0].strip():
+        raise ValueError("bus hint command must contain an executable")
+    return tuple(tokens)
+
+
+def parse_bus_hint_specs(specs: Sequence[str] | None) -> dict[str, tuple[str, ...]]:
+    """Parse repeatable ``--on-bus-hint SOURCE=CMD`` CLI options into ``{source: argv}``."""
+    handlers: dict[str, tuple[str, ...]] = {}
+    if not specs:
+        return handlers
+    for spec in specs:
+        if not isinstance(spec, str) or "=" not in spec:
+            raise ValueError(f"invalid --on-bus-hint {spec!r}: expected SOURCE=CMD")
+        raw_source, raw_cmd = spec.split("=", 1)
+        source = raw_source.strip()
+        if not source or not _BUS_HINT_SOURCE_RE.fullmatch(source):
+            raise ValueError(
+                f"invalid --on-bus-hint source {raw_source!r}: expected [A-Za-z0-9._-]+"
+            )
+        handlers[source] = parse_bus_hint_command(raw_cmd)
+    return handlers
+
+
+def normalize_bus_hint_handlers(
+    handlers: Mapping[str, str | Sequence[str]] | None,
+) -> dict[str, tuple[str, ...]]:
+    """Normalize programmatic or CLI bus hint handlers to ``{source: tuple[str, ...]}``."""
+    if not handlers:
+        return {}
+    out: dict[str, tuple[str, ...]] = {}
+    for raw_source, raw_cmd in handlers.items():
+        source = raw_source.strip() if isinstance(raw_source, str) else ""
+        if not source or not _BUS_HINT_SOURCE_RE.fullmatch(source):
+            raise ValueError(
+                f"invalid bus hint source {raw_source!r}: expected [A-Za-z0-9._-]+"
+            )
+        if isinstance(raw_cmd, str):
+            argv = parse_bus_hint_command(raw_cmd)
+        else:
+            argv = tuple(str(part) for part in raw_cmd)
+            if not argv or not argv[0].strip():
+                raise ValueError(f"bus hint command for {source!r} must not be empty")
+        out[source] = argv
+    return out
+
+
+def _run_bus_hint_handler(
+    source: str,
+    argv: Sequence[str],
+    *,
+    timeout: int = DEFAULT_BUS_HINT_TIMEOUT_SECONDS,
+    runner: Callable[..., Any] = subprocess.run,
+    err: Any = None,
+) -> bool:
+    """Execute a registered deterministic pre-wake handler for a bus hint source.
+
+    Security invariant (#146):
+    - Never interpolates untrusted webhook payload text into ``argv`` or env.
+    - Always invokes ``runner`` with ``shell=False``, ``stdin=subprocess.DEVNULL``,
+      ``stdout=subprocess.DEVNULL``, ``stderr=subprocess.DEVNULL``, and a bounded
+      ``timeout``.
+
+    Exit-code contract:
+    - ``0`` (``BUS_HINT_EXIT_HANDLED``): handled deterministically; suppress the
+      ``BUS <source>`` wake so the listener stays silent and keeps waiting.
+    - ``20`` (``BUS_HINT_EXIT_WAKE``): explicit escalation; surface ``BUS <source>``
+      to the parent agent without logging an error.
+    - Any other non-zero exit code, timeout, or launch error: fail-open by logging
+      a sanitized warning to stderr and surfacing ``BUS <source>`` to the parent agent.
+    """
+    err_stream = sys.stderr if err is None else err
+    run_kwargs: dict[str, Any] = {
+        "shell": False,
+        "timeout": max(1, int(timeout)),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "check": False,
+    }
+    if sys.platform == "win32" and runner is subprocess.run:
+        run_kwargs["creationflags"] = int(
+            getattr(subprocess, "CREATE_NO_WINDOW", _WIN32_CREATE_NO_WINDOW)
+        )
+    try:
+        completed = runner(list(argv), **run_kwargs)
+    except subprocess.TimeoutExpired:
+        print(
+            f"WARNING board_watch: bus hint handler for {source} timed out after "
+            f"{run_kwargs['timeout']}s; escalating to agent wake",
+            file=err_stream,
+            flush=True,
+        )
+        return False
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(
+            f"WARNING board_watch: bus hint handler for {source} failed "
+            f"({type(exc).__name__}); escalating to agent wake",
+            file=err_stream,
+            flush=True,
+        )
+        return False
+
+    rc = getattr(completed, "returncode", None)
+    if rc == BUS_HINT_EXIT_HANDLED:
+        return True
+    if rc == BUS_HINT_EXIT_WAKE:
+        return False
+    print(
+        f"WARNING board_watch: bus hint handler for {source} exited {rc}; "
+        f"escalating to agent wake",
+        file=err_stream,
+        flush=True,
+    )
+    return False
+
+
+def _wake_topics(
+    board_topic: str, extra_topics: Sequence[str] = ()
+) -> list[str]:
+    topics = [board_topic]
+    if os.environ.get("AGENT_BUS_WEBHOOK_KEY", "").strip():
+        topic = os.environ.get("AGENT_BUS_WEBHOOK_TOPIC", "cos.webhooks")
+        if topic == board_topic:
+            raise ValueError("webhook topic must differ from board topic")
+        topics.append(topic)
+    for extra in normalize_extra_bus_topics(extra_topics):
+        if extra not in topics:
+            topics.append(extra)
+    return topics
+
+
 def _build_default_agent_bus(state_path: Path | None = None) -> Any | None:
     components = _import_bus_components()
     if components is None:
@@ -1036,7 +1669,38 @@ def _build_default_agent_bus(state_path: Path | None = None) -> Any | None:
     bus_state = (
         state_path.with_suffix(".bus-state.json") if state_path is not None else None
     )
-    return AgentBus(transport, key, state_path=bus_state)
+    receive_keys = {}
+    webhook_key = os.environ.get("AGENT_BUS_WEBHOOK_KEY", "").strip()
+    if webhook_key:
+        receive_keys[os.environ.get("AGENT_BUS_WEBHOOK_TOPIC", "cos.webhooks")] = load_key(webhook_key)
+    return AgentBus(transport, key, state_path=bus_state, receive_keys_by_topic=receive_keys)
+
+
+def _wake_payload(
+    envelope: Any,
+    board_topic: str,
+    *,
+    extra_topics: Sequence[str] = (),
+) -> dict[str, Any]:
+    raw = getattr(envelope, "payload", None)
+    payload = dict(raw) if isinstance(raw, dict) else {}
+    env_topic = getattr(envelope, "topic", board_topic)
+    if env_topic != board_topic:
+        # Non-board topics cannot authorize board posts or automatic replies.
+        if extra_topics and env_topic in extra_topics:
+            # Use the trusted CLI-configured topic name as source; never trust
+            # arbitrary payload fields from extra topics.
+            payload = {
+                "source": env_topic,
+                "type": "wake",
+                "extra_bus_topic": env_topic,
+            }
+        else:
+            payload = {"source": payload.get("source"), "type": payload.get("type")}
+    payload.setdefault("envelope_ts", getattr(envelope, "ts", ""))
+    payload.setdefault("envelope_sender", getattr(envelope, "sender", ""))
+    payload.setdefault("envelope_kind", getattr(envelope, "kind", "wake"))
+    return payload
 
 
 class AzureBusWakeListener:
@@ -1049,8 +1713,10 @@ class AzureBusWakeListener:
         state_path: Path | None = None,
         bus_factory: Callable[[], Any] | None = None,
         now_fn: Callable[[], str] = utc_now,
+        extra_topics: Sequence[str] = (),
     ) -> None:
         self.topic = topic
+        self._extra_topics = normalize_extra_bus_topics(extra_topics)
         self._state_path = state_path
         self._bus_factory = bus_factory
         self._now_fn = now_fn
@@ -1111,10 +1777,9 @@ class AzureBusWakeListener:
             return status, self._connected_at_utc, self.last_error, dirty
 
     def _on_envelope(self, envelope: Any) -> None:
-        payload = dict(envelope.payload) if isinstance(getattr(envelope, "payload", None), dict) else {}
-        payload.setdefault("envelope_ts", getattr(envelope, "ts", ""))
-        payload.setdefault("envelope_sender", getattr(envelope, "sender", ""))
-        payload.setdefault("envelope_kind", getattr(envelope, "kind", "wake"))
+        payload = _wake_payload(
+            envelope, self.topic, extra_topics=self._extra_topics
+        )
         payload.setdefault("bus_received_utc", utc_now_ms())
         with self._cond:
             self._events.append(payload)
@@ -1127,7 +1792,7 @@ class AzureBusWakeListener:
                 batch = list(self._events)
                 self._events.clear()
                 return batch
-            if self._failed:
+            if self._failed and not self._stop_event.is_set():
                 raise BusFallbackError(self.last_error or "bus disconnected")
             return []
 
@@ -1147,7 +1812,7 @@ class AzureBusWakeListener:
             except (TypeError, ValueError):
                 pass
             self._bus.subscribe(
-                [self.topic],
+                _wake_topics(self.topic, self._extra_topics),
                 self._on_envelope,
                 **kwargs,
             )
@@ -1180,6 +1845,8 @@ class AzureBusWakeListener:
             return []
 
     def close(self) -> None:
+        if self._stop_event.is_set():
+            return
         self._stop_event.set()
         with self._cond:
             self._cond.notify_all()
@@ -1369,6 +2036,7 @@ def run_bus_spool_daemon(
     keep_spool_lines: int = BUS_SPOOL_KEEP_LINES,
     heartbeat_interval: float = 30.0,
     poll_interval: float = 0.25,
+    extra_topics: Sequence[str] = (),
 ) -> int:
     """Run the single-instance persistent Plane 1 bus subscriber and JSONL spool writer.
 
@@ -1404,9 +2072,17 @@ def run_bus_spool_daemon(
         tail_id,
         prev_seq if isinstance(prev_seq, int) and not isinstance(prev_seq, bool) else 0,
     )
+    normalized_extra_topics = normalize_extra_bus_topics(extra_topics)
+    try:
+        subscribed_topics = _wake_topics(topic, normalized_extra_topics)
+    except ValueError:
+        subscribed_topics = [topic, *normalized_extra_topics]
     status_state: dict[str, Any] = {
         "pid": os.getpid(),
         "topic": topic,
+        "extra_topics": list(normalized_extra_topics),
+        "topics": list(subscribed_topics),
+        "key_fingerprints": bus_key_fingerprints(),
         "status": "connecting",
         "connected_at_utc": None,
         "last_error": None,
@@ -1483,14 +2159,9 @@ def run_bus_spool_daemon(
         def _on_envelope(envelope: Any) -> None:
             nonlocal spool_seq, line_count, spool_gen
             received_utc = now_ms_fn()
-            payload = (
-                dict(envelope.payload)
-                if isinstance(getattr(envelope, "payload", None), dict)
-                else {}
+            payload = _wake_payload(
+                envelope, topic, extra_topics=normalized_extra_topics
             )
-            payload.setdefault("envelope_ts", getattr(envelope, "ts", ""))
-            payload.setdefault("envelope_sender", getattr(envelope, "sender", ""))
-            payload.setdefault("envelope_kind", getattr(envelope, "kind", "wake"))
             payload["bus_received_utc"] = received_utc
             with status_lock:
                 spool_seq += 1
@@ -1541,7 +2212,11 @@ def run_bus_spool_daemon(
                         kwargs["on_connected"] = _on_connected
                 except (TypeError, ValueError):
                     pass
-                bus.subscribe([topic], _on_envelope, **kwargs)
+                bus.subscribe(
+                    _wake_topics(topic, normalized_extra_topics),
+                    _on_envelope,
+                    **kwargs,
+                )
             except Exception as exc:
                 err_label = sanitize_bus_error(exc)
                 sub_error.append(err_label)
@@ -1966,15 +2641,24 @@ def ensure_bus_spool_daemon(
     expected_script_hash: str | None = None,
     terminate_fn: Callable[[int], bool] = _terminate_pid,
     process_identity_fn: Callable[[int, Path], bool] | None = None,
+    extra_topics: Sequence[str] = (),
 ) -> tuple[bool, str | None]:
     """Ensure a single-instance detached bus spool daemon is running for ``(state_path, topic)``.
 
     Automatically recycles a live daemon bound to this exact ``state_path`` when
-    its recorded ``script_hash`` differs from the current ``board_watch.py`` hash,
-    after verifying lock/status PID agreement and live process identity.
+    its recorded ``topic``, ``script_hash``, ``extra_topics``, subscribed
+    ``topics`` (including any active webhook topic from ``AGENT_BUS_WEBHOOK_KEY``),
+    or ``key_fingerprints`` differ from the current expectations, after verifying
+    lock/status PID agreement and live process identity.
     """
     lock_path = bus_spool_lock_path(state_path)
     status_path = bus_spool_status_path(state_path)
+    normalized_extra = list(normalize_extra_bus_topics(extra_topics))
+    try:
+        expected_topics = _wake_topics(topic, normalized_extra)
+    except ValueError as exc:
+        return False, sanitize_bus_error(exc)
+    expected_key_fingerprints = bus_key_fingerprints()
     target_hash = (
         board_watch_script_hash()
         if expected_script_hash is None
@@ -1992,16 +2676,54 @@ def ensure_bus_spool_daemon(
     pid = owner.get("pid")
     if type(pid) is int and process_is_alive(pid):
         owner_topic = owner.get("session_tag")
-        if isinstance(owner_topic, str) and owner_topic and owner_topic != topic:
-            return False, "bus_spool_topic_mismatch"
+        owner_topic_mismatch = (
+            isinstance(owner_topic, str) and bool(owner_topic) and owner_topic != topic
+        )
         status = _read_json_file(status_path)
         if status is not None:
             status_topic = status.get("topic")
-            if isinstance(status_topic, str) and status_topic and status_topic != topic:
-                return False, "bus_spool_topic_mismatch"
+            status_topic_mismatch = (
+                isinstance(status_topic, str)
+                and bool(status_topic)
+                and status_topic != topic
+            )
             if status.get("status") not in ("error", "stopped"):
                 daemon_hash = status.get("script_hash")
-                if target_hash and daemon_hash != target_hash:
+                daemon_extra = status.get("extra_topics")
+                extra_mismatch = (
+                    isinstance(daemon_extra, list) and daemon_extra != normalized_extra
+                ) or (daemon_extra is None and bool(normalized_extra))
+                daemon_topics = status.get("topics")
+                if isinstance(daemon_topics, list):
+                    topics_mismatch = daemon_topics != expected_topics
+                elif daemon_topics is None:
+                    inferred_topics = [
+                        status_topic
+                        if isinstance(status_topic, str) and status_topic
+                        else topic
+                    ]
+                    if isinstance(daemon_extra, list):
+                        for extra in daemon_extra:
+                            if isinstance(extra, str) and extra not in inferred_topics:
+                                inferred_topics.append(extra)
+                    topics_mismatch = inferred_topics != expected_topics
+                else:
+                    topics_mismatch = True
+                daemon_kfp = status.get("key_fingerprints")
+                if isinstance(daemon_kfp, dict):
+                    key_fingerprint_mismatch = daemon_kfp != expected_key_fingerprints
+                elif daemon_kfp is None:
+                    key_fingerprint_mismatch = False
+                else:
+                    key_fingerprint_mismatch = True
+                if (
+                    owner_topic_mismatch
+                    or status_topic_mismatch
+                    or (target_hash and daemon_hash != target_hash)
+                    or extra_mismatch
+                    or topics_mismatch
+                    or key_fingerprint_mismatch
+                ):
                     status_pid = status.get("pid")
                     if type(status_pid) is not int or status_pid != pid:
                         return False, "bus_spool_pid_mismatch"
@@ -2011,6 +2733,10 @@ def ensure_bus_spool_daemon(
                         return False, "bus_spool_recycle_failed"
                 else:
                     return True, None
+        elif owner_topic_mismatch:
+            # Missing status file: cannot verify lock/status PID agreement, so defer
+            # recycle and let caller retain fallback until both lock and status agree.
+            return False, "bus_spool_pid_mismatch"
         else:
             return True, None
 
@@ -2023,6 +2749,9 @@ def ensure_bus_spool_daemon(
                 {
                     "pid": None,
                     "topic": topic,
+                    "extra_topics": normalized_extra,
+                    "topics": list(expected_topics),
+                    "key_fingerprints": expected_key_fingerprints,
                     "status": "connecting",
                     "connected_at_utc": None,
                     "last_error": None,
@@ -2049,6 +2778,8 @@ def ensure_bus_spool_daemon(
         "--bus-spool-idle-seconds",
         str(max(0, int(idle_seconds))),
     ]
+    for extra in normalize_extra_bus_topics(extra_topics):
+        cmd.extend(["--extra-bus-topic", extra])
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -2105,8 +2836,10 @@ class SpoolBusWakeListener:
         idle_seconds: int = DEFAULT_BUS_SPOOL_IDLE_SECONDS,
         now_fn: Callable[[], str] = utc_now,
         clock_fn: Callable[[], float] = time.monotonic,
+        extra_topics: Sequence[str] = (),
     ) -> None:
         self.topic = topic
+        self._extra_topics = normalize_extra_bus_topics(extra_topics)
         self._state_path = state_path
         self._spool_path = bus_spool_path(state_path)
         self._lock_path = bus_spool_lock_path(state_path)
@@ -2121,6 +2854,7 @@ class SpoolBusWakeListener:
         )
         self._daemon_starter = daemon_starter or ensure_bus_spool_daemon
         self._poll_interval = max(0.01, float(poll_interval))
+        self._closed = threading.Event()
         self._startup_grace_seconds = max(0.0, float(startup_grace_seconds))
         self._idle_seconds = max(0, int(idle_seconds))
         self._now_fn = now_fn
@@ -2140,11 +2874,14 @@ class SpoolBusWakeListener:
 
     def start(self) -> bool:
         self._touch_consumer(force=True)
-        ok, err = self._daemon_starter(
-            state_path=self._state_path,
-            topic=self.topic,
-            idle_seconds=self._idle_seconds,
-        )
+        starter_kwargs: dict[str, Any] = {
+            "state_path": self._state_path,
+            "topic": self.topic,
+            "idle_seconds": self._idle_seconds,
+        }
+        if self._extra_topics:
+            starter_kwargs["extra_topics"] = self._extra_topics
+        ok, err = self._daemon_starter(**starter_kwargs)
         if not ok:
             self.last_error = sanitize_bus_error(err or "bus_spool_start_failed")
             return False
@@ -2313,12 +3050,13 @@ class SpoolBusWakeListener:
             remaining = deadline - self._clock_fn()
             if remaining <= 0:
                 return []
-            time.sleep(min(self._poll_interval, remaining))
+            if self._closed.wait(min(self._poll_interval, remaining)):
+                return []
 
     def close(self) -> None:
         # Leave the persistent spool daemon running so Web PubSub stays connected
         # across board_watch.py exits and restarts.
-        return None
+        self._closed.set()
 
 
 def _sync_bus_telemetry(
@@ -2501,6 +3239,7 @@ def publish_board_wake(
     first_line: str | None = None,
     body: str | None = None,
     kind: str = "BOARD",
+    rollover_to: int | None = None,
     topic: str | None = None,
     bus_factory: Callable[[], Any] | None = None,
 ) -> bool:
@@ -2511,11 +3250,7 @@ def publish_board_wake(
     """
     if bus_factory is None and not is_bus_configured():
         return False
-    resolved_topic = (
-        topic
-        or os.environ.get("AGENT_BUS_TOPIC", "").strip()
-        or default_bus_topic(repo, issue)
-    )
+    resolved_topic = resolve_bus_topic(repo, issue, explicit_topic=topic)
     payload: dict[str, Any] = {"repo": repo, "issue": issue}
     if comment_id is not None:
         payload["comment_id"] = int(comment_id)
@@ -2530,14 +3265,21 @@ def publish_board_wake(
             payload["body_truncated"] = True
         else:
             payload["body"] = body
-    if kind in ("BOARD", "EDIT"):
+    envelope_kind = "wake"
+    if rollover_to is not None:
+        payload["rollover_to"] = int(rollover_to)
+        envelope_kind = "rollover"
+    if kind.lower() == "rollover":
+        payload["kind"] = "rollover"
+        envelope_kind = "rollover"
+    elif kind in ("BOARD", "EDIT"):
         payload["kind"] = kind
     bus = None
     try:
         bus = bus_factory() if bus_factory is not None else _build_default_agent_bus()
         if bus is None:
             return False
-        bus.publish(resolved_topic, payload, kind="wake", sender=sender)
+        bus.publish(resolved_topic, payload, kind=envelope_kind, sender=sender)
         return True
     except Exception:
         return False
@@ -2769,7 +3511,7 @@ def _infer_reply_identity(
     reply_role: str | None = None,
     reply_host: str | None = None,
 ) -> tuple[str, str | None]:
-    """Infer responder role and optional anonymized host-<8hex> tag from flags."""
+    """Infer responder role and optional alias or legacy host tag from flags."""
     role = (reply_role or "").strip().lower()
     host = (reply_host or "").strip().lower() or None
     for entry in only_to:
@@ -2780,11 +3522,11 @@ def _infer_reply_identity(
             r, h = cleaned.split("@", 1)
             if not role and r:
                 role = r
-            if not host and re.fullmatch(r"host-[a-f0-9]{8}", h):
+            if not host and re.fullmatch(HOST_TAG_PATTERN, h):
                 host = h
         elif not role:
             role = cleaned
-    if host and not re.fullmatch(r"host-[a-f0-9]{8}", host):
+    if host and not re.fullmatch(HOST_TAG_PATTERN, host):
         host = None
     return (role or "watcher", host)
 
@@ -2804,7 +3546,7 @@ def build_pong_body(
     Includes no machine/host details beyond the existing anonymized header host tag.
     """
     header_parts = [f"{role} @ watcher"]
-    if host_tag and re.fullmatch(r"host-[a-f0-9]{8}", host_tag):
+    if host_tag and re.fullmatch(HOST_TAG_PATTERN, host_tag):
         header_parts.append(host_tag)
     if session_tag and re.fullmatch(r"s-[a-f0-9]{8}", session_tag):
         header_parts.append(session_tag)
@@ -3150,10 +3892,14 @@ def _process_bus_events(
     resolved_timing_log: Path,
     err: Any,
     bus_status_changed: bool = False,
-) -> tuple[bool, bool, str | None, dict[str, Any]]:
+    bus_hint_handlers: Mapping[str, tuple[str, ...]] | None = None,
+    bus_hint_timeout: int = DEFAULT_BUS_HINT_TIMEOUT_SECONDS,
+    bus_hint_runner: Callable[..., Any] = subprocess.run,
+    extra_bus_topics: tuple[str, ...] = (),
+) -> tuple[bool, bool, str | None, bool, dict[str, Any]]:
     """Evaluate, optionally auto-pong, emit, and persist a batch of Plane 1 bus events.
 
-    Returns ``(emitted_and_saved, trigger_poll, trigger_event_ts, state)``.
+    Returns ``(emitted_and_saved, trigger_poll, trigger_event_ts, trigger_rollover_check, state)``.
     """
     t_bus_handle_start = time.monotonic()
     bus_received_utc = utc_now_ms()
@@ -3164,9 +3910,34 @@ def _process_bus_events(
     bus_posts: list[tuple[BoardPost, str | None, str | None]] = []
     trigger_poll = False
     trigger_event_ts: str | None = None
+    trigger_rollover_check = False
     state_dirty = bus_status_changed
+    hints = []
 
     for ev in events:
+        source = ev.get("source")
+        extra_topic = ev.get("extra_bus_topic")
+        if (
+            isinstance(extra_topic, str)
+            and extra_bus_topics
+            and extra_topic in extra_bus_topics
+        ):
+            hints.append(extra_topic)
+            continue
+        if (source, ev.get("type")) in _KNOWN_BUS_HINTS:
+            hints.append(source)
+            continue
+        if is_rollover_bus_event(ev, repo=repo, issue=issue):
+            trigger_rollover_check = True
+            raw_cid = ev.get("comment_id")
+            raw_line = ev.get("first_line")
+            if (
+                not isinstance(raw_cid, int)
+                or isinstance(raw_cid, bool)
+                or not isinstance(raw_line, str)
+                or not raw_line.strip()
+            ):
+                continue
         ev_posts, ev_trigger, next_state = evaluate_bus_wake(
             ev,
             state,
@@ -3278,6 +4049,34 @@ def _process_bus_events(
     if _sync_bus_telemetry(state, active_bus, now_fn=now_fn):
         state_dirty = True
 
+    if hints:
+        surfaced_hints: list[str] = []
+        active_handlers = bus_hint_handlers or {}
+        for source in dict.fromkeys(hints):
+            handler_argv = active_handlers.get(source)
+            if handler_argv is not None:
+                handled = _run_bus_hint_handler(
+                    source,
+                    handler_argv,
+                    timeout=bus_hint_timeout,
+                    runner=bus_hint_runner,
+                    err=err,
+                )
+                if handled:
+                    state["last_bus_wake_utc"] = bus_wake_iso
+                    state_dirty = True
+                    continue
+            surfaced_hints.append(source)
+        if surfaced_hints:
+            for source in surfaced_hints:
+                print(f"BUS {source}", file=stream, flush=True)
+            if not bus_posts:
+                state = record_wake_telemetry(
+                    state, source="bus", wake_utc=bus_wake_iso, comment_id=0, event_ts=None,
+                )
+                save_state(state_path, state)
+                return True, False, None, trigger_rollover_check, state
+
     if bus_posts:
         last_post, last_ev_ts, _last_bus_recv = bus_posts[-1]
         state = record_wake_telemetry(
@@ -3319,11 +4118,11 @@ def _process_bus_events(
                 rec["auto_pong_ms"] = bus_pong_ms_by_id[post.comment_id]
             append_timing_log(resolved_timing_log, rec)
         save_state(state_path, state)
-        return True, False, None, state
+        return True, False, None, trigger_rollover_check, state
 
     if state_dirty:
         save_state(state_path, state)
-    return False, trigger_poll, trigger_event_ts, state
+    return False, trigger_poll, trigger_event_ts, trigger_rollover_check, state
 
 
 def _is_poll_due(
@@ -3884,6 +4683,71 @@ class _HeartbeatSubprocessManager:
             self._kill_proc()
 
 
+async def _next_nats_wake(url: str, subjects: tuple[str, ...]) -> str:
+    import nats
+    from nats.js.api import DeliverPolicy
+
+    wake = asyncio.get_running_loop().create_future()
+
+    async def on_message(message: Any) -> None:
+        if not wake.done():
+            wake.set_result(message.subject)
+
+    async def on_error(exc: Exception) -> None:
+        # Library errors can contain connection credentials.
+        print(f"NATS transport: {type(exc).__name__}", file=sys.stderr)
+
+    client = await nats.connect(
+        url, connect_timeout=2, max_reconnect_attempts=2, error_cb=on_error,
+    )
+    try:
+        js = client.jetstream()
+        for subject in subjects:
+            await js.subscribe(
+                subject, cb=on_message, deliver_policy=DeliverPolicy.NEW, headers_only=True,
+            )
+        return await wake
+    finally:
+        await client.close()
+
+
+class _WakeRace:
+    """Keep one JetStream subscription across heartbeat slices and poll cycles."""
+
+    def __init__(self, url: str, subjects: tuple[str, ...]) -> None:
+        self.runner = asyncio.Runner()
+        self.nats = self.runner.get_loop().create_task(_next_nats_wake(url, subjects))
+
+    async def wait(self, bus: Any, timeout: float) -> tuple[list[dict[str, Any]], str | None]:
+        timer = asyncio.create_task(asyncio.sleep(timeout, result=[]))
+        waiter = asyncio.create_task(asyncio.to_thread(bus.wait, timeout)) if bus else timer
+        try:
+            await asyncio.wait({self.nats, waiter, timer}, return_when=asyncio.FIRST_COMPLETED)
+            # Finish the bounded bus read at a timer boundary so no consumed batch is lost.
+            if not self.nats.done():
+                await waiter
+            if self.nats.done():
+                try:
+                    subject = self.nats.result()
+                except Exception as exc:
+                    print(f"NATS unavailable: {type(exc).__name__}; continuing without NATS",
+                          file=sys.stderr)
+                else:
+                    if bus is None:
+                        return [], subject
+                    # Cancelling to_thread cannot stop a read that has removed a
+                    # deduplicated batch. Interrupt the listener and join the read.
+                    bus.close()
+                    events = await waiter
+                    if isinstance(bus, AzureBusWakeListener):
+                        # Include callbacks queued between the read and shutdown.
+                        events.extend(bus.drain_pending())
+                    return events, subject
+            return await waiter, None
+        finally:
+            timer.cancel()
+
+
 def run_watcher(
     *,
     repo: str,
@@ -3906,6 +4770,13 @@ def run_watcher(
     bus_listener: Any = None,
     bus_topic: str | None = None,
     bus_enabled: bool = False,
+    extra_bus_topics: Sequence[str] = (),
+    bus_hint_handlers: Mapping[str, str | Sequence[str]] | None = None,
+    bus_hint_timeout: int = DEFAULT_BUS_HINT_TIMEOUT_SECONDS,
+    bus_hint_runner: Callable[..., Any] = subprocess.run,
+    nats_url: str = "nats://127.0.0.1:4222",
+    nats_subjects: tuple[str, ...] = (),
+    timer_wake: bool = False,
     bus_spool: bool = True,
     bus_spool_idle_seconds: int = DEFAULT_BUS_SPOOL_IDLE_SECONDS,
     max_body_chars: int = DEFAULT_MAX_BODY_CHARS,
@@ -3928,6 +4799,9 @@ def run_watcher(
     heartbeat_alert_owner: str | None = None,
     heartbeat_script: Path | None = None,
     heartbeat_popen: Callable[..., Any] = subprocess.Popen,
+    issue_fetcher: Callable[..., IssueMetadataResult] | None = None,
+    rollover_check_interval: int = DEFAULT_ROLLOVER_CHECK_INTERVAL_SECONDS,
+    rollover_threshold: int = DEFAULT_ROLLOVER_THRESHOLD,
 ) -> int:
     stream = sys.stdout if out is None else out
     lock_path = state_path.with_suffix(".lock")
@@ -3966,8 +4840,11 @@ def run_watcher(
         return 2
 
     effective_sessions = ignore_sessions
+    resolved_extra_bus_topics = normalize_extra_bus_topics(extra_bus_topics)
+    resolved_bus_hint_handlers = normalize_bus_hint_handlers(bus_hint_handlers)
     owner_written = False
     active_bus: Any = None
+    race: _WakeRace | None = None
     try:
         try:
             state = ensure_telemetry_defaults(load_state(state_path) or {})
@@ -3997,9 +4874,9 @@ def run_watcher(
             if bus_listener is not None:
                 resolved_topic = (
                     getattr(bus_listener, "topic", None)
-                    or bus_topic
-                    or os.environ.get("AGENT_BUS_TOPIC", "").strip()
-                    or default_bus_topic(repo, issue)
+                    or resolve_bus_topic(
+                        repo, issue, explicit_topic=bus_topic, err=err
+                    )
                 )
                 state["bus_enabled"] = True
                 state["bus_topic"] = resolved_topic
@@ -4017,10 +4894,8 @@ def run_watcher(
                     state["bus_status"] = "error"
                     state["bus_last_error"] = sanitize_bus_error(exc)
             elif bus_enabled and is_bus_configured():
-                resolved_topic = (
-                    bus_topic
-                    or os.environ.get("AGENT_BUS_TOPIC", "").strip()
-                    or default_bus_topic(repo, issue)
+                resolved_topic = resolve_bus_topic(
+                    repo, issue, explicit_topic=bus_topic, err=err
                 )
                 state["bus_enabled"] = True
                 state["bus_topic"] = resolved_topic
@@ -4041,6 +4916,7 @@ def run_watcher(
                         idle_seconds=bus_spool_idle_seconds,
                         now_fn=now_fn,
                         clock_fn=clock_fn,
+                        extra_topics=resolved_extra_bus_topics,
                     )
                     if spool_candidate.start():
                         started_bus = spool_candidate
@@ -4051,6 +4927,7 @@ def run_watcher(
                         topic=resolved_topic,
                         state_path=state_path,
                         now_fn=now_fn,
+                        extra_topics=resolved_extra_bus_topics,
                     )
                     if candidate.start():
                         started_bus = candidate
@@ -4077,6 +4954,9 @@ def run_watcher(
             state["bus_topic"] = None
             state["bus_last_error"] = None
         deadline = clock_fn() + max_seconds
+        sweep_at = clock_fn() + interval if timer_wake else float("inf")
+        if nats_subjects and not once:
+            race = _WakeRace(nats_url, nats_subjects)
         consecutive_errors = 0
         pending_bus_wake = False
         pending_bus_wake_ts: str | None = None
@@ -4121,10 +5001,101 @@ def run_watcher(
                     hb_mgr.ack_outbox(outbox_lines)
             return completed, bool(health_lines)
 
+        resolved_issue_fetcher = (
+            issue_fetcher
+            if issue_fetcher is not None
+            else (fetch_issue_metadata_http if fetcher is fetch_comments_http else None)
+        )
+        pending_rollover_health_lines: list[str] = []
+        issue_retry_failures = 0
+        issue_retry_at: float | None = None
+        issue_retry_base_seconds = 30.0
+        issue_retry_max_seconds = 300.0
+
+        def _is_issue_metadata_check_ready(
+            target_state: Mapping[str, Any],
+            now_mono: float,
+            now_dt: datetime | None,
+        ) -> bool:
+            if issue_retry_at is not None:
+                return now_mono >= issue_retry_at
+            return _is_issue_check_due(target_state, rollover_check_interval, now_dt)
+
+        def _run_issue_metadata_check(
+            target_state: dict[str, Any],
+        ) -> tuple[IssueCheckOutcome, dict[str, Any]]:
+            nonlocal issue_retry_failures, issue_retry_at
+            if resolved_issue_fetcher is None:
+                return IssueCheckOutcome(), target_state
+            try:
+                meta = resolved_issue_fetcher(
+                    repo,
+                    issue,
+                    token,
+                    etag=target_state.get("issue_etag"),
+                )
+            except Exception as exc:
+                issue_retry_failures += 1
+                backoff = min(
+                    issue_retry_max_seconds,
+                    issue_retry_base_seconds * (2 ** (issue_retry_failures - 1)),
+                )
+                if rollover_check_interval > 0:
+                    backoff = min(backoff, float(rollover_check_interval))
+                issue_retry_at = clock_fn() + backoff
+                err_stream = sys.stderr if err is None else err
+                print(
+                    f"WARNING board_watch: issue metadata check failed for {repo}#{issue} "
+                    f"({type(exc).__name__}); retrying in {int(round(backoff))}s",
+                    file=err_stream,
+                    flush=True,
+                )
+                return IssueCheckOutcome(), target_state
+            issue_retry_failures = 0
+            issue_retry_at = None
+            return evaluate_issue_metadata(
+                meta,
+                target_state,
+                repo=repo,
+                issue=issue,
+                now_iso=now_fn(),
+                rollover_threshold=rollover_threshold,
+            )
+
         # Start any overdue heartbeat non-blockingly right away so it runs in
         # parallel with initial bus drain / GitHub poll without adding latency.
         if hb_mgr.maybe_start(state, now_fn=now_fn, clock_fn=clock_fn):
             save_state(state_path, state)
+
+        # Check issue metadata on startup (conditional GET with ETag) when cold,
+        # overdue, --once, or already marked closed, so closed boards wake the
+        # coordinator immediately and warm bus-wake restarts stay sub-second.
+        if resolved_issue_fetcher is not None and (
+            once
+            or state.get("issue_state") == "closed"
+            or (
+                rollover_check_interval > 0
+                and (
+                    not state.get("last_issue_check_utc")
+                    or _is_issue_check_due(
+                        state, rollover_check_interval, _parse_iso_utc(now_fn())
+                    )
+                )
+            )
+        ):
+            startup_outcome, next_issue_state = _run_issue_metadata_check(state)
+            if next_issue_state != state:
+                state = next_issue_state
+                save_state(state_path, state)
+            if startup_outcome.rollover_line:
+                print(startup_outcome.rollover_line, file=stream, flush=True)
+                hb_done, _hb_emitted = _flush_heartbeat_if_ready(state)
+                if hb_done:
+                    save_state(state_path, state)
+                hb_mgr.detach_or_cancel()
+                return EXIT_BOARD
+            if startup_outcome.health_line:
+                pending_rollover_health_lines.append(startup_outcome.health_line)
 
         # Drain any unread Plane 1 bus events (e.g. burst replies captured by the
         # persistent local spool while board_watch.py was restarting) BEFORE the
@@ -4154,7 +5125,7 @@ def run_watcher(
                     save_state(state_path, state)
                     initial_events = []
                 if initial_events:
-                    emitted, trig_poll, trig_ts, state = _process_bus_events(
+                    emitted, trig_poll, trig_ts, trig_rollover, state = _process_bus_events(
                         initial_events,
                         state,
                         active_bus=active_bus,
@@ -4178,7 +5149,25 @@ def run_watcher(
                         pong_poster=pong_poster,
                         resolved_timing_log=resolved_timing_log,
                         err=err,
+                        bus_hint_handlers=resolved_bus_hint_handlers,
+                        bus_hint_timeout=bus_hint_timeout,
+                        bus_hint_runner=bus_hint_runner,
+                        extra_bus_topics=resolved_extra_bus_topics,
                     )
+                    if trig_rollover and resolved_issue_fetcher is not None:
+                        ro_outcome, next_issue_state = _run_issue_metadata_check(state)
+                        if next_issue_state != state:
+                            state = next_issue_state
+                            save_state(state_path, state)
+                        if ro_outcome.rollover_line:
+                            print(ro_outcome.rollover_line, file=stream, flush=True)
+                            hb_done, _hb_emitted = _flush_heartbeat_if_ready(state)
+                            if hb_done:
+                                save_state(state_path, state)
+                            hb_mgr.detach_or_cancel()
+                            return EXIT_BOARD
+                        if ro_outcome.health_line:
+                            pending_rollover_health_lines.append(ro_outcome.health_line)
                     if emitted:
                         drain_now_iso = now_fn()
                         drain_now_dt = (
@@ -4189,6 +5178,9 @@ def run_watcher(
                         if _is_poll_due(state, interval, drain_now_dt):
                             emitted_bus_before_poll = True
                         else:
+                            for hline in pending_rollover_health_lines:
+                                print(hline, file=stream, flush=True)
+                            pending_rollover_health_lines.clear()
                             hb_done, _hb_emitted = _flush_heartbeat_if_ready(state)
                             if hb_done:
                                 save_state(state_path, state)
@@ -4346,6 +5338,9 @@ def run_watcher(
                         if post.comment_id in auto_pong_ms_by_id:
                             rec["auto_pong_ms"] = auto_pong_ms_by_id[post.comment_id]
                         append_timing_log(resolved_timing_log, rec)
+                    for hline in pending_rollover_health_lines:
+                        print(hline, file=stream, flush=True)
+                    pending_rollover_health_lines.clear()
                     _flush_heartbeat_if_ready(next_state)
                     hb_mgr.detach_or_cancel()
                     save_state(state_path, next_state)
@@ -4353,12 +5348,35 @@ def run_watcher(
                 pending_bus_wake = False
                 pending_bus_wake_ts = None
                 state = next_state
+                if resolved_issue_fetcher is not None and _is_issue_metadata_check_ready(
+                    state, clock_fn(), poll_wake_dt
+                ):
+                    periodic_outcome, next_issue_state = _run_issue_metadata_check(state)
+                    if next_issue_state != state:
+                        state = next_issue_state
+                    if periodic_outcome.rollover_line:
+                        print(periodic_outcome.rollover_line, file=stream, flush=True)
+                        for hline in pending_rollover_health_lines:
+                            print(hline, file=stream, flush=True)
+                        pending_rollover_health_lines.clear()
+                        _flush_heartbeat_if_ready(state)
+                        hb_mgr.detach_or_cancel()
+                        save_state(state_path, state)
+                        return EXIT_BOARD
+                    if periodic_outcome.health_line:
+                        pending_rollover_health_lines.append(periodic_outcome.health_line)
+                rollover_health_emitted = False
+                if pending_rollover_health_lines:
+                    for hline in pending_rollover_health_lines:
+                        print(hline, file=stream, flush=True)
+                    pending_rollover_health_lines.clear()
+                    rollover_health_emitted = True
                 hb_done, hb_emitted = _flush_heartbeat_if_ready(state)
                 save_state(state_path, state)
                 if emitted_bus_before_poll:
                     hb_mgr.detach_or_cancel()
                     return EXIT_BOARD
-                if hb_emitted:
+                if hb_emitted or rollover_health_emitted:
                     return EXIT_HEALTH
             except Exception as exc:
                 if emitted_bus_before_poll:
@@ -4393,13 +5411,44 @@ def run_watcher(
                                 break
                         sleep_fn(0.05)
                 return EXIT_QUIET
-            remaining = deadline - clock_fn()
+            now = clock_fn()
+            if now >= sweep_at and sweep_at <= deadline:
+                state = record_wake_telemetry(
+                    state, source="timer", wake_utc=now_fn(), comment_id=0, event_ts=None,
+                )
+                save_state(state_path, state)
+                print("TIMER", file=stream, flush=True)
+                return EXIT_BOARD
+            remaining = min(deadline, sweep_at) - now
             if remaining <= 0:
                 return EXIT_QUIET
             wait_budget = min(interval, remaining)
-            if active_bus is not None:
+            if active_bus is not None or race is not None:
                 wait_until = clock_fn() + wait_budget
                 while True:
+                    if (
+                        resolved_issue_fetcher is not None
+                        and issue_retry_at is not None
+                        and clock_fn() >= issue_retry_at
+                    ):
+                        retry_outcome, next_issue_state = _run_issue_metadata_check(state)
+                        if next_issue_state != state:
+                            state = next_issue_state
+                            save_state(state_path, state)
+                        if retry_outcome.rollover_line:
+                            print(retry_outcome.rollover_line, file=stream, flush=True)
+                            hb_done, _hb_emitted = _flush_heartbeat_if_ready(state)
+                            if hb_done:
+                                save_state(state_path, state)
+                            hb_mgr.detach_or_cancel()
+                            return EXIT_BOARD
+                        if retry_outcome.health_line:
+                            print(retry_outcome.health_line, file=stream, flush=True)
+                            hb_done, _hb_emitted = _flush_heartbeat_if_ready(state)
+                            if hb_done:
+                                save_state(state_path, state)
+                            hb_mgr.detach_or_cancel()
+                            return EXIT_HEALTH
                     if hb_mgr.maybe_start(state, now_fn=now_fn, clock_fn=clock_fn):
                         save_state(state_path, state)
                     hb_done, hb_emitted = _flush_heartbeat_if_ready(state)
@@ -4422,8 +5471,21 @@ def run_watcher(
                         wait_slice = min(slice_wait, max(0.1, due_in))
                     else:
                         wait_slice = slice_wait
+                    if resolved_issue_fetcher is not None and issue_retry_at is not None:
+                        retry_due_in = max(0.1, issue_retry_at - clock_fn())
+                        wait_slice = min(wait_slice, retry_due_in)
+                    subject = None
                     try:
-                        events = active_bus.wait(wait_slice)
+                        if race is not None:
+                            events, subject = race.runner.run(race.wait(active_bus, wait_slice))
+                            if race.nats.done() and race.nats.exception() is not None:
+                                race.runner.close()
+                                race = None
+                        elif active_bus is not None:
+                            events = active_bus.wait(wait_slice)
+                        else:
+                            sleep_fn(wait_slice)
+                            events = []
                     except Exception as exc:
                         # Seamless automatic fallback to GitHub polling.
                         try:
@@ -4434,10 +5496,20 @@ def run_watcher(
                         state["bus_status"] = "fallback_poll"
                         state["bus_last_error"] = sanitize_bus_error(exc)
                         save_state(state_path, state)
+                        if race is not None:
+                            continue
                         rem = wait_until - clock_fn()
                         if rem > 0:
                             sleep_fn(rem)
                         break
+                    if subject is not None:
+                        state = record_wake_telemetry(
+                            state, source="nats", wake_utc=now_fn(), comment_id=0, event_ts=None,
+                        )
+                        save_state(state_path, state)
+                        print(f"NATS {subject}", file=stream, flush=True)
+                        if not events:
+                            return EXIT_BOARD
                     bus_status_changed = _sync_bus_telemetry(state, active_bus, now_fn=now_fn)
                     if not events:
                         if bus_status_changed:
@@ -4450,7 +5522,7 @@ def run_watcher(
                         if clock_fn() < wait_until:
                             continue
                         break
-                    emitted, trigger_poll, trigger_event_ts, state = _process_bus_events(
+                    emitted, trigger_poll, trigger_event_ts, trigger_rollover, state = _process_bus_events(
                         events,
                         state,
                         active_bus=active_bus,
@@ -4475,8 +5547,31 @@ def run_watcher(
                         resolved_timing_log=resolved_timing_log,
                         err=err,
                         bus_status_changed=bus_status_changed,
+                        bus_hint_handlers=resolved_bus_hint_handlers,
+                        bus_hint_timeout=bus_hint_timeout,
+                        bus_hint_runner=bus_hint_runner,
+                        extra_bus_topics=resolved_extra_bus_topics,
                     )
-                    if emitted:
+                    if trigger_rollover and resolved_issue_fetcher is not None:
+                        ro_outcome, next_issue_state = _run_issue_metadata_check(state)
+                        if next_issue_state != state:
+                            state = next_issue_state
+                            save_state(state_path, state)
+                        if ro_outcome.rollover_line:
+                            print(ro_outcome.rollover_line, file=stream, flush=True)
+                            hb_done, _hb_emitted = _flush_heartbeat_if_ready(state)
+                            if hb_done:
+                                save_state(state_path, state)
+                            hb_mgr.detach_or_cancel()
+                            return EXIT_BOARD
+                        if ro_outcome.health_line:
+                            print(ro_outcome.health_line, file=stream, flush=True)
+                            hb_done, _hb_emitted = _flush_heartbeat_if_ready(state)
+                            if hb_done:
+                                save_state(state_path, state)
+                            hb_mgr.detach_or_cancel()
+                            return EXIT_BOARD if (emitted or subject is not None) else EXIT_HEALTH
+                    if emitted or subject is not None:
                         hb_done, _hb_emitted = _flush_heartbeat_if_ready(state)
                         if hb_done:
                             save_state(state_path, state)
@@ -4521,6 +5616,8 @@ def run_watcher(
                 active_bus.close()
             except Exception:
                 pass
+        if race is not None:
+            race.runner.close()
         try:
             if owner_written:
                 write_lock_owner(lock_handle, owner_session, clean_exit=True)
@@ -4588,6 +5685,257 @@ def check_liveness(
         )
         return 1
     return 0
+
+
+def build_doctor_report(
+    *,
+    repo: str,
+    issue: int,
+    state_path: Path,
+    bus_topic: str | None = None,
+    extra_bus_topics: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+    expected_script_hash: str | None = None,
+    process_alive_fn: Callable[[int], bool] | None = None,
+) -> dict[str, Any]:
+    """Build a read-only, secret-free Plane 1 bus and spool-daemon diagnostic report."""
+    source = os.environ if env is None else env
+    alive_checker = process_is_alive if process_alive_fn is None else process_alive_fn
+    resolved_topic = resolve_bus_topic(
+        repo, issue, explicit_topic=bus_topic, env=source, warn_env=False
+    )
+    env_agent_bus_topic = (source.get("AGENT_BUS_TOPIC") or "").strip() or None
+    key_info = inspect_bus_key_config(source)
+    expected_kfp = {
+        "board": key_info["board_key_fingerprint"],
+        "webhook": key_info["webhook_key_fingerprint"],
+    }
+    normalized_extra = list(normalize_extra_bus_topics(extra_bus_topics))
+    expected_topics: list[str] = [resolved_topic]
+    topic_collision_error: str | None = None
+    if key_info["webhook_key_present"]:
+        wh_topic = key_info["webhook_topic"]
+        if wh_topic == resolved_topic:
+            topic_collision_error = "webhook_topic_collides_with_board_topic"
+        else:
+            expected_topics.append(wh_topic)
+    for extra in normalized_extra:
+        if extra not in expected_topics:
+            expected_topics.append(extra)
+
+    lock_path = bus_spool_lock_path(state_path)
+    status_path = bus_spool_status_path(state_path)
+    try:
+        owner = read_lock_owner(lock_path)
+    except OSError:
+        owner = {}
+    status = _read_json_file(status_path)
+    raw_lock_pid = owner.get("pid")
+    lock_pid = raw_lock_pid if type(raw_lock_pid) is int else None
+    daemon_alive = bool(lock_pid is not None and alive_checker(lock_pid))
+    raw_lock_topic = owner.get("session_tag")
+    lock_topic = (
+        raw_lock_topic
+        if isinstance(raw_lock_topic, str) and raw_lock_topic
+        else None
+    )
+    status_pid = (
+        status.get("pid")
+        if isinstance(status, dict) and type(status.get("pid")) is int
+        else None
+    )
+    status_state = status.get("status") if isinstance(status, dict) else None
+    raw_status_topic = status.get("topic") if isinstance(status, dict) else None
+    status_topic = (
+        raw_status_topic
+        if isinstance(raw_status_topic, str) and raw_status_topic
+        else None
+    )
+    daemon_topics = (
+        status.get("topics")
+        if isinstance(status, dict) and isinstance(status.get("topics"), list)
+        else None
+    )
+    daemon_extra = (
+        status.get("extra_topics")
+        if isinstance(status, dict) and isinstance(status.get("extra_topics"), list)
+        else None
+    )
+    daemon_kfp = status.get("key_fingerprints") if isinstance(status, dict) else None
+    daemon_hash = status.get("script_hash") if isinstance(status, dict) else None
+    target_hash = (
+        board_watch_script_hash()
+        if expected_script_hash is None
+        else expected_script_hash
+    )
+
+    drift: list[str] = []
+    if env_agent_bus_topic and env_agent_bus_topic != resolved_topic:
+        drift.append("stale_agent_bus_topic")
+    if key_info["board_key_error"]:
+        drift.append(f"board_key_{key_info['board_key_error']}")
+    if key_info["webhook_key_error"]:
+        drift.append(f"webhook_key_{key_info['webhook_key_error']}")
+    if topic_collision_error:
+        drift.append(topic_collision_error)
+
+    daemon_mismatches: list[str] = []
+    if daemon_alive:
+        if lock_topic and lock_topic != resolved_topic:
+            daemon_mismatches.append("lock_topic_mismatch")
+        if isinstance(status, dict):
+            if status_topic and status_topic != resolved_topic:
+                daemon_mismatches.append("status_topic_mismatch")
+            if status_pid != lock_pid:
+                daemon_mismatches.append("pid_mismatch")
+            if status_state == "error":
+                daemon_mismatches.append("daemon_error")
+            if daemon_topics is not None:
+                if daemon_topics != expected_topics:
+                    daemon_mismatches.append("topics_mismatch")
+            else:
+                inferred = [status_topic or lock_topic or resolved_topic]
+                if daemon_extra:
+                    for extra in daemon_extra:
+                        if isinstance(extra, str) and extra not in inferred:
+                            inferred.append(extra)
+                if inferred != expected_topics:
+                    daemon_mismatches.append("topics_mismatch")
+            if isinstance(daemon_kfp, dict):
+                if daemon_kfp != expected_kfp:
+                    daemon_mismatches.append("key_fingerprint_mismatch")
+            elif daemon_kfp is not None:
+                daemon_mismatches.append("key_fingerprint_mismatch")
+            if target_hash and daemon_hash != target_hash:
+                daemon_mismatches.append("script_hash_mismatch")
+        else:
+            daemon_mismatches.append("daemon_status_missing")
+    else:
+        if isinstance(status, dict) and status_state == "error":
+            daemon_mismatches.append("daemon_error")
+        if lock_pid is not None:
+            daemon_mismatches.append("daemon_pid_dead")
+    drift.extend(daemon_mismatches)
+
+    return {
+        "healthy": len(drift) == 0,
+        "repo": repo,
+        "issue": issue,
+        "state": str(state_path),
+        "board_topic": resolved_topic,
+        "expected_topics": expected_topics,
+        "env_agent_bus_topic": env_agent_bus_topic,
+        "bus_configured": is_bus_configured(source),
+        "api_url_present": bool((source.get("AGENT_BUS_API_URL") or "").strip()),
+        "token_present": bool((source.get("AGENT_BUS_TOKEN") or "").strip()),
+        "board_key_present": key_info["board_key_present"],
+        "board_key_source": key_info["board_key_source"],
+        "board_key_fingerprint": key_info["board_key_fingerprint"],
+        "board_key_error": key_info["board_key_error"],
+        "webhook_topic": key_info["webhook_topic"],
+        "webhook_key_present": key_info["webhook_key_present"],
+        "webhook_key_fingerprint": key_info["webhook_key_fingerprint"],
+        "webhook_key_error": key_info["webhook_key_error"],
+        "daemon": {
+            "alive": daemon_alive,
+            "pid": lock_pid,
+            "status_pid": status_pid,
+            "status": status_state,
+            "lock_topic": lock_topic,
+            "topic": status_topic,
+            "topics": daemon_topics,
+            "key_fingerprints": daemon_kfp if isinstance(daemon_kfp, dict) else None,
+            "mismatches": daemon_mismatches,
+        },
+        "drift": drift,
+    }
+
+
+def run_doctor(
+    *,
+    repo: str,
+    issue: int,
+    state_path: Path,
+    bus_topic: str | None = None,
+    extra_bus_topics: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+    expected_script_hash: str | None = None,
+    process_alive_fn: Callable[[int], bool] | None = None,
+    out: Any = None,
+) -> int:
+    """Print Plane 1 bus/daemon diagnostics (never secrets); return 1 on drift, 0 if healthy."""
+    stream = sys.stdout if out is None else out
+    report = build_doctor_report(
+        repo=repo,
+        issue=issue,
+        state_path=state_path,
+        bus_topic=bus_topic,
+        extra_bus_topics=extra_bus_topics,
+        env=env,
+        expected_script_hash=expected_script_hash,
+        process_alive_fn=process_alive_fn,
+    )
+    env_topic = report["env_agent_bus_topic"]
+    if env_topic is None:
+        env_topic_str = "unset"
+    elif env_topic != report["board_topic"]:
+        env_topic_str = f"{env_topic} (stale; ignored)"
+    else:
+        env_topic_str = f"{env_topic} (deprecated; matches)"
+
+    board_key_parts = [
+        f"present={str(report['board_key_present']).lower()}",
+        f"source={report['board_key_source'] or 'none'}",
+        f"fingerprint={report['board_key_fingerprint'] or 'none'}",
+    ]
+    if report["board_key_error"]:
+        board_key_parts.append(f"error={report['board_key_error']}")
+
+    wh_key_parts = [
+        f"present={str(report['webhook_key_present']).lower()}",
+        f"fingerprint={report['webhook_key_fingerprint'] or 'none'}",
+    ]
+    if report["webhook_key_error"]:
+        wh_key_parts.append(f"error={report['webhook_key_error']}")
+
+    daemon = report["daemon"]
+    d_topics = ",".join(daemon["topics"]) if daemon["topics"] else (daemon["topic"] or "none")
+    d_kfp = daemon["key_fingerprints"]
+    if isinstance(d_kfp, dict):
+        d_kfp_str = f"board={d_kfp.get('board') or 'none'},webhook={d_kfp.get('webhook') or 'none'}"
+    else:
+        d_kfp_str = "none"
+    d_mismatches = ",".join(daemon["mismatches"]) if daemon["mismatches"] else "none"
+    drift_str = ",".join(report["drift"]) if report["drift"] else "none"
+
+    lines = [
+        f"doctor_status: {'OK' if report['healthy'] else 'DRIFT'}",
+        f"repo: {report['repo']}",
+        f"issue: {report['issue']}",
+        f"state: {report['state']}",
+        f"board_topic: {report['board_topic']}",
+        f"expected_topics: {','.join(report['expected_topics'])}",
+        f"env_agent_bus_topic: {env_topic_str}",
+        (
+            f"bus_configured: {str(report['bus_configured']).lower()} "
+            f"(api_url={'present' if report['api_url_present'] else 'missing'}, "
+            f"token={'present' if report['token_present'] else 'missing'})"
+        ),
+        f"board_key: {' '.join(board_key_parts)}",
+        f"webhook_topic: {report['webhook_topic']}",
+        f"webhook_key: {' '.join(wh_key_parts)}",
+        (
+            f"daemon: alive={str(daemon['alive']).lower()} "
+            f"pid={daemon['pid'] if daemon['pid'] is not None else 'none'} "
+            f"status={daemon['status'] or 'none'} "
+            f"topics={d_topics} "
+            f"key_fingerprints={d_kfp_str} "
+            f"mismatches={d_mismatches}"
+        ),
+        f"drift: {drift_str}",
+    ]
+    print("\n".join(lines), file=stream, flush=True)
+    return 0 if report["healthy"] else 1
 
 
 class ChildPrompts(TypedDict):
@@ -4663,7 +6011,7 @@ def build_child_prompts(
         "shell environment before launching, and wrap with tools/run_hidden.py when "
         "starting hidden subprocesses. "
         "Exit codes: 0 = quiet rollover (send nothing, re-run immediately); "
-        "1 = board post (BOARD/EDIT, plus any ready HEALTH lines); "
+        "1 = board post or board rollover (BOARD/EDIT/ROLLOVER, plus any ready HEALTH lines); "
         "3 = deduplicated health/drift alert (HEALTH lines only); "
         "2 = watcher error/recovery. "
         "If stdout is empty, send nothing and run the command again. "
@@ -4671,7 +6019,12 @@ def build_child_prompts(
         f"({parent_uri}) via send_message (delivery: 'steer' if the parent is "
         "mid-turn or 'queue' if waiting), then run the command again. "
         "If stdout starts with ERROR, forward it once and pause before retrying; "
-        "never tight-loop on errors."
+        "never tight-loop on errors. "
+        "Never call ask_user, relay_session_input, or blocking dialog tools. "
+        "If blocked on an error or decision requiring developer input, report "
+        f"the blocker asynchronously to the parent session ({parent_uri}) via "
+        "send_message with a concrete recommendation (numbered/lettered "
+        "options), end the turn, and never infer consent."
     )
     watchdog_prompt = (
         "You are a deterministic board watcher watchdog child session. "
@@ -4682,7 +6035,12 @@ def build_child_prompts(
         f"({parent_uri}) via send_message (delivery: 'steer' if the parent is "
         "mid-turn or 'queue' if waiting). After forwarding a stale line, run "
         "the command again (it sleeps 900s via --sleep 900 before re-checking) "
-        "and never restart the primary watcher."
+        "and never restart the primary watcher. "
+        "Never call ask_user, relay_session_input, or blocking dialog tools. "
+        "If blocked on an error or decision requiring developer input, report "
+        f"the blocker asynchronously to the parent session ({parent_uri}) via "
+        "send_message with a concrete recommendation (numbered/lettered "
+        "options), end the turn, and never infer consent."
     )
     from delegation_models import load_policy
 
@@ -4705,6 +6063,7 @@ def build_child_prompts(
         "notes": [
             "worktree is omitted because create_session requires workspace when worktree is set; pass workspace explicitly if setting worktree.",
             "Responsive coordinators must keep 0 running attached shells and 0 running background task agents at turn end so queued send_message deliveries drain immediately.",
+            "Never call ask_user, relay_session_input, or blocking dialog tools in coordinators or child sessions; report blockers asynchronously with numbered/lettered options and a concrete recommendation, end the turn, continue unrelated work, and never infer consent.",
             "Nothing auto-restarts after a machine reboot; re-arm watchers on coordinator startup.",
         ],
     }
@@ -4749,9 +6108,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="only_to",
         default=None,
         help="Report non-self posts (including ASK) only if the (TO: ...) block "
-        "names ALL or NAME via TO/CC/FYI, or if unaddressed (repeatable).",
+        "names ALL or NAME via TO/CC/FYI, or if unaddressed (repeatable; "
+        "NAME can be role, role@alias or role@host-<8hex>).",
     )
     parser.add_argument("--interval", type=int, default=60)
+    parser.add_argument("--timer-wake", action="store_true",
+                        help="Exit 1 with TIMER after a quiet --interval (use 600 for CoS).")
+    parser.add_argument("--nats-url", default=os.getenv("AGENT_NATS_URL", "nats://127.0.0.1:4222"))
+    parser.add_argument("--nats-subject", action="append",
+                        help="JetStream wake subject (repeatable; defaults to AGENT_NATS_SUBJECTS).")
     parser.add_argument("--max-seconds", type=int, default=3600)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--seed-id", type=int, default=None)
@@ -4788,7 +6153,49 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--bus-topic",
         default=None,
-        help="Override Plane 1 Azure Web PubSub bus topic (defaults to AGENT_BUS_TOPIC or board.<repo>.<issue>).",
+        help="Override Plane 1 Azure Web PubSub bus topic (defaults to board.<repo>.<issue>; ignores stale AGENT_BUS_TOPIC).",
+    )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help=(
+            "Print resolved repo/issue/board topic, webhook topic, key presence/fingerprints "
+            "(never secret values), and live --bus-spool-daemon helper status, exiting non-zero on drift."
+        ),
+    )
+    parser.add_argument(
+        "--extra-bus-topic",
+        action="append",
+        dest="extra_bus_topics",
+        default=None,
+        help=(
+            "Additional Plane 1 bus topic to subscribe to alongside the board and "
+            "webhook topics (repeatable, e.g. sms.cos.out). Payloads remain untrusted "
+            "zero-PII hints routed via source=<topic>."
+        ),
+    )
+    parser.add_argument(
+        "--on-bus-hint",
+        action="append",
+        dest="on_bus_hint",
+        default=None,
+        metavar="SOURCE=CMD",
+        help=(
+            "Repeatable deterministic pre-wake handler for a bus hint source "
+            "(e.g. voipms='python Email/scripts/sms_relay_processor.py --webhook-wake'). "
+            "Executed with shell=False and no untrusted payload interpolation. "
+            "Exit 0 suppresses BUS <source>; exit 20 requests agent wake; "
+            "other non-zero exits or timeouts fail-open to BUS <source>."
+        ),
+    )
+    parser.add_argument(
+        "--bus-hint-timeout",
+        type=int,
+        default=DEFAULT_BUS_HINT_TIMEOUT_SECONDS,
+        help=(
+            f"Hard wall-clock timeout in seconds for each --on-bus-hint subprocess "
+            f"(default: {DEFAULT_BUS_HINT_TIMEOUT_SECONDS})."
+        ),
     )
     parser.add_argument(
         "--no-bus",
@@ -4843,6 +6250,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Sender tag for --publish-wake envelopes.",
     )
     parser.add_argument(
+        "--rollover-to",
+        type=int,
+        default=None,
+        help="Optional target issue number for --publish-wake (publishes a kind=rollover wake).",
+    )
+    parser.add_argument(
+        "--rollover-check-interval",
+        type=int,
+        default=DEFAULT_ROLLOVER_CHECK_INTERVAL_SECONDS,
+        help=(
+            f"Seconds between periodic GitHub issue-metadata checks (conditional GET) "
+            f"for closed-board rollover and proactive comment-count alerts "
+            f"(default: {DEFAULT_ROLLOVER_CHECK_INTERVAL_SECONDS}; 0 disables periodic checks)."
+        ),
+    )
+    parser.add_argument(
+        "--rollover-threshold",
+        type=int,
+        default=DEFAULT_ROLLOVER_THRESHOLD,
+        help=(
+            f"Open-issue comment count threshold that emits a deduplicated "
+            f"HEALTH board.rollover ROLLOVER_SOON warning before GitHub's 2,500-comment cap "
+            f"(default: {DEFAULT_ROLLOVER_THRESHOLD}; 0 disables proactive alerts)."
+        ),
+    )
+    parser.add_argument(
         "--max-body-chars",
         type=int,
         default=DEFAULT_MAX_BODY_CHARS,
@@ -4866,7 +6299,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="pong_for",
         default=None,
         help=(
-            "Repeatable PING addressee identity for --auto-pong (e.g. cos@host-<8hex>), "
+            "Repeatable PING addressee identity for --auto-pong (role@alias or role@host-<8hex>), "
             "decoupled from --only-to delivery filtering so unfiltered coordinators can "
             "auto-pong only their own PINGs while receiving all board traffic."
         ),
@@ -4879,7 +6312,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--reply-host",
         default=None,
-        help="Anonymized host-<8hex> tag for --auto-pong headers (inferred from --pong-for/--only-to if omitted).",
+        help="Alias or host-<8hex> for --auto-pong headers (inferred from --pong-for/--only-to if omitted).",
     )
     parser.add_argument(
         "--ping-rate-limit",
@@ -4965,6 +6398,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional heartbeat state/fingerprint file path (defaults to <state>.heartbeat.json).",
     )
     args = parser.parse_args(argv)
+    if args.nats_subject is None:
+        args.nats_subject = [s.strip() for s in os.getenv("AGENT_NATS_SUBJECTS", "").split(",") if s.strip()]
     if args.interval < MIN_INTERVAL_SECONDS:
         parser.error(f"--interval must be at least {MIN_INTERVAL_SECONDS} seconds")
     if not 1 <= args.max_seconds <= MAX_WINDOW_SECONDS:
@@ -4979,14 +6414,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--ping-global-max must not be negative")
     if args.bus_spool_idle_seconds < 0:
         parser.error("--bus-spool-idle-seconds must not be negative")
+    if args.bus_hint_timeout < 1:
+        parser.error("--bus-hint-timeout must be at least 1 second")
+    try:
+        args.bus_hint_handlers = parse_bus_hint_specs(args.on_bus_hint)
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
+        args.extra_bus_topics = normalize_extra_bus_topics(args.extra_bus_topics)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.heartbeat_interval < 1:
         parser.error("--heartbeat-interval must be at least 1 second")
     if args.heartbeat_timeout < 1:
         parser.error("--heartbeat-timeout must be at least 1 second")
-    if args.reply_host is not None and not re.fullmatch(
-        r"host-[a-f0-9]{8}", args.reply_host.strip().lower()
-    ):
-        parser.error("--reply-host must match host-<8hex>")
+    if args.rollover_check_interval < 0:
+        parser.error("--rollover-check-interval must not be negative")
+    if args.rollover_threshold < 0:
+        parser.error("--rollover-threshold must not be negative")
+    if args.rollover_to is not None and args.rollover_to < 1:
+        parser.error("--rollover-to must be a positive issue number")
+    if args.reply_host is not None and not re.fullmatch(HOST_TAG_PATTERN, args.reply_host.strip().lower()):
+        parser.error("--reply-host must be a board alias or host-<8hex>")
+    for flag, targets in (("--only-to", args.only_to), ("--pong-for", args.pong_for)):
+        for target in targets or ():
+            _, sep, host = target.strip("` ").lower().partition("@")
+            if sep and not re.fullmatch(HOST_TAG_PATTERN, host):
+                parser.error(f"{flag} requires a board alias or host-<8hex> after @")
     if args.auto_pong:
         pong_targets = _resolve_pong_targets(
             tuple(args.only_to or ()),
@@ -4996,8 +6450,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         )
         if not pong_targets:
             parser.error(
-                "--auto-pong requires --pong-for <role>@host-<8hex>, "
-                "--reply-role + --reply-host, or --only-to <role>@host-<8hex>"
+                "--auto-pong requires --pong-for <role>@<host>, "
+                "--reply-role + --reply-host, or --only-to <role>@<host>"
             )
         _role, resolved_host = _infer_reply_identity(
             pong_targets,
@@ -5006,9 +6460,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         )
         if resolved_host is None:
             parser.error(
-                "--auto-pong requires a resolvable host-<8hex> tag via "
-                "--reply-host host-<8hex>, --pong-for <role>@host-<8hex>, "
-                "or --only-to <role>@host-<8hex>"
+                "--auto-pong requires a board alias or host-<8hex> via "
+                "--reply-host <host>, --pong-for <role>@<host>, "
+                "or --only-to <role>@<host>"
             )
     if args.heartbeat_alert_owner and args.heartbeat_alert_owner.strip():
         try:
@@ -5022,10 +6476,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error(str(exc))
     if args.print_child_prompts and not args.parent:
         parser.error("--print-child-prompts requires --parent <session-uri>")
+    if args.doctor:
+        conflicting = [
+            flag
+            for flag, active in (
+                ("--publish-wake", args.publish_wake),
+                ("--bus-spool-daemon", args.bus_spool_daemon),
+                ("--check-liveness", args.check_liveness),
+                ("--print-child-prompts", args.print_child_prompts),
+                ("--once", args.once),
+            )
+            if active
+        ]
+        if conflicting:
+            parser.error(
+                f"--doctor cannot be combined with {', '.join(conflicting)}"
+            )
     return args
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
+
     args = parse_args(argv)
     sessions = normalize_sessions(args.sessions)
     if not sessions and (args.print_child_prompts or (args.roles and not args.check_liveness)):
@@ -5070,26 +6547,42 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payloads, indent=2), flush=True)
         return 0
     if args.publish_wake:
-        publish_board_wake(
+        published = publish_board_wake(
             repo=args.repo,
             issue=args.issue,
             sender=args.sender,
             comment_id=args.comment_id,
             created_at=utc_now(),
             first_line=args.first_line,
+            rollover_to=args.rollover_to,
             topic=args.bus_topic,
         )
+        if args.rollover_to is not None and not published:
+            print(
+                f"ERROR board_watch: failed to publish rollover wake for "
+                f"{args.repo}#{args.issue} -> #{args.rollover_to}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return EXIT_ERROR
         return 0
     if args.bus_spool_daemon:
-        resolved_topic = (
-            args.bus_topic
-            or os.environ.get("AGENT_BUS_TOPIC", "").strip()
-            or default_bus_topic(args.repo, args.issue)
+        resolved_topic = resolve_bus_topic(
+            args.repo, args.issue, explicit_topic=args.bus_topic
         )
         return run_bus_spool_daemon(
             state_path=args.state,
             topic=resolved_topic,
             idle_seconds=args.bus_spool_idle_seconds,
+            extra_topics=args.extra_bus_topics,
+        )
+    if args.doctor:
+        return run_doctor(
+            repo=args.repo,
+            issue=args.issue,
+            state_path=args.state,
+            bus_topic=args.bus_topic,
+            extra_bus_topics=args.extra_bus_topics,
         )
     if args.check_liveness:
         if args.sleep:
@@ -5119,6 +6612,12 @@ def main(argv: list[str] | None = None) -> int:
         session_provided=bool(args.sessions),
         bus_topic=args.bus_topic,
         bus_enabled=not args.no_bus,
+        extra_bus_topics=args.extra_bus_topics,
+        bus_hint_handlers=args.bus_hint_handlers,
+        bus_hint_timeout=args.bus_hint_timeout,
+        nats_url=args.nats_url,
+        nats_subjects=tuple(args.nats_subject),
+        timer_wake=args.timer_wake,
         bus_spool=not args.no_bus_spool,
         bus_spool_idle_seconds=args.bus_spool_idle_seconds,
         max_body_chars=args.max_body_chars,
@@ -5137,6 +6636,9 @@ def main(argv: list[str] | None = None) -> int:
         heartbeat_timeout=args.heartbeat_timeout,
         heartbeat_role=args.heartbeat_role,
         heartbeat_alert_owner=args.heartbeat_alert_owner,
+        issue_fetcher=fetch_issue_metadata_http,
+        rollover_check_interval=args.rollover_check_interval,
+        rollover_threshold=args.rollover_threshold,
     )
 
 

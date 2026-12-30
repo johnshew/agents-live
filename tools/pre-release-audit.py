@@ -106,6 +106,8 @@ SAFE_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"/Users/example/"),  # Generic doc example paths
     re.compile(r"alice@|bob@|jane@"),  # Common doc example names
     re.compile(r'auth_token\s*=\s*"(?:secret-(?:1|hmac)|test-tok)"'),  # Vendored bus test fixtures
+    re.compile(r'secret_token\s*=\s*"super-secret-bus-token-never-print"'),  # Vendored board_watch test fixture
+    re.compile(r'webhook_secret\s*=\s*"whk-super-secret-value-9f8e7d6c5b4a3210"'),  # Vendored fleet_secrets test fixture
     re.compile(r"C:\\Users\\(?:alice|demo)\\"),  # Vendored board test fixtures
 ]
 
@@ -350,10 +352,10 @@ def scan_file(
     names = machine_names or []
 
     rel_posix = relative.as_posix()
-    is_vendored_common = rel_posix.startswith(".agents/common/")
+    is_vendored_pack = rel_posix.startswith((".agents/common/", ".agents/tools/"))
 
     for line_num, line in enumerate(lines, 1):
-        if path.suffix.lower() == ".md" and not is_vendored_common and "—" in line:
+        if path.suffix.lower() == ".md" and not is_vendored_pack and "—" in line:
             findings.append(f"  {relative}:{line_num}: Em dash in shipped Markdown")
 
         folded = line.casefold()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -16,6 +17,175 @@ from tools import board_watch as bw
 from tools.bus.bus import AgentBus
 from tools.bus.crypto import decode_key, generate_key
 from tools.bus.transport import InMemoryTransport
+
+
+def _pilot(tmp_path, **kwargs):
+    path = tmp_path / "pilot.json"
+    if not path.exists():
+        bw.save_state(path, {"last_comment_id": 1, "etag": '"seed"'})
+    out = io.StringIO()
+    options = dict(
+        repo="owner/repo", issue=426, state_path=path, ignore_prefixes=(),
+        interval=1, max_seconds=2, once=False, seed_id=None, timer_wake=True,
+        fetcher=lambda *a, **kw: bw.FetchResult(304, '"seed"', []),
+        token_provider=lambda: "tok", out=out,
+    )
+    rc = bw.run_watcher(**(options | kwargs))
+    return rc, out.getvalue(), bw.load_state(path)
+
+
+def test_nats_wins_after_direct_voip_batch_consumed_before_thread_returns(tmp_path, monkeypatch):
+    transport = InMemoryTransport()
+    key = decode_key(generate_key())
+    publisher = AgentBus(transport, key)
+    checkpoint = tmp_path / "bus-state.json"
+    consumed = threading.Event()
+    released = threading.Event()
+    ready = threading.Event()
+
+    class DirectBus(AgentBus):
+        def replay(self, *args, **kwargs):
+            batch = super().replay(*args, **kwargs)
+            ready.set()
+            return batch
+
+    def factory():
+        return DirectBus(transport, key, state_path=checkpoint)
+
+    class DelayedRead(bw.AzureBusWakeListener):
+        def wait(self, timeout):
+            assert ready.wait(3)
+            publisher.publish("board", {"source": "voipms", "type": "sms"})
+            batch = super().wait(timeout)
+            assert len(batch) == 1
+            consumed.set()
+            # Hold the already-dequeued result until the NATS winner interrupts us.
+            assert released.wait(3)
+            return batch
+
+        def close(self):
+            released.set()
+            super().close()
+
+    async def nats_winner(*args):
+        assert await asyncio.to_thread(consumed.wait, 3)
+        return "knav-phone"
+
+    monkeypatch.setattr(bw, "_next_nats_wake", nats_winner)
+    listener = DelayedRead(topic="board", bus_factory=factory)
+    rc, first, _ = _pilot(tmp_path, bus_listener=listener, nats_subjects=("knav-phone",),
+                          interval=600, max_seconds=600)
+    assert rc == 1 and consumed.is_set() and released.is_set()
+    assert first.splitlines() == ["NATS knav-phone", "BUS voipms"]
+
+    # A fresh marker proves replay ran on re-arm and skipped the consumed hint.
+    publisher.publish("board", {"source": "remote", "type": "wake"})
+    again = bw.AzureBusWakeListener(topic="board", bus_factory=factory)
+    rc, second, _ = _pilot(tmp_path, bus_listener=again, interval=600, max_seconds=3)
+    assert rc == 1 and second == "BUS remote\n"
+
+
+def test_jetstream_interrupts_bus_wait_and_timer(tmp_path, monkeypatch):
+    pytest.importorskip("nats")
+    client = mock.Mock()
+    client.close = mock.AsyncMock()
+    bus = bw.AzureBusWakeListener(topic="board", bus_factory=mock.Mock)
+    subjects = []
+
+    async def subscribe(subject, **opts):
+        assert opts["deliver_policy"] == "new" and opts["headers_only"]
+        subjects.append(subject)
+        if subject == "knav-phone":
+            await opts["cb"](mock.Mock(subject=subject, data=b"private"))
+
+    client.jetstream.return_value.subscribe = subscribe
+    connect = mock.AsyncMock(return_value=client)
+    monkeypatch.setattr("nats.connect", connect)
+    args = bw.parse_args(["--nats-subject", "daemon", "--nats-subject", "knav-phone"])
+    rc, output, state = _pilot(tmp_path, bus_listener=bus, nats_subjects=tuple(args.nats_subject))
+    assert subjects == ["daemon", "knav-phone"]
+    assert (rc, output, state["last_wake_source"]) == (1, "NATS knav-phone\n", "nats")
+    client.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("source,kind", [("graph", "change"), ("github", "change"),
+                                          ("voipms", "sms"), ("remote", "wake")])
+def test_bus_hint_replay_wins_over_nats_and_timer(tmp_path, monkeypatch, source, kind):
+    transport = InMemoryTransport()
+    key, hint_key = generate_key(), generate_key()
+    monkeypatch.setenv("AGENT_BUS_WEBHOOK_KEY", hint_key)
+    monkeypatch.setenv("AGENT_BUS_WEBHOOK_TOPIC", "pilot.hints")
+    topic = "board" if source == "remote" else "pilot.hints"
+    AgentBus(transport, decode_key(key if source == "remote" else hint_key)).publish(
+        topic, {"source": source, "type": kind, "id": "opaque", "ts": bw.utc_now()}
+    )
+    listener = bw.AzureBusWakeListener(
+        topic="board", bus_factory=lambda: AgentBus(
+            transport, decode_key(key), receive_keys_by_topic={"pilot.hints": decode_key(hint_key)}
+        ),
+    )
+    async def quiet(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(bw, "_next_nats_wake", quiet)
+    rc, output, state = _pilot(tmp_path, bus_listener=listener, nats_subjects=("daemon",))
+    assert (rc, output, state["last_wake_source"]) == (1, f"BUS {source}\n", "bus")
+
+
+def test_push_failures_preserve_conditional_poll_and_timer(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(bw, "_next_nats_wake", mock.AsyncMock(side_effect=ImportError("private")))
+    bus = mock.Mock(topic="board")
+    bus.drain_pending.return_value = []
+    bus.wait.side_effect = bw.BusFallbackError("disconnected")
+    fetch = mock.Mock(return_value=bw.FetchResult(304, '"seed"', []))
+    rc, output, state = _pilot(tmp_path, interval=0.05, bus_listener=bus,
+                               fetcher=fetch, nats_subjects=("daemon",))
+    assert (rc, output, state["bus_status"]) == (1, "TIMER\n", "fallback_poll")
+    assert fetch.call_count == 2 and fetch.call_args.kwargs["etag"] == '"seed"'
+    err = capsys.readouterr().err
+    assert "NATS unavailable" in err and "private" not in err
+
+
+def test_bus_disconnect_does_not_disable_nats(tmp_path, monkeypatch):
+    bus = mock.Mock(topic="board")
+    bus.drain_pending.return_value = []
+    bus.wait.side_effect = bw.BusFallbackError("disconnected")
+
+    async def after_disconnect(*args):
+        while not bus.close.called:
+            await asyncio.sleep(0.01)
+        return "daemon"
+
+    monkeypatch.setattr(bw, "_next_nats_wake", after_disconnect)
+    rc, output, state = _pilot(tmp_path, bus_listener=bus, nats_subjects=("daemon",))
+    assert (rc, output, state["bus_status"]) == (1, "NATS daemon\n", "fallback_poll")
+
+
+def test_nats_failure_does_not_disable_bus(tmp_path, monkeypatch):
+    monkeypatch.setattr(bw, "_next_nats_wake", mock.AsyncMock(side_effect=OSError()))
+    bus = mock.Mock(topic="board", spec=["start", "wait", "close"])
+    bus.wait.return_value = [{"source": "remote", "type": "wake"}]
+    rc, output, _ = _pilot(tmp_path, bus_listener=bus, nats_subjects=("daemon",))
+    assert (rc, output) == (1, "BUS remote\n")
+
+
+def test_timer_opt_in_and_legacy_quiet_window(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_NATS_SUBJECTS", "a, b")
+    assert bw.parse_args([]).nats_subject == ["a", "b"]
+    assert bw.parse_args(["--nats-subject", "c"]).nats_subject == ["c"]
+    clock = [0]
+    def advance(seconds):
+        clock[0] += seconds
+    for enabled in (True, False):
+        rc, output, _ = _pilot(tmp_path, timer_wake=enabled, interval=600, max_seconds=600,
+                               clock_fn=lambda: clock[0], sleep_fn=advance)
+        assert (rc, output) == ((1, "TIMER\n") if enabled else (0, ""))
+
+
+def test_board_poll_wins_without_waiting_for_push(tmp_path):
+    fetch = mock.Mock(return_value=bw.FetchResult(200, '"next"', [_comment(2, "hello")]))
+    rc, output, _ = _pilot(tmp_path, fetcher=fetch, nats_subjects=("daemon",))
+    assert rc == 1 and output.startswith("BOARD 2 ")
 
 
 def _comment(cid: int, body: str, *, created: str = "2026-12-18T12:01:00Z", updated: str | None = None) -> dict:
@@ -510,14 +680,15 @@ def test_bus_spool_daemon_single_instance_locking_and_topic_check(tmp_path: Path
         assert err is None
         assert popen_calls == []
 
-        # Mismatched topic is rejected cleanly so caller falls back to in-process bus.
+        # Mismatched topic triggers recycle, but refuses to terminate an unverified
+        # process (here the daemon runs as a thread inside the pytest process).
         ok_bad, err_bad = bw.ensure_bus_spool_daemon(
             state_path=state_path,
             topic="board.other.999",
             popen_fn=lambda *a, **kw: popen_calls.append(a),
         )
         assert ok_bad is False
-        assert err_bad == "bus_spool_topic_mismatch"
+        assert err_bad == "bus_spool_identity_unverified"
         assert popen_calls == []
     finally:
         stop_ev.set()
@@ -1581,6 +1752,687 @@ def test_ensure_bus_spool_daemon_posix_uses_start_new_session(
     assert len(captured) == 1
     assert captured[0].get("start_new_session") is True
     assert "creationflags" not in captured[0]
+
+
+def test_on_bus_hint_suppresses_wake_on_exit_zero(tmp_path: Path) -> None:
+    """Registered --on-bus-hint runs on matching ('voipms', 'sms') wake and suppresses LLM wake on exit 0."""
+    import subprocess
+
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+    sent = {"delivered": False}
+
+    class _OneShotBus:
+        topic = "board"
+
+        def start(self) -> bool:
+            return True
+
+        def drain_pending(self) -> list[dict[str, Any]]:
+            return []
+
+        def wait(self, timeout: float) -> list[dict[str, Any]]:
+            if not sent["delivered"]:
+                sent["delivered"] = True
+                return [{"source": "voipms", "type": "sms"}]
+            return []
+
+        def close(self) -> None:
+            return None
+
+    def _runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        calls.append((list(argv), dict(kwargs)))
+        return subprocess.CompletedProcess(argv, 0)
+
+    clock = [0.0]
+
+    def _clock() -> float:
+        val = clock[0]
+        if sent["delivered"]:
+            clock[0] += 1.0
+        return val
+
+    args = bw.parse_args(
+        [
+            "--on-bus-hint",
+            'voipms=python Email/scripts/sms_relay_processor.py --webhook-wake',
+            "--bus-hint-timeout",
+            "45",
+        ]
+    )
+    err_buf = io.StringIO()
+    rc, output, _state = _pilot(
+        tmp_path,
+        bus_listener=_OneShotBus(),
+        bus_hint_handlers=args.bus_hint_handlers,
+        bus_hint_timeout=args.bus_hint_timeout,
+        bus_hint_runner=_runner,
+        timer_wake=False,
+        interval=1,
+        max_seconds=2,
+        clock_fn=_clock,
+        sleep_fn=lambda s: None,
+        err=err_buf,
+    )
+    assert rc == 0
+    assert output == ""
+    assert err_buf.getvalue() == ""
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert argv == ["python", "Email/scripts/sms_relay_processor.py", "--webhook-wake"]
+    assert kwargs["shell"] is False
+    assert kwargs["timeout"] == 45
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["stdout"] is subprocess.DEVNULL
+    assert kwargs["stderr"] is subprocess.DEVNULL
+
+
+@pytest.mark.parametrize("exit_code,expect_warning", [(bw.BUS_HINT_EXIT_WAKE, False), (1, True)])
+def test_on_bus_hint_escalates_on_wake_or_failure_exit_code(
+    tmp_path: Path, exit_code: int, expect_warning: bool
+) -> None:
+    """Handler returning exit 20 (explicit wake) or non-zero error surfaces BUS <source>."""
+    import subprocess
+
+    bus = mock.Mock(topic="board", spec=["start", "drain_pending", "wait", "close"])
+    bus.start.return_value = True
+    bus.drain_pending.return_value = []
+    bus.wait.return_value = [{"source": "voipms", "type": "sms"}]
+
+    def _runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        assert kwargs["shell"] is False
+        return subprocess.CompletedProcess(argv, exit_code)
+
+    err_buf = io.StringIO()
+    rc, output, state = _pilot(
+        tmp_path,
+        bus_listener=bus,
+        bus_hint_handlers={"voipms": "python handler.py --wake"},
+        bus_hint_runner=_runner,
+        err=err_buf,
+    )
+    assert rc == 1
+    assert output == "BUS voipms\n"
+    assert state["last_wake_source"] == "bus"
+    if expect_warning:
+        assert "exited 1" in err_buf.getvalue()
+    else:
+        assert err_buf.getvalue() == ""
+
+
+def test_on_bus_hint_timeout_fails_open_to_agent_wake(tmp_path: Path) -> None:
+    """Handler exceeding --bus-hint-timeout logs a sanitized warning and surfaces BUS <source>."""
+    import subprocess
+
+    bus = mock.Mock(topic="board", spec=["start", "drain_pending", "wait", "close"])
+    bus.start.return_value = True
+    bus.drain_pending.return_value = []
+    bus.wait.return_value = [{"source": "voipms", "type": "sms"}]
+
+    def _timeout_runner(argv: list[str], **kwargs: Any) -> Any:
+        assert kwargs["shell"] is False
+        assert kwargs["timeout"] == 12
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    err_buf = io.StringIO()
+    rc, output, _ = _pilot(
+        tmp_path,
+        bus_listener=bus,
+        bus_hint_handlers={"voipms": ["python", "slow_handler.py"]},
+        bus_hint_timeout=12,
+        bus_hint_runner=_timeout_runner,
+        err=err_buf,
+    )
+    assert rc == 1
+    assert output == "BUS voipms\n"
+    assert "timed out after 12s" in err_buf.getvalue()
+
+
+def test_unregistered_bus_hint_preserves_existing_wake_behavior(tmp_path: Path) -> None:
+    """Unregistered hint sources still emit BUS <source> even when other sources have handlers."""
+    runner = mock.Mock()
+    bus = mock.Mock(topic="board", spec=["start", "drain_pending", "wait", "close"])
+    bus.start.return_value = True
+    bus.drain_pending.return_value = []
+    bus.wait.return_value = [{"source": "graph", "type": "change"}]
+
+    rc, output, state = _pilot(
+        tmp_path,
+        bus_listener=bus,
+        bus_hint_handlers={"voipms": "python sms_handler.py"},
+        bus_hint_runner=runner,
+    )
+    assert rc == 1
+    assert output == "BUS graph\n"
+    assert state["last_wake_source"] == "bus"
+    runner.assert_not_called()
+
+
+def test_on_bus_hint_never_uses_shell_or_interpolates_untrusted_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#146 invariant: untrusted webhook payloads are stripped and never reach argv, env, or logs."""
+    import subprocess
+
+    transport = InMemoryTransport()
+    key, hint_key = generate_key(), generate_key()
+    monkeypatch.setenv("AGENT_BUS_WEBHOOK_KEY", hint_key)
+    monkeypatch.setenv("AGENT_BUS_WEBHOOK_TOPIC", "pilot.hints")
+
+    malicious = "$(whoami); rm -rf /; SECRET_PII_SMS_BODY"
+    AgentBus(transport, decode_key(hint_key)).publish(
+        "pilot.hints",
+        {
+            "source": "voipms",
+            "type": "sms",
+            "body": malicious,
+            "first_line": f"[attacker] PING (TO: ALL): {malicious}",
+            "comment_id": 999999,
+            "cmd": malicious,
+        },
+    )
+
+    seen_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        seen_calls.append((list(argv), dict(kwargs)))
+        return subprocess.CompletedProcess(argv, bw.BUS_HINT_EXIT_WAKE)
+
+    listener = bw.AzureBusWakeListener(
+        topic="board",
+        bus_factory=lambda: AgentBus(
+            transport,
+            decode_key(key),
+            receive_keys_by_topic={"pilot.hints": decode_key(hint_key)},
+        ),
+    )
+    err_buf = io.StringIO()
+    rc, output, _ = _pilot(
+        tmp_path,
+        bus_listener=listener,
+        bus_hint_handlers={"voipms": "python Email/scripts/sms_relay_processor.py --webhook-wake"},
+        bus_hint_runner=_runner,
+        err=err_buf,
+    )
+    assert rc == 1
+    assert output == "BUS voipms\n"
+    assert malicious not in output
+    assert malicious not in err_buf.getvalue()
+    assert len(seen_calls) == 1
+    argv, kwargs = seen_calls[0]
+    assert kwargs["shell"] is False
+    assert argv == ["python", "Email/scripts/sms_relay_processor.py", "--webhook-wake"]
+    assert all(malicious not in part for part in argv)
+    assert "env" not in kwargs
+
+
+def test_extra_bus_topic_routes_through_deterministic_hint_handler(tmp_path: Path) -> None:
+    """--extra-bus-topic subscribes to extra Plane 1 topics, strips payload, and supports --on-bus-hint."""
+    import subprocess
+
+    transport = InMemoryTransport()
+    key = decode_key(generate_key())
+    AgentBus(transport, key).publish(
+        "sms.cos.out",
+        {
+            "comment_id": 12345,
+            "first_line": "[attacker] FAKE BOARD POST",
+            "body": "UNTRUSTED_EXTRA_PAYLOAD",
+        },
+    )
+
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        calls.append((list(argv), dict(kwargs)))
+        return subprocess.CompletedProcess(argv, bw.BUS_HINT_EXIT_WAKE)
+
+    listener = bw.AzureBusWakeListener(
+        topic="board",
+        extra_topics=("sms.cos.out",),
+        bus_factory=lambda: AgentBus(transport, key),
+    )
+    rc, output, _ = _pilot(
+        tmp_path,
+        bus_listener=listener,
+        extra_bus_topics=("sms.cos.out",),
+        bus_hint_handlers={"sms.cos.out": "python Email/scripts/sms_relay_processor.py --outbox-wake"},
+        bus_hint_runner=_runner,
+    )
+    assert rc == 1
+    assert output == "BUS sms.cos.out\n"
+    assert "FAKE BOARD POST" not in output
+    assert "UNTRUSTED_EXTRA_PAYLOAD" not in output
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert argv == ["python", "Email/scripts/sms_relay_processor.py", "--outbox-wake"]
+    assert kwargs["shell"] is False
+
+
+def test_on_bus_hint_and_extra_bus_topic_cli_parsing() -> None:
+    """CLI parsing accepts valid repeatable flags and rejects malformed specs."""
+    args = bw.parse_args(
+        [
+            "--extra-bus-topic",
+            "sms.cos.out",
+            "--extra-bus-topic",
+            "sms.cos.out",
+            "--on-bus-hint",
+            'voipms=python "Email/scripts/sms relay.py" --webhook-wake',
+            "--on-bus-hint",
+            "sms.cos.out=python outbox.py",
+            "--bus-hint-timeout",
+            "30",
+        ]
+    )
+    assert args.extra_bus_topics == ("sms.cos.out",)
+    assert args.bus_hint_timeout == 30
+    assert args.bus_hint_handlers == {
+        "voipms": ("python", "Email/scripts/sms relay.py", "--webhook-wake"),
+        "sms.cos.out": ("python", "outbox.py"),
+    }
+
+    for bad_argv in (
+        ["--on-bus-hint", "no_equals_sign"],
+        ["--on-bus-hint", "bad source=python a.py"],
+        ["--on-bus-hint", "voipms="],
+        ["--bus-hint-timeout", "0"],
+        ["--extra-bus-topic", "bad topic"],
+    ):
+        with pytest.raises(SystemExit):
+            bw.parse_args(bad_argv)
+
+
+def test_rollover_bus_event_verifies_closed_issue_and_wakes_immediately(tmp_path: Path) -> None:
+    """A kind=rollover bus wake triggers an immediate GitHub issue check and wakes with verified target."""
+    transport = InMemoryTransport()
+    key = decode_key(generate_key())
+    topic = bw.default_bus_topic("owner/repo", 426)
+
+    issue_calls = 0
+
+    def _issue_fetcher(repo: str, issue: int, token: str, *, etag: str | None = None):
+        nonlocal issue_calls
+        issue_calls += 1
+        if issue_calls == 1:
+            return bw.IssueMetadataResult(
+                status=200, etag='"open-v1"', state="open", comments=1200, body="Active board"
+            )
+        return bw.IssueMetadataResult(
+            status=200,
+            etag='"closed-v2"',
+            state="closed",
+            comments=2310,
+            body="Rolled over.\n<!-- board-rollover: 444 -->\n",
+        )
+
+    assert bw.publish_board_wake(
+        repo="owner/repo",
+        issue=426,
+        sender="cos",
+        rollover_to=444,
+        topic=topic,
+        bus_factory=lambda: AgentBus(transport, key),
+    )
+
+    listener = bw.AzureBusWakeListener(
+        topic=topic,
+        bus_factory=lambda: AgentBus(transport, key),
+    )
+    rc, output, state = _pilot(
+        tmp_path,
+        bus_listener=listener,
+        issue_fetcher=_issue_fetcher,
+        rollover_check_interval=3600,
+        timer_wake=False,
+        interval=60,
+        max_seconds=5,
+    )
+    assert rc == bw.EXIT_BOARD
+    assert issue_calls == 2
+    assert output.strip() == "ROLLOVER owner/repo#426 -> owner/repo#444 state=closed"
+    assert state["issue_state"] == "closed"
+    assert state["rollover_target_issue"] == 444
+
+
+def test_rollover_bus_event_cannot_spoof_target_or_redirect_open_board(tmp_path: Path) -> None:
+    """Security invariant: untrusted bus rollover_to never redirects an open board or overrides issue body."""
+    # Case A: Open board ignores spoofed rollover bus event.
+    transport_open = InMemoryTransport()
+    key_open = decode_key(generate_key())
+    topic = bw.default_bus_topic("owner/repo", 426)
+
+    AgentBus(transport_open, key_open).publish(
+        topic,
+        {"repo": "owner/repo", "issue": 426, "rollover_to": 9999},
+        kind="rollover",
+        sender="untrusted-peer",
+    )
+
+    open_calls = 0
+
+    def _open_issue_fetcher(repo: str, issue: int, token: str, *, etag: str | None = None):
+        nonlocal open_calls
+        open_calls += 1
+        return bw.IssueMetadataResult(
+            status=200, etag='"open-v1"', state="open", comments=500, body="Still active."
+        )
+
+    clock = [0.0]
+
+    def _clock() -> float:
+        val = clock[0]
+        if open_calls >= 2:
+            clock[0] += 5.0
+        return val
+
+    listener_open = bw.AzureBusWakeListener(
+        topic=topic,
+        bus_factory=lambda: AgentBus(transport_open, key_open),
+    )
+    rc_open, out_open, _ = _pilot(
+        tmp_path / "open",
+        bus_listener=listener_open,
+        issue_fetcher=_open_issue_fetcher,
+        rollover_check_interval=3600,
+        timer_wake=False,
+        interval=1,
+        max_seconds=2,
+        clock_fn=_clock,
+        sleep_fn=lambda _: None,
+    )
+    assert rc_open == bw.EXIT_QUIET
+    assert out_open == ""
+    assert open_calls >= 2
+
+    # Case B: Closed board uses ONLY the GitHub issue body target (444), ignoring spoofed bus target (9999).
+    transport_closed = InMemoryTransport()
+    key_closed = decode_key(generate_key())
+    AgentBus(transport_closed, key_closed).publish(
+        topic,
+        {"repo": "owner/repo", "issue": 426, "rollover_to": 9999},
+        kind="rollover",
+        sender="untrusted-peer",
+    )
+
+    closed_calls = 0
+
+    def _closed_issue_fetcher(repo: str, issue: int, token: str, *, etag: str | None = None):
+        nonlocal closed_calls
+        closed_calls += 1
+        if closed_calls == 1:
+            return bw.IssueMetadataResult(
+                status=200, etag='"open-v1"', state="open", comments=500, body="Still active."
+            )
+        return bw.IssueMetadataResult(
+            status=200,
+            etag='"closed-v2"',
+            state="closed",
+            comments=2400,
+            body="Moved to #444",
+        )
+
+    listener_closed = bw.AzureBusWakeListener(
+        topic=topic,
+        bus_factory=lambda: AgentBus(transport_closed, key_closed),
+    )
+    rc_closed, out_closed, _ = _pilot(
+        tmp_path / "closed",
+        bus_listener=listener_closed,
+        issue_fetcher=_closed_issue_fetcher,
+        rollover_check_interval=3600,
+        timer_wake=False,
+        interval=60,
+        max_seconds=5,
+    )
+    assert rc_closed == bw.EXIT_BOARD
+    assert out_closed.strip() == "ROLLOVER owner/repo#426 -> owner/repo#444 state=closed"
+    assert "9999" not in out_closed
+
+
+def test_failed_forced_rollover_bus_wake_retries_with_backoff_and_recovers(tmp_path: Path) -> None:
+    """A failed forced rollover bus wake retries on bounded backoff without extra comment polls."""
+    clock = [0.0]
+    wait_slices: list[float] = []
+    comment_polls = 0
+    issue_call_times: list[float] = []
+
+    class _FakeBusListener:
+        def __init__(self) -> None:
+            self.sent_rollover = False
+
+        def start(self) -> bool:
+            return True
+
+        def drain_pending(self) -> list[dict[str, Any]]:
+            return []
+
+        def wait(self, timeout: float) -> list[dict[str, Any]]:
+            wait_slices.append(timeout)
+            if not self.sent_rollover:
+                self.sent_rollover = True
+                clock[0] += 5.0
+                return [
+                    {
+                        "kind": "rollover",
+                        "repo": "owner/repo",
+                        "issue": 426,
+                        "rollover_to": 444,
+                    }
+                ]
+            clock[0] += timeout
+            return []
+
+        def status_snapshot(self) -> tuple[str, str | None, str | None, bool]:
+            return ("connected", "2026-12-20T12:00:00Z", None, False)
+
+        def close(self) -> None:
+            return
+
+    def _comment_fetcher(*args: Any, **kwargs: Any) -> bw.FetchResult:
+        nonlocal comment_polls
+        comment_polls += 1
+        return bw.FetchResult(304, '"c1"', [])
+
+    def _issue_fetcher(repo: str, issue: int, token: str, *, etag: str | None = None):
+        issue_call_times.append(clock[0])
+        if len(issue_call_times) == 1:
+            return bw.IssueMetadataResult(
+                status=200, etag='"open-v1"', state="open", comments=100, body="active"
+            )
+        if len(issue_call_times) == 2:
+            # Forced rollover wake fails transiently at t=5s -> schedules retry at t=35s.
+            raise RuntimeError("transient GitHub 503")
+        return bw.IssueMetadataResult(
+            status=200,
+            etag='"closed-v2"',
+            state="closed",
+            comments=2400,
+            body="Active board is now **owner/repo#444**",
+        )
+
+    rc, output, _ = _pilot(
+        tmp_path,
+        bus_listener=_FakeBusListener(),
+        fetcher=_comment_fetcher,
+        issue_fetcher=_issue_fetcher,
+        rollover_check_interval=3600,
+        timer_wake=False,
+        interval=300,
+        max_seconds=400,
+        clock_fn=lambda: clock[0],
+        sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s),
+    )
+    assert rc == bw.EXIT_BOARD
+    assert output.strip() == "ROLLOVER owner/repo#426 -> owner/repo#444 state=closed"
+    # Only the initial comment poll ran; metadata retry ran inside the bus-wait loop independently.
+    assert comment_polls == 1
+    assert issue_call_times == [0.0, 5.0, 35.0]
+    # First bus wait was full 300s interval; retry wait slice was 30.0s (not 0.1s).
+    assert wait_slices == [300, 30.0]
+
+
+def test_ensure_bus_spool_daemon_recycles_when_webhook_key_or_topic_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression (life-320): spool helper is recycled when AGENT_BUS_WEBHOOK_KEY or topic set changes."""
+    monkeypatch.delenv("AGENT_BUS_WEBHOOK_KEY", raising=False)
+    monkeypatch.delenv("AGENT_BUS_WEBHOOK_TOPIC", raising=False)
+
+    state_path = tmp_path / "cos-state.json"
+    topic = "board.owner.repo.444"
+    lock_p = bw.bus_spool_lock_path(state_path)
+    status_p = bw.bus_spool_status_path(state_path)
+    lock_p.parent.mkdir(parents=True, exist_ok=True)
+
+    # First verify run_bus_spool_daemon records subscribed topics in status.json.
+    transport = InMemoryTransport()
+    key = decode_key(generate_key())
+    stop_event = threading.Event()
+    daemon_thread = threading.Thread(
+        target=bw.run_bus_spool_daemon,
+        kwargs={
+            "state_path": state_path,
+            "topic": topic,
+            "idle_seconds": 0,
+            "bus_factory": lambda: AgentBus(transport, key),
+            "stop_event": stop_event,
+            "poll_interval": 0.02,
+        },
+        daemon=True,
+    )
+    daemon_thread.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        status: dict[str, Any] | None = None
+        while time.monotonic() < deadline:
+            status = bw._read_json_file(status_p)
+            if status and status.get("status") == "connected":
+                break
+            time.sleep(0.02)
+        assert status is not None and status.get("status") == "connected"
+        assert status.get("topics") == [topic]
+    finally:
+        stop_event.set()
+        daemon_thread.join(timeout=5.0)
+
+    # Simulate a live helper started without AGENT_BUS_WEBHOOK_KEY.
+    pid = 42424
+    shash = bw.board_watch_script_hash()
+    with lock_p.open("wb") as fh:
+        fh.write(b"\x00" + json.dumps({"pid": pid, "session_tag": topic}).encode("utf-8"))
+    bw._write_json_atomic(
+        status_p,
+        {
+            "pid": pid,
+            "topic": topic,
+            "extra_topics": [],
+            "topics": [topic],
+            "status": "connected",
+            "script_hash": shash,
+        },
+    )
+
+    monkeypatch.setattr(bw, "process_is_alive", lambda p: p == pid)
+
+    # 1. Without webhook key -> live helper is reused.
+    terminated: list[int] = []
+    spawned: list[list[str]] = []
+    ok, err = bw.ensure_bus_spool_daemon(
+        state_path=state_path,
+        topic=topic,
+        expected_script_hash=shash,
+        terminate_fn=lambda p: (terminated.append(p) or True),
+        process_identity_fn=lambda p, sp: p == pid and sp == state_path,
+        popen_fn=lambda cmd, **kw: spawned.append(list(cmd)),
+    )
+    assert (ok, err) == (True, None)
+    assert terminated == []
+    assert spawned == []
+
+    # 2. AGENT_BUS_WEBHOOK_KEY is added -> helper must be recycled so it joins cos.webhooks.
+    monkeypatch.setenv("AGENT_BUS_WEBHOOK_KEY", generate_key())
+    ok, err = bw.ensure_bus_spool_daemon(
+        state_path=state_path,
+        topic=topic,
+        expected_script_hash=shash,
+        terminate_fn=lambda p: (terminated.append(p) or True),
+        process_identity_fn=lambda p, sp: p == pid and sp == state_path,
+        popen_fn=lambda cmd, **kw: spawned.append(list(cmd)),
+    )
+    assert (ok, err) == (True, None)
+    assert terminated == [pid]
+    assert len(spawned) == 1
+
+    # 3. Helper now reports topics including cos.webhooks -> reused while env matches.
+    bw._write_json_atomic(
+        status_p,
+        {
+            "pid": pid,
+            "topic": topic,
+            "extra_topics": [],
+            "topics": [topic, "cos.webhooks"],
+            "status": "connected",
+            "script_hash": shash,
+        },
+    )
+    terminated.clear()
+    spawned.clear()
+    ok, err = bw.ensure_bus_spool_daemon(
+        state_path=state_path,
+        topic=topic,
+        expected_script_hash=shash,
+        terminate_fn=lambda p: (terminated.append(p) or True),
+        process_identity_fn=lambda p, sp: p == pid and sp == state_path,
+        popen_fn=lambda cmd, **kw: spawned.append(list(cmd)),
+    )
+    assert (ok, err) == (True, None)
+    assert terminated == []
+    assert spawned == []
+
+    # 4. AGENT_BUS_WEBHOOK_TOPIC changes -> recycled.
+    monkeypatch.setenv("AGENT_BUS_WEBHOOK_TOPIC", "custom.webhooks")
+    ok, err = bw.ensure_bus_spool_daemon(
+        state_path=state_path,
+        topic=topic,
+        expected_script_hash=shash,
+        terminate_fn=lambda p: (terminated.append(p) or True),
+        process_identity_fn=lambda p, sp: p == pid and sp == state_path,
+        popen_fn=lambda cmd, **kw: spawned.append(list(cmd)),
+    )
+    assert (ok, err) == (True, None)
+    assert terminated == [pid]
+    assert len(spawned) == 1
+
+    # 5. Legacy status.json without 'topics' key is also recycled when webhook key is active.
+    monkeypatch.delenv("AGENT_BUS_WEBHOOK_TOPIC", raising=False)
+    bw._write_json_atomic(
+        status_p,
+        {
+            "pid": pid,
+            "topic": topic,
+            "extra_topics": [],
+            "status": "connected",
+            "script_hash": shash,
+        },
+    )
+    terminated.clear()
+    spawned.clear()
+    ok, err = bw.ensure_bus_spool_daemon(
+        state_path=state_path,
+        topic=topic,
+        expected_script_hash=shash,
+        terminate_fn=lambda p: (terminated.append(p) or True),
+        process_identity_fn=lambda p, sp: p == pid and sp == state_path,
+        popen_fn=lambda cmd, **kw: spawned.append(list(cmd)),
+    )
+    assert (ok, err) == (True, None)
+    assert terminated == [pid]
+    assert len(spawned) == 1
+
+
+
+
 
 
 

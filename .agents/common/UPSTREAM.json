@@ -1,40 +1,40 @@
 {
   "upstream_repo": "johnshew/agent-standards",
-  "synced_sha": "9b565e77f746ca2cb9fd645f70d8be1209e04ae0",
-  "synced_at_utc": "2026-12-24T05:29:34Z",
+  "synced_sha": "b5eb82df014561ffbad5e3d9d090dd8a00833f74",
+  "synced_at_utc": "2026-12-30T05:52:58Z",
   "wave": 1,
   "files": {
     "common/README.md": {
       "local_path": ".agents/common/README.md",
-      "sha256": "a3ccb00cb932746929c1e0527932df3e2cb5e12aca6b4efce60a4e9982f03b31"
+      "sha256": "8f59422e61387ae62b6b18d8b54ebea2bd457f7be369991757b2a8acd6189ae0"
     },
     "common/core-principles.md": {
       "local_path": ".agents/common/core-principles.md",
-      "sha256": "fe53e841862979f762d5ae23015763246467dc21394148c9edb1999e7c1ef19b"
+      "sha256": "a8f6272fd0a58b81968cafa64f5d60b5464d3935258cb87b930298bf992d9c19"
     },
     "common/decisions.md": {
       "local_path": ".agents/common/decisions.md",
-      "sha256": "105f706a12efc9a230ca5206a9365b6158aa536a172789602487822599f774a4"
+      "sha256": "ca92146b49becee9ff821825e81f1cc672baf88f82a2fba2714e4c58c274c703"
     },
     "common/board.md": {
       "local_path": ".agents/common/board.md",
-      "sha256": "eef52d697e478e03b185dbe5ff5d974baa269feb7a56b07af0e987fa4667e9a2"
+      "sha256": "1ea704a406d6e0b3353b5fb9beeafe6d45651a521b0f7ce5a0e1e86b1883b6c3"
     },
     "common/delegation-and-slices.md": {
       "local_path": ".agents/common/delegation-and-slices.md",
-      "sha256": "a69f73aa65341e024862ea28b19302a9c2255219e49c1f69afe48880f8384e38"
+      "sha256": "8496600f6f412812a418fd0104ec5f2a74851b4fa350c3af8df5943f526fe1fe"
     },
     "common/instructions-structure.md": {
       "local_path": ".agents/common/instructions-structure.md",
-      "sha256": "2be8175a2c3410e80fc5c45f025ecd8cefa941fa12769fa5037bd0463c3a399d"
+      "sha256": "7a1e3cc43501fc3e467cfef485188665239ac88adc7d66d019b9a675d320ccb3"
     },
     "common/metrics-and-loops.md": {
       "local_path": ".agents/common/metrics-and-loops.md",
-      "sha256": "34ef8baaa579937fbf0d89685f297e5c0762964c0d7436ae9b5acc23c90d811b"
+      "sha256": "fcc3c6b6ee5c68ab456e588b3eafd7ef680bb2802edb2a5c3e3bff07dd9e9d93"
     },
     "common/harness-copilot.md": {
       "local_path": ".agents/common/harness-copilot.md",
-      "sha256": "64718012ecfe1ac963030bea66258d8ce3d1a1d49952e8af985855283fae0eed"
+      "sha256": "e8e50b60ce51583d3cc889aad0d2882a626527b243834017f239adab1eb64675"
     },
     "common/harness-claude-code.md": {
       "local_path": ".agents/common/harness-claude-code.md",
@@ -46,19 +46,19 @@
     },
     "common/watchers.md": {
       "local_path": ".agents/common/watchers.md",
-      "sha256": "adbb6155687063ab10c374c408dc936b40133e606a1f890a776632fc7dc4c3d4"
+      "sha256": "d767eb311383742140bf481d0669f7a2fd8229124213e4a04ea2c4b783e4c2a5"
     },
     "tools/board_watch.py": {
       "local_path": ".agents/tools/board_watch.py",
-      "sha256": "94a9e30c2f08a372e7bc9d74dd0baa9a83cb6f200d90e2ad2659aa9da2d8332b"
+      "sha256": "e3b8fe9bfb8cb71b2498e2a12a08b1090a8a38274b69350250cdc6fabae7ce07"
     },
     "tools/board_post_check.py": {
       "local_path": ".agents/tools/board_post_check.py",
-      "sha256": "f64ad81f62104bd68e2ea7d0b2ff55bace4d7013191ca79264538e31bfc44cbd"
+      "sha256": "eab871d43fe9bd9b85fa869d646fee6f87989c64c28f47c6a26f8d904dd7d745"
     },
     "tools/sync_common.py": {
       "local_path": ".agents/tools/sync_common.py",
-      "sha256": "9bbafc4f67bd0cb5a10985d4db9e4381f5febd0202e18a41eed5319a5b9053d1"
+      "sha256": "5641901422a0a889d119f11b463d0dc108b90f8b5c8c4f57512405ebe5e89025"
     },
     "tools/heartbeat.py": {
       "local_path": ".agents/tools/heartbeat.py",
@@ -66,11 +66,11 @@
     },
     "tools/test_board_watch.py": {
       "local_path": ".agents/tools/test_board_watch.py",
-      "sha256": "73e8279a413fb1675dc4110f94428bc60576bd9af59e5baa0311dac6ae0c5d33"
+      "sha256": "e205dc2281b70b05754635205ac09360beba9fc43ee24d9b36c356dd8f81cc5f"
     },
     "tools/test_board_post_check.py": {
       "local_path": ".agents/tools/test_board_post_check.py",
-      "sha256": "c3e5930c7c68c05819cf74d57b91d16794d13b55ac6214d618d021d0b655e036"
+      "sha256": "a3e8bd777a2875c86b6994f1e48333d612a2c2346a51984090422f2f8b318e70"
     },
     "tools/test_sync_common.py": {
       "local_path": ".agents/tools/test_sync_common.py",
@@ -118,11 +118,11 @@
     },
     "tools/board_read.py": {
       "local_path": ".agents/tools/board_read.py",
-      "sha256": "19cd0c5b8eefb1f4910dd98a0ba69de9b996a70e732b17d249168e5ed1ccd2b2"
+      "sha256": "a6402c9d34c9590e3f1e5d34fec07413c4f4ee1ed34281af71c0cd3cbc2ef5fd"
     },
     "tools/test_board_read.py": {
       "local_path": ".agents/tools/test_board_read.py",
-      "sha256": "7eb9808d9c0090d61a26684f49fb43e52154f9f4fe1142389f43d0128292defc"
+      "sha256": "ac1e0d829d1fa2d64ae55dd573093aaf3d1a6bdb6e92dff343afdd5146136a20"
     },
     "tools/bus/__init__.py": {
       "local_path": ".agents/tools/bus/__init__.py",
@@ -138,7 +138,7 @@
     },
     "tools/bus/bus.py": {
       "local_path": ".agents/tools/bus/bus.py",
-      "sha256": "79bcfa798ac16aea70f3218844c2971fe81b59e05a49189bd3bfee37abe4cf02"
+      "sha256": "3ed3b39141329cfcfa413be0cb31fed3e127e0511ca2ad4da6076503f2dce1ef"
     },
     "tools/bus/cli.py": {
       "local_path": ".agents/tools/bus/cli.py",
@@ -150,7 +150,7 @@
     },
     "tools/bus/envelope.py": {
       "local_path": ".agents/tools/bus/envelope.py",
-      "sha256": "a4b6b0e245b118a27bea72b8bdd716baf0cd79088c4e7e8910a4ceedbbd70c16"
+      "sha256": "b6b3a470b12d0119d6e75e7caeae4063e6850c42cd946a24f16d3ef84e787fe2"
     },
     "tools/bus/functions/__init__.py": {
       "local_path": ".agents/tools/bus/functions/__init__.py",
@@ -162,11 +162,11 @@
     },
     "tools/bus/functions/function_app.py": {
       "local_path": ".agents/tools/bus/functions/function_app.py",
-      "sha256": "f6351142e276f1624875288bf1569fd9601f580d8c9f016d5b4437c7d1ade437"
+      "sha256": "9306dd3fd48d043cb2a9eb96eae3f59b289ea0f78d9554b3626ea729264639ae"
     },
     "tools/bus/functions/handlers.py": {
       "local_path": ".agents/tools/bus/functions/handlers.py",
-      "sha256": "4e2743c61795895a2350dcb50468c78fe599085dfb758f637a8a57fd4a1af8cf"
+      "sha256": "e674d30a1cecbc0c0a69227160441992a48ebbc40c459cacfe691fddc4d2052d"
     },
     "tools/bus/functions/host.json": {
       "local_path": ".agents/tools/bus/functions/host.json",
@@ -174,7 +174,7 @@
     },
     "tools/bus/functions/local.settings.example.json": {
       "local_path": ".agents/tools/bus/functions/local.settings.example.json",
-      "sha256": "409dde013d56b10358d38e3de38403c30299ba78c3dab4da08bd63e61b3a9cd6"
+      "sha256": "d70479d86fc52f3a62a46238db5efee39fb07ad95409a925ec2759f31fcad78d"
     },
     "tools/bus/functions/pubsub.py": {
       "local_path": ".agents/tools/bus/functions/pubsub.py",
@@ -182,7 +182,7 @@
     },
     "tools/bus/functions/requirements.txt": {
       "local_path": ".agents/tools/bus/functions/requirements.txt",
-      "sha256": "c5b6d917dcedc7f521447721c6576279308f86e6c5340252b1336f6679dfa0a0"
+      "sha256": "f2f4074e6c8b183e5a2fe2b3ee73abfda58c57f3000df142b82a5629ea387af9"
     },
     "tools/bus/functions/store.py": {
       "local_path": ".agents/tools/bus/functions/store.py",
@@ -198,7 +198,7 @@
     },
     "tools/bus/tests/test_board_watch_bus.py": {
       "local_path": ".agents/tools/bus/tests/test_board_watch_bus.py",
-      "sha256": "70de28b0164f593818ac2048ee0084048aa5fb2ea83c4efc8b029f585234f4e7"
+      "sha256": "c6d8c62b349c46f7b646e9ed1a562ce0f3c9bd9387237a167c35cd35abc82cf1"
     },
     "tools/bus/tests/test_bus.py": {
       "local_path": ".agents/tools/bus/tests/test_bus.py",
@@ -214,7 +214,7 @@
     },
     "tools/bus/tests/test_functions.py": {
       "local_path": ".agents/tools/bus/tests/test_functions.py",
-      "sha256": "22e84d3791cbb4920f66f718b58f72745ab1e564998b2e19c45459c5b963e7e7"
+      "sha256": "f3e7c3d99df89fb41c27b308d80f097e4cdc7eb60363a15392249f99d3b203d8"
     },
     "tools/bus/transport.py": {
       "local_path": ".agents/tools/bus/transport.py",
@@ -222,7 +222,7 @@
     },
     "tools/board_post.py": {
       "local_path": ".agents/tools/board_post.py",
-      "sha256": "4b2b2b29be2351c2ced5e2b6f01bcd614dd3920f584870335fd9d5d3ee24abe8"
+      "sha256": "d643b5607087e2f306f9c0fe374cceb4af23075e93b8605a2ca94f68ff8355b2"
     },
     "tools/bus/provision_secrets.py": {
       "local_path": ".agents/tools/bus/provision_secrets.py",
@@ -230,7 +230,7 @@
     },
     "tools/test_board_post.py": {
       "local_path": ".agents/tools/test_board_post.py",
-      "sha256": "9dffa5ec79c1abcb250e80afb1805c4eb74b457f2d20fd1b415b3d681f6fd981"
+      "sha256": "42fe36f6889b1763d320e9a32a772a1e3c1295af8d01ac04031a9cac731ea5ee"
     },
     "tools/run_hidden.py": {
       "local_path": ".agents/tools/run_hidden.py",
@@ -243,6 +243,38 @@
     "tools/test_unified_watcher_heartbeat.py": {
       "local_path": ".agents/tools/test_unified_watcher_heartbeat.py",
       "sha256": "405bad22a85a2f99f9db49cf40c2299fad58c3e5acc73d03498568733ed30cab"
+    },
+    "common/actionable-summaries.md": {
+      "local_path": ".agents/common/actionable-summaries.md",
+      "sha256": "efff6402f98558363b62900f34054c2bb3c83cc3780f4a5372389d3fdb897c44"
+    },
+    "common/ops-recovery-card.md": {
+      "local_path": ".agents/common/ops-recovery-card.md",
+      "sha256": "5e60a1acde6c0a70dbda67ebdc09c8efe027983ef0eea2ba54208778454eba15"
+    },
+    "tools/actionable_summary_check.py": {
+      "local_path": ".agents/tools/actionable_summary_check.py",
+      "sha256": "7699e741ee97bdef0844796a3e83b1d2545500573fb5af46aefe7316fa1554e9"
+    },
+    "tools/test_actionable_summary_check.py": {
+      "local_path": ".agents/tools/test_actionable_summary_check.py",
+      "sha256": "995283a5ebe8e2ae04c3eda90a3040d83566a69779a8ec099e4c43dcd0ff4eeb"
+    },
+    "tools/fleet_secrets/README.md": {
+      "local_path": ".agents/tools/fleet_secrets/README.md",
+      "sha256": "0eba1f8f7e7c1de376c8b992d90cfe2049e63e53ca6df014cca7c67f130497c0"
+    },
+    "tools/fleet_secrets/__init__.py": {
+      "local_path": ".agents/tools/fleet_secrets/__init__.py",
+      "sha256": "5084344dbbea25f8bad0ec9f30d9e0adecaf15e8048193c14b0ad81b0d2a0665"
+    },
+    "tools/fleet_secrets/fleet_secrets.py": {
+      "local_path": ".agents/tools/fleet_secrets/fleet_secrets.py",
+      "sha256": "1d1baee91a56f64df2d02bbc544743995a6806240472847fffa25e7cc9dbcb08"
+    },
+    "tests/test_fleet_secrets.py": {
+      "local_path": ".agents/tools/test_fleet_secrets.py",
+      "sha256": "481443fc39e0fd31ad759f5bb8278b3a378e6935cac71ac2c0effaeeda87332f"
     }
   }
 }

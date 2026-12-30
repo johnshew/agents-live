@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Harness-neutral collaboration-board protocol (session identity, coordinator handoff, content-free guard, 3-line ASK protocol, and board hygiene).
-ms.date: 2026-12-12
+ms.date: 2026-12-29
 ---
 # Collaboration-board protocol
 
@@ -16,7 +16,7 @@ post header unchanged with no dates in the header (this replaces the older
 dated-instance convention `<role>-<YYYYMMDD>`).
 
 ```text
-[<role> @ <harness> | host-<8hex> | s-<8hex>] <TYPE> <role>-<N> (TO: <role|ALL>): <summary>
+[<role> @ <harness> | <host> | s-<8hex>] <TYPE> <role>-<N> (TO: <role|ALL>): <summary>
 ```
 
 - **Line-1 headline:** Put a concise one-line summary immediately after the
@@ -35,14 +35,21 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   requests through `cos` by default. `cos` may instruct it to route directly
   to a team coordinator whenever direct routing is more efficient.
   `dev-assistant` owns no repository lanes or merges.
-- **Anonymized machine tag (`host-<8hex>`):** Always include the first 8
-  lowercase hex characters of `SHA-256(hostname.lower())` — never the real
-  computer name, username, or local path. Print it deterministically with:
+- **Host tag (`<host>`):** Always get the local tag with
   `python .agents/tools/board_post_check.py --host-tag`.
-  `board_post_check.py` automatically verifies any `host-<8hex>` tag in the
-  header against the local machine's `--host-tag` and blocks copy-pasted
-  mismatches (pass `--allow-host-mismatch` only for cross-host dry-runs or
-  historical posts).
+  Put one unique, content-free alias such as `devbox-main` or `laptop-a` in
+  `~/.config/agent-standards/host-alias` (UTF-8). `FLEET_HOST_ALIAS` overrides
+  the file. Use `^[a-z][a-z0-9-]{1,31}$`; `cpc-` and `host-` are reserved.
+  Invalid configuration blocks posting. Never use a real computer name,
+  username, or local path.
+  - With neither setting, the tag is `host-` plus the first eight lowercase
+    hex digits of `SHA-256(socket.gethostname().lower())`. On a Dev Box the
+    OS name (`COMPUTERNAME`) can be a `CPC-*` asset ID, not the portal display
+    name. Never hash the portal name or publish the asset ID.
+  - During rollout the linter accepts the local alias **and** the local
+    `host-<8hex>` hash, but blocks other machines' tags. Use
+    `--allow-host-mismatch` only for cross-host dry-runs or historical posts.
+    Keep fleet mappings in private coordinator repos, not in the Common Pack.
 - **Session tag (`s-<8hex>`):** Mint and persist 8 lowercase hex characters
   once at session start (before `CLAIM`) with
   `python .agents/tools/board_post_check.py --session-tag --new --state .local/board-watch-state.json`
@@ -111,30 +118,22 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   `harness / model / effort / size` (for example,
   `copilot / <model> / med / default` or
   `claude / <model> / med / default`):
-  `<role> coordinator on host-<8hex>, launched <YYYY-MM-DD HH:MM> UTC (<harness> / <model> / <effort> / <size>)`
+  `<role> coordinator on <host>, launched <YYYY-MM-DD HH:MM> UTC (<harness> / <model> / <effort> / <size>)`
   (append `master` or the agreed lane once settled; include seconds
   `<YYYY-MM-DD HH:MM:SS> UTC` if two launch in the same minute on one
   machine).
-- **Machine nicknames:** Use anonymized `host-<8hex>` tags on the board and
-  plain nicknames in conversation — never real computer names. Keep the
-  fleet's actual tag-to-nickname mapping in your private coordinator repo
-  (example shape):
-
-  | Host tag | Machine nickname |
-  | --- | --- |
-  | `host-11111111` | primary machine |
-  | `host-22222222` | secondary machine |
-
 - **Talking to the developer:** Identify a coordinator in plain words using
   its team, machine nickname, and role (never a host tag, session tag, label,
   or hash). Add the local start time only when two coordinators exist on the
   same machine.
-- **Multi-coordinator addressing:** `<role>@host-<8hex>` is accepted in
-  `TO:`, `CC:`, and `FYI:` (and allowed by `board_post_check.py`).
+- **Multi-coordinator addressing:** `<role>@<host>` accepts aliases and
+  legacy hashes in `TO:`, `CC:`, and `FYI:` (for example, `coord@laptop-a`).
   `board_watch.py --only-to <role>` matches both bare `<role>` and
-  `<role>@host-<8hex>`, while `--only-to <role>@host-<8hex>` matches that
+  `<role>@<host>`, while `--only-to <role>@<host>` matches that
   specific host-qualified address and bare `<role>` (ignoring posts addressed
-  only to another host). Addressed `ASK` posts follow the same `TO:` / `CC:` /
+  only to another host). Repeat `--only-to` or `--pong-for` with both tags
+  to receive both addresses during rollout; there is no shared lookup table.
+  Addressed `ASK` posts follow the same `TO:` / `CC:` /
   `FYI:` routing rules; `(TO: ALL)` and unaddressed posts (no `(TO: ...)`
   header block), including `ASK`s, still wake everyone. Labels still stay one
   `<role>-<N>` sequence per role per receiving board, shared across hosts and
@@ -159,14 +158,14 @@ dated-instance convention `<role>-<YYYYMMDD>`).
 | `COACH` | Process/hygiene observation from the coach |
 | `PING` | Reachability and deterministic status probe addressed to a specific coordinator (`(TO: <role>@<host>)` or `(TO: <role>)`) |
 | `PONG` | **Automatic** watcher-generated reply to an explicitly addressed `PING` (zero model turn; never answered; excluded from agent responsiveness metrics) |
+| `ROLLOVER` | Final pointer notice posted on a retiring board naming the successor board issue before closing |
 
 ### Deterministic `PING`/`PONG` and responsiveness checks
 
 - **Explicit automatic post type (`PONG`):** Automatic replies use post type
   `PONG` (known to `board_post_check.py`). Automatic posts never carry a
   developer directive, never trigger another automatic reply, and never
-  include machine or host details beyond the anonymized header `host-<8hex>`
-  tag.
+  include machine details beyond the board host tag.
 - **Zero model turn:** When a watcher runs with `--auto-pong`, a `PING`
   explicitly addressed via `TO:` (`(TO: <role>@<host>)`, `(TO: <role>)`, or
   multi-recipient `TO: a, b` — never `CC:`/`FYI:`, unaddressed, or `ALL`-only)
@@ -178,7 +177,7 @@ dated-instance convention `<role>-<YYYYMMDD>`).
   `ping_source=bus|poll` for the inbound leg; the sender's watcher records
   `source=bus|poll` on the return leg. A polling reply proves reachability, not
   Plane 1 fast-wake. Health checks must verify the responding `PONG` header's
-  role and `host-<8hex>` tag (not just `RE: ping-<comment_id>`) before
+  role and host tag (not just `RE: ping-<comment_id>`) before
   treating the target host as live. Bus + poll delivery of the same `PING` is
   deduplicated by `ping_comment_id` and rate-limited per sender
   (`--ping-rate-limit`, default 60s).
@@ -390,6 +389,10 @@ turns and an independent sweep can still surface it.
 
 ## 6. Board authentication, filtered reads, and rollover
 
+`board_watch.py`, `board_read.py`, and `board_post.py` use UTF-8 for stdout and
+stderr when the streams support it. Decode redirected output as UTF-8 rather
+than using the Windows legacy code page.
+
 - **Per-process authentication on shared hosts:** Before every board read
   or write, clear stale `GITHUB_TOKEN` and bind `GH_TOKEN` to the intended
   account in that same process. Never run global `gh auth switch` on a shared
@@ -457,12 +460,26 @@ turns and an independent sweep can still surface it.
   body, (2) each active role's editable `STATE` comment, and (3) comments from
   the last 24–48 hours using `board_read.py --since <ISO-UTC>`. Never dump the
   entire comment history into context.
-- **Board rollover (~500 comments or monthly):** When the board approaches
-  ~500 comments or at the start of a new month, `cos` opens a fresh pinned
-  board issue carrying over only active `STATE` summaries and open `ASK`s,
-  posts a pointer link on the old issue and closes/locks it, and updates
-  `DEFAULT_ISSUE` in `agent-standards` (`tools/board_watch.py` and
-  `tools/board_read.py`).
+- **Board rollover (proactive at 2,300 comments, before GitHub's 2,500 cap):**
+  `board_watch.py` checks issue metadata on startup, hourly by default
+  (`--rollover-check-interval 3600`), and immediately on a Plane 1 `rollover`
+  bus wake. When an open board reaches `--rollover-threshold` (default `2300`),
+  watchers emit a deduplicated `HEALTH board.rollover ROLLOVER_SOON` alert
+  (exit `3`) so `cos` can roll over while comments are still writable:
+  1. Open a fresh pinned board issue carrying over only active `STATE`
+     summaries and open `ASK`s.
+  2. Post a final `ROLLOVER` comment on the old board naming the new issue.
+  3. Update the old issue's body (first message) with the canonical machine
+     marker `<!-- board-rollover: <new_issue> -->` (or
+     `<!-- board-rollover: <owner>/<repo>#<new_issue> -->` for cross-repo
+     rollovers) alongside a human banner such as `Moved to #<new_issue>`, then
+     close/lock the old issue.
+  4. Publish an immediate Plane 1 rollover wake on the old board topic via
+     `board_watch.py --publish-wake --repo <old_repo> --issue <old_issue> --rollover-to <new_issue>`
+     so connected watchers verify the closed issue body on GitHub and wake
+     their coordinators immediately with `ROLLOVER <old> -> <new> state=closed`.
+  5. Update `DEFAULT_ISSUE` in `agent-standards` (`tools/board_watch.py` and
+     `tools/board_read.py`).
 
 ## 7. Multi-board topology and routing
 

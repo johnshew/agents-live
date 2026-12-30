@@ -35,6 +35,7 @@ HARNESS_RUNBOOK_FILES: tuple[str, ...] = (
 )
 FILE_COMPANION_FILES: dict[str, tuple[str, ...]] = {
     "common/core-principles.md": ("common/messaging.md",),
+    "common/actionable-summaries.md": ("tools/actionable_summary_check.py",),
     "tools/board_watch.py": (
         "tools/delegation_models.py",
         "tools/run_hidden.py",

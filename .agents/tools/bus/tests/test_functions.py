@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import time
+import uuid
+
+import pytest
 
 from tools.bus.azure_webpubsub import sign_hmac_request
 from tools.bus.crypto import decode_key, decrypt_envelope, encrypt_envelope, generate_key
@@ -21,6 +25,65 @@ def _make_stack(tokens=("tok-1", "tok-2"), now: float = 1_700_000_000.0):
     auth = BusAuthenticator(list(tokens), clock=lambda: clock_box[0])
     handlers = BusApiHandlers(store, fanout, auth, default_ttl_seconds=3600)
     return handlers, store, fanout, clock_box
+
+
+@pytest.mark.parametrize("source,kind", [("voipms", "sms"), ("graph", "change"), ("github", "change")])
+def test_webhooks_authenticate_and_only_publish_generated_hints(monkeypatch, source, kind):
+    handlers, store, fanout, _ = _make_stack()
+    key = generate_key()
+    monkeypatch.setenv("BUS_WEBHOOK_KEY", key)
+    monkeypatch.setenv("BUS_WEBHOOK_TOPIC", "pilot.hints")
+    monkeypatch.setenv("BUS_VOIPMS_TOKEN", "sms-secret")
+    monkeypatch.setenv("BUS_GRAPH_CLIENT_STATE", "graph-secret")
+    monkeypatch.setenv("BUS_GITHUB_SECRET", "github-secret")
+    body = b'{"value":[{"clientState":"graph-secret","id":"private-id","subject":"private-subject","from":"private-sender","body":"private-body"}]}'
+    signature = "sha256=" + hmac.digest(b"github-secret", body, "sha256").hex()
+    headers = {"X-VoIPms-Token": "sms-secret", "X-Hub-Signature-256": signature}
+    bad = body.replace(b"graph-secret", b"wrong")
+    assert handlers.handle_webhook(source, {}, bad, {})[0] == 401
+    if source == "github":
+        assert handlers.handle_webhook(source, headers, body + b" ", {})[0] == 401
+    if source == "voipms":
+        assert handlers.handle_webhook(source, {}, body, {"token": "wrong"})[0] == 401
+    assert not fanout.sent and not store.query_replay("pilot.hints")
+
+    status, result = handlers.handle_webhook(source, headers, body, {})
+    assert (status, result) == (202, {"accepted": True})
+    wire, = store.query_replay("pilot.hints")
+    assert fanout.sent == [("pilot.hints", wire)]
+    inner = decrypt_envelope(EncryptedEnvelope.from_dict(wire), decode_key(key))
+    assert inner.payload == {"source": source, "type": kind, "id": inner.id, "ts": inner.ts}
+    assert uuid.UUID(inner.id).version == 4
+    for data in (wire, inner.to_dict(), result):
+        assert "private-" not in json.dumps(data)
+        assert "secret" not in json.dumps(data)
+
+
+def test_graph_validation_plain_text_without_backends(monkeypatch):
+    func = pytest.importorskip("azure.functions")
+    from tools.bus.functions import function_app
+
+    monkeypatch.setattr(function_app, "_handlers", None)
+    req = func.HttpRequest(method="POST", url="https://example.org/api/webhooks/graph",
+                           params={"validationToken": "a+/ b"}, body=b"")
+    response = function_app.graph(req)
+    assert response.status_code == 200 and response.mimetype == "text/plain"
+    assert response.get_body() == b"a+/ b"
+    assert function_app._handlers is None
+
+
+def test_graph_mixed_or_invalid_batches_do_not_publish(monkeypatch):
+    handlers, store, fanout, _ = _make_stack()
+    monkeypatch.setenv("BUS_GRAPH_CLIENT_STATE", "valid")
+    monkeypatch.setenv("BUS_WEBHOOK_KEY", generate_key())
+    monkeypatch.setenv("BUS_WEBHOOK_TOPIC", "pilot")
+    for body in (b"invalid", b"[]", b'{"value":[]}', b'{"value":null}'):
+        assert handlers.handle_webhook("graph", {}, body, {})[0] == 400
+    mixed = b'{"value":[{"clientState":"valid"},{"clientState":"wrong"}]}'
+    assert handlers.handle_webhook("graph", {}, mixed, {})[0] == 401
+    monkeypatch.delenv("BUS_GRAPH_CLIENT_STATE")
+    assert handlers.handle_webhook("graph", {}, b'{"value":[{}]}', {})[0] == 503
+    assert not store.query_replay("pilot") and not fanout.sent
 
 
 def test_auth_bearer_and_hmac_and_rejection() -> None:

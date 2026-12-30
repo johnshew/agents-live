@@ -220,10 +220,8 @@ def publish_wake_strict(
     if bus_factory is None and not bw.is_bus_configured(resolved_env):
         return False, "bus_not_configured"
 
-    resolved_topic = (
-        (topic or "").strip()
-        or resolved_env.get("AGENT_BUS_TOPIC", "").strip()
-        or bw.default_bus_topic(repo, issue)
+    resolved_topic = bw.resolve_bus_topic(
+        repo, issue, explicit_topic=topic, env=resolved_env
     )
     first_line = bw.sanitize_first_line(body, limit=4000)
     wake_body, body_truncated = _truncate_utf8(body, MAX_WAKE_BODY_BYTES)
@@ -602,7 +600,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-header-check", action="store_true", help="Skip validating line-1 board header.")
     parser.add_argument("--require-session", action="store_true", help="Require `| s-<8hex>` in line-1 header.")
     parser.add_argument("--allow-host-mismatch", action="store_true", help="Allow header host tag differing from local machine.")
-    parser.add_argument("--bus-topic", default=None, help="Override Plane 1 bus topic (default: AGENT_BUS_TOPIC or board.<repo>.<issue>).")
+    parser.add_argument("--bus-topic", default=None, help="Override Plane 1 bus topic (default: board.<repo>.<issue>; ignores stale AGENT_BUS_TOPIC).")
     parser.add_argument("--sender", default="board-post", help="Sender identifier for Plane 1 bus wake envelope.")
     parser.add_argument("--no-wake", action="store_true", help="Skip publishing a Plane 1 bus wake.")
     parser.add_argument("--state-comment-id", type=int, default=None, help="Optional living STATE comment ID to PATCH in the same invocation.")
@@ -617,6 +615,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
+
     parser = build_parser()
     args = parser.parse_args(argv)
 

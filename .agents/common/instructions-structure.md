@@ -1,7 +1,7 @@
 ---
 type: instructions
-description: Four-level content hierarchy, three-tier instruction loading, public/exported privacy layers, update classification, precedence, and drift guards.
-ms.date: 2026-12-15
+description: Four-level content hierarchy, three-tier instruction loading, structured Tier 3 Agent Skill format, public/exported privacy layers, update classification, precedence, and drift guards.
+ms.date: 2026-12-26
 ---
 # Three-tier instruction management
 
@@ -88,6 +88,47 @@ across machines, operating systems, and agent harnesses, not tied to one environ
   `ms.date` or `last-verified: YYYY-MM-DD`) in each runbook so stale procedures are
   easy to spot, re-verify, or prune.
 
+#### Structured executable Tier 3 runbooks (Agent Skill format)
+
+When a Tier 3 runbook wraps a prompt with deterministic scripts, structured
+output validation, or unattended scheduling (for example, recurring status
+digests, deterministic email triage/processing, or repository audits), package
+it using the portable **Agent Skill** file format:
+
+- **Layout:** `<discovery-root>/<name>/SKILL.md` (such as
+  `.agents/skills/<name>/SKILL.md`), where `name` matches the directory name
+  and companion scripts/schemas live beside it (for example `scripts/` and
+  `schemas/`).
+- **File-format-first, not runtime-coupled:** This standard adopts the portable
+  Agent Skill file format for structuring deterministic processing and schema
+  conformance around prompts without requiring any specific runtime. Run the
+  same skill manually as a shell pipeline, in CI, or with any conforming runner
+  (`agents-live` is one conforming runner, not a required dependency).
+- **Plain-filter pipeline:** Structure repeatable work as
+  `pre-processor | model | post-processor` (any stage may be omitted; omitting
+  the model produces a purely deterministic pipeline). Keep processors as plain
+  filters (`stdin`, `stdout`, `stderr`, non-zero exit on error, skill-relative
+  paths, runnable with no runner-specific flags) so they work identically by
+  hand or under a runner.
+- **Frontmatter & quoted-string `metadata` keys:** Keep standard Agent Skill
+  fields (`name`, `description`) at the top level. Put processing and execution
+  fields under `metadata` with **quoted string values** and a runner namespace
+  prefix (`<namespace>.<key>`, for example `agents-live.<key>` when targeting
+  `agents-live`), preserving metadata owned by other clients:
+
+| Metadata key (namespaced) | Encoding | Purpose |
+| --- | --- | --- |
+| `pre-processor` | Skill-relative path | Deterministic filter whose `stdout` supplies structured input to the prompt |
+| `post-processor` | Skill-relative path | Deterministic filter receiving extracted output on `stdin` and writing the final result to `stdout` |
+| `output-schema` | Compact JSON Schema string or skill-relative path | Enforces structured output conformance |
+| `output-provenance` | `"strict"` | Requires strict whole-output JSON conformance (no surrounding prose) |
+| `schedule` | Five-field cron string or JSON string array | Optional recurring schedule for unattended runs |
+| `allow-tools` | JSON string array | Narrows unattended tool authority (distinct from interactive `allowed-tools`) |
+
+Include freshness metadata (`owner` and `last-verified`) and start from the
+upstream opt-in scaffold `templates/structured-skill.md` when creating a new
+structured runbook.
+
 ## 2. Update rule (classify before writing)
 
 Whenever adding or updating instructions, classify each item first instead of
@@ -154,7 +195,12 @@ python .agents/tools/sync_common.py --manifest .agents/common/UPSTREAM.json
 ## 5. Public/exported repositories: three privacy layers
 
 These **layers describe publication boundaries**, not the three loading
-tiers above. Use them when a repository is public or may be exported.
+tiers above. Use them when a repository is public, shared with others, or
+may be exported. All shared and public repositories are also bound by
+[core-principles.md section 8](core-principles.md#8-shared-and-public-repository-governance)
+(explicit developer approval for significant new features, and strict
+repository-boundary hygiene across commits, PRs, code, comments, filenames,
+and tests).
 The vendored coordinator startup/audit model above is not a requirement to
 publish private coordination guidance in contributor instructions.
 
@@ -178,9 +224,11 @@ Do not require contributors to have private coordination tooling or access.
 Keep this file to **at most 10 lines**, containing only hard
 non-negotiables that must hold in every repo:
 
-- Never call `ask_user` or blocking dialog tools; present sequentially
-  numbered, lettered options across the session (`1A` / `1B`, then `2A` / `2B`
-  — never reset to `1` or reuse a number) in chat and end the turn instead.
+- Never call `ask_user`, `relay_session_input`, or blocking dialog tools; when
+  a blocker requires developer input, report it asynchronously with a concrete
+  recommendation (sequentially numbered, lettered options across the session:
+  `1A` / `1B`, then `2A` / `2B` — never reset to `1` or reuse a number) in
+  chat, end the turn, and continue unrelated work; never infer consent.
 - Read `.local/AGENTS.md` first if present.
 - For coordinator sessions in repos without vendored `.agents/`, read the
   machine's single local `agent-standards` clone, using the overlay's path.

@@ -50,17 +50,18 @@ so its on-demand link resolves.
 
 | File | Wave | Loading | Scope |
 | --- | --- | --- | --- |
-| [core-principles.md](core-principles.md) | Wave 1 (core) | Always | `MEASURE`, safety-in-tools, lessons -> machinery, Human-Reserved list, Trust & Inform rubric |
+| [core-principles.md](core-principles.md) | Wave 1 (core) | Always | `MEASURE`, Definition of Done (`Merged != Done`), safety-in-tools, lessons -> machinery, Human-Reserved list, Trust & Inform rubric |
 | [decisions.md](decisions.md) | Wave 1 (core) | Always | Decide-yourself vs. ask, decision-prompt format, proportionality test, output freshness |
 | [board.md](board.md) | Wave 1 (core) | Always | Harness-neutral board content-free guard, 3-line ASK protocol, pre-edit notices |
-| [instructions-structure.md](instructions-structure.md) | Wave 1 | On demand | Three-tier loading structure, public/exported privacy layers, update rule, precedence, drift guards |
+| [instructions-structure.md](instructions-structure.md) | Wave 1 | On demand | Three-tier loading structure, structured Tier 3 Agent Skill format, public/exported privacy layers, update rule, precedence, drift guards |
 | [learning-protocol.md](learning-protocol.md) | Wave 1 companion | On demand | Event-driven retrospectives, four-destination routing, Tier-1 budgets, cold-start findability, runbook and metric ownership |
 | [delegation-and-slices.md](delegation-and-slices.md) | Wave 2 (code repos) | On demand | Context-preserving slices, Phase 0 design consensus, cross-family review/fix loop, Trust & Inform review gate, `VERIFY`, break-decider |
-| [metrics-and-loops.md](metrics-and-loops.md) | Wave 2 | On demand | Post-ship `MEASURE`, veto tracking, build/test speed, watcher liveness |
+| [metrics-and-loops.md](metrics-and-loops.md) | Wave 2 | On demand | Post-ship `MEASURE`, premature-Done audit (`target: 0`), veto tracking, [fleet testing philosophy](metrics-and-loops.md#fleet-testing-philosophy), build/test speed, watcher liveness |
 | [watchers.md](watchers.md) | Wave 2 | On demand | Watcher contract: deterministic, silent, self-sustaining, tick plus watchdog; `board_watch.py` exit codes |
 | [harness-copilot.md](harness-copilot.md) | Harness | On demand | Copilot CLI / VS Code mechanisms only |
 | [harness-claude-code.md](harness-claude-code.md) | Harness | On demand | Claude Code mechanisms only |
 | [sources.md](sources.md) | Optional | On demand | Markdown Sources format and local checker |
+| [actionable-summaries.md](actionable-summaries.md) | Optional | On demand | Actionable summary, topline, and priority document rubric plus deterministic publish gate (`actionable_summary_check.py`): live checkboxes, verified source links, pre-written drafts, scannable layout, plain English, and refresh durability |
 | [gh-oauth-runbook.md](gh-oauth-runbook.md) | Optional | On demand | Headless `gh` OAuth scope refresh and shared-host-safe inactive-account login |
 | [lean-ci-runbook.md](lean-ci-runbook.md) | Optional | On demand | Local-first testing and lean GitHub Actions CI checklist |
 | [messaging.md](messaging.md) | Wave 1 companion (default) | On demand | Outbound Mail, Teams messages, and calendar invitations, including event creation, changes, and cancellations; approval, fidelity, OOF checks, framing, formatting, and draft rules |

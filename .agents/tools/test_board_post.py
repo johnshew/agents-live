@@ -381,6 +381,38 @@ class BoardPostTests(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertEqual(len(timing_log.read_text(encoding="utf-8").splitlines()), 2)
 
+    def test_publish_wake_strict_ignores_stale_agent_bus_topic(self) -> None:
+        published: list[tuple[str, dict]] = []
+
+        class _FakeBus:
+            def publish(self, topic: str, payload: dict, **kwargs: object) -> None:
+                published.append((topic, payload))
+
+            def close(self) -> None:
+                pass
+
+        err = io.StringIO()
+        with mock.patch.object(bp.bw.sys, "stderr", err):
+            ok, err_msg = bp.publish_wake_strict(
+                repo="owner/repo",
+                issue=444,
+                comment_id=12345,
+                created_at="2026-12-28T00:00:00Z",
+                body=_valid_post(label="cos-30"),
+                bus_env={
+                    "AGENT_BUS_API_URL": "https://bus.example/api",
+                    "AGENT_BUS_TOKEN": "tok",
+                    "AGENT_BUS_KEY": "k",
+                    "AGENT_BUS_TOPIC": "board.owner.repo.426",
+                },
+                bus_factory=_FakeBus,
+            )
+        self.assertTrue(ok)
+        self.assertIsNone(err_msg)
+        self.assertEqual(len(published), 1)
+        self.assertEqual(published[0][0], "board.owner.repo.444")
+        self.assertIn("ignoring stale AGENT_BUS_TOPIC='board.owner.repo.426'", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

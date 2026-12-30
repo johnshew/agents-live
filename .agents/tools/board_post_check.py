@@ -9,7 +9,8 @@ but remain subject to all content-free checks.
 
 Usage:
     python board_post_check.py --file draft.md
-    python board_post_check.py --text "[cos @ copilot | host-6710b81e] ..."
+    python board_post_check.py --host-tag
+    python board_post_check.py --text "[cos @ copilot | devbox-main] ..."
     cat draft.md | python board_post_check.py
 
 Exit codes:
@@ -32,15 +33,17 @@ import sys
 from pathlib import Path
 from typing import Callable, Iterator
 
-HEADER_RE = re.compile(
-    r"^\[(?P<role>[a-z0-9][a-z0-9_-]*)\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+host-[a-f0-9]{8}(?:\s+\|\s+s-[a-f0-9]{8})?\]"
+# Keep host- reserved so a mistyped legacy hash cannot become an alias.
+HOST_ALIAS_PATTERN = r"(?!(?:cpc|host)-)[a-z][a-z0-9-]{1,31}"
+HOST_TAG_PATTERN = rf"(?:host-[a-f0-9]{{8}}|{HOST_ALIAS_PATTERN})"
+_HEADER_PREFIX = (
+    r"^\[(?P<role>[a-z0-9][a-z0-9_-]*)\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+"
+    rf"(?P<host>{HOST_TAG_PATTERN})"
 )
-SESSION_HEADER_RE = re.compile(
-    r"^\[[a-z0-9][a-z0-9_-]*\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+host-[a-f0-9]{8}\s+\|\s+s-[a-f0-9]{8}\]"
-)
-HEADER_HOST_TAG_RE = re.compile(
-    r"^\[[a-z0-9][a-z0-9_-]*\s+@\s+[a-z0-9][a-z0-9_.-]*\s+\|\s+(host-[a-f0-9]{8})(?:\s*[\]|])"
-)
+HEADER_RE = re.compile(_HEADER_PREFIX + r"(?:\s+\|\s+s-[a-f0-9]{8})?\]")
+SESSION_HEADER_RE = re.compile(_HEADER_PREFIX + r"\s+\|\s+s-[a-f0-9]{8}\]")
+HEADER_HOST_TAG_RE = re.compile(_HEADER_PREFIX + r"\s*[\]|]")
+ASSET_ADDRESS_RE = re.compile(r"@cpc-", re.IGNORECASE)
 LABEL_RE = re.compile(
     r"^\[[^\]]+\]\s+(?:[A-Z]+\s+)?([a-z][a-z0-9_-]*)-(\d+)\b"
 )
@@ -59,6 +62,7 @@ KNOWN_POST_TYPES = frozenset(
         "COACH",
         "PING",
         "PONG",
+        "ROLLOVER",
     }
 )
 AUTOMATIC_POST_TYPES = frozenset({"PONG"})
@@ -117,24 +121,25 @@ def check_post(
         header_re = SESSION_HEADER_RE if require_session else HEADER_RE
         if not header_re.match(first_line):
             expected = (
-                "`[<role> @ <harness> | host-<8hex> | s-<8hex>] ...`"
+                "`[<role> @ <harness> | <host> | s-<8hex>] ...`"
                 if require_session
-                else "`[<role> @ <harness> | host-<8hex> (| s-<8hex>)] ...`"
+                else "`[<role> @ <harness> | <host> (| s-<8hex>)] ...`"
             )
             violations.append(
                 f"Missing or malformed board header on line 1 (expected {expected})."
             )
 
-    if not allow_host_mismatch:
-        host_match = HEADER_HOST_TAG_RE.match(first_line)
-        if host_match:
-            header_host = host_match.group(1)
-            local_host = (
-                expected_host_tag
-                if expected_host_tag is not None
-                else compute_host_tag()
-            )
-            if header_host != local_host:
+    host_match = HEADER_HOST_TAG_RE.match(first_line)
+    if host_match and not allow_host_mismatch:
+        header_host = host_match.group("host")
+        try:
+            local_host = expected_host_tag if expected_host_tag is not None else compute_host_tag()
+        except ValueError as exc:
+            violations.append(str(exc))
+        else:
+            if header_host != local_host and not (
+                expected_host_tag is None and header_host == _legacy_host_tag()
+            ):
                 violations.append(
                     f"Host tag mismatch on line 1: header has '{header_host}', "
                     f"but this machine's --host-tag is '{local_host}'. "
@@ -176,6 +181,8 @@ def check_post(
             violations.append(f"Line {idx}: contains Unix absolute local path.")
         if EMAIL_RE.search(line):
             violations.append(f"Line {idx}: contains an email address.")
+        if ASSET_ADDRESS_RE.search(line):
+            violations.append(f"Line {idx}: use a board host tag, not a corporate asset name.")
         for label, pattern in SECRET_PATTERNS:
             if pattern.search(line):
                 violations.append(f"Line {idx}: possible secret detected ({label}).")
@@ -388,11 +395,32 @@ def check_live_duplicate(
     return []
 
 
-def compute_host_tag(hostname: str | None = None) -> str:
-    """Return a deterministic anonymized host tag (`host-<8hex>`)."""
+def _legacy_host_tag(hostname: str | None = None) -> str:
     raw = (hostname if hostname is not None else socket.gethostname()).strip().lower()
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
     return f"host-{digest}"
+
+
+def compute_host_tag(hostname: str | None = None) -> str:
+    """Return the local alias or OS hostname hash. An explicit hostname always hashes."""
+    if hostname is not None:
+        return _legacy_host_tag(hostname)
+    alias = os.environ.get("FLEET_HOST_ALIAS")
+    if alias is None:
+        try:
+            alias = (Path.home() / ".config" / "agent-standards" / "host-alias").read_text(
+                encoding="utf-8"
+            ).strip()
+        except FileNotFoundError:
+            return _legacy_host_tag()
+        except (OSError, UnicodeError) as exc:
+            raise ValueError("Cannot read the local host-alias file as UTF-8.") from exc
+    if not re.fullmatch(HOST_ALIAS_PATTERN, alias):
+        raise ValueError(
+            "Invalid host alias: use 2-32 lowercase letters, digits or hyphens, "
+            "starting with a letter (not cpc- or host-)."
+        )
+    return alias
 
 
 SESSION_TAG_RE = re.compile(r"^s-[a-f0-9]{8}$", re.IGNORECASE)
@@ -480,7 +508,8 @@ def main(argv: list[str] | None = None) -> int:
     source.add_argument(
         "--host-tag",
         action="store_true",
-        help="Print this machine's anonymized `host-<8hex>` tag and exit.",
+        help="Print FLEET_HOST_ALIAS, then ~/.config/agent-standards/host-alias if unset, "
+        "otherwise host-<8hex> from SHA-256 of socket.gethostname().lower() (not a portal name).",
     )
     source.add_argument(
         "--session-tag",
@@ -541,7 +570,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-header-check",
         action="store_true",
-        help="Skip validating the `[<role> @ <harness> | host-<id> | s-<8hex>]` header.",
+        help="Skip validating the `[<role> @ <harness> | <host> | s-<8hex>]` header.",
     )
     parser.add_argument(
         "--require-session",
@@ -551,12 +580,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--allow-host-mismatch",
         action="store_true",
-        help="Allow a header `host-<8hex>` tag that differs from this machine's --host-tag (for cross-host dry-runs or historical posts).",
+        help="Allow a non-local alias or host-<8hex> tag for cross-host dry-runs or historical posts.",
     )
     args = parser.parse_args(argv)
 
     if args.host_tag:
-        print(compute_host_tag())
+        try:
+            print(compute_host_tag())
+        except ValueError as exc:
+            print(f"BLOCKED: {exc}", file=sys.stderr)
+            return 2
         return 0
 
     if args.session_tag:

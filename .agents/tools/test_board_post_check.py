@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -354,6 +355,56 @@ class BoardPostCheckTests(unittest.TestCase):
         )
         self.assertEqual(check_post(dated_post, allow_host_mismatch=True), [])
         self.assertEqual(extract_label(dated_post), ("hub", 12))
+
+    def test_host_tag_file_override_and_os_hash_fallback(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(Path, "home", return_value=Path(tmp)),
+            mock.patch.dict(os.environ),
+            mock.patch.object(board_post_check.socket, "gethostname", return_value="CPC-EXAMPLE"),
+        ):
+            os.environ.pop("FLEET_HOST_ALIAS", None)
+            legacy = "host-" + hashlib.sha256(b"cpc-example").hexdigest()[:8]
+            self.assertEqual(compute_host_tag(), legacy)
+            path = Path(tmp) / ".config" / "agent-standards" / "host-alias"
+            path.parent.mkdir(parents=True)
+            path.write_text("devbox-main\n", encoding="utf-8")
+            self.assertEqual(compute_host_tag(), "devbox-main")
+            os.environ["FLEET_HOST_ALIAS"] = "laptop-a"
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(board_post_check.main(["--host-tag"]), 0)
+            self.assertEqual(out.getvalue(), "laptop-a\n")
+            for tag in ("laptop-a", legacy):
+                post = f"[coord @ cli | {tag} | s-11111111] STATUS coord-1 (TO: ALL): ok"
+                self.assertEqual(check_post(post, require_session=True), [])
+            for tag in ("devbox-main", "host-00000000"):
+                self.assertIn("Host tag mismatch", check_post(f"[coord @ cli | {tag}]")[0])
+
+    def test_bad_alias_blocks_without_echoing_asset_name_or_using_fallback(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(Path, "home", return_value=Path(tmp)),
+            mock.patch.dict(os.environ),
+        ):
+            path = Path(tmp) / ".config" / "agent-standards" / "host-alias"
+            path.parent.mkdir(parents=True)
+            path.write_text("cpc-example\n", encoding="utf-8")
+            os.environ.pop("FLEET_HOST_ALIAS", None)
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(board_post_check.main(["--host-tag"]), 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertNotIn("cpc-example", err.getvalue())
+            self.assertTrue(check_post("[coord @ cli | host-11111111]"))
+            for alias in ("", "x", "a" * 33, "1a", "a_b", "Abox", "a\nb", "CPC-EXAMPLE", "cpc-example"):
+                with self.subTest(alias=alias):
+                    os.environ["FLEET_HOST_ALIAS"] = alias
+                    with self.assertRaises(ValueError):
+                        compute_host_tag()
+                    self.assertTrue(check_post(f"[coord @ cli | {alias}]", allow_host_mismatch=True))
+            for alias in ("ab", "a" * 32, "workstation-1"):
+                os.environ["FLEET_HOST_ALIAS"] = alias
+                self.assertEqual(compute_host_tag(), alias)
+            self.assertTrue(check_post("[coord @ cli | workstation-1] ASK coord-1 (TO: peer@CPC-EXAMPLE): hi"))
 
     def test_host_tag_matching_local_machine_passes(self) -> None:
         post = f"[cos @ copilot | {LOCAL_HOST_TAG} | s-1a2b3c4d] STATUS cos-10 (TO: ALL): ok.\n"

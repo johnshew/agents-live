@@ -75,7 +75,7 @@ _HEADER_LABEL_RE = re.compile(
     r"^`?\s*\[[^\]]+\]\s+(?:[A-Z]+\s+)?([a-z][a-z0-9_-]*-\d+)\b", re.IGNORECASE
 )
 _TO_GROUP_RE = re.compile(r"\(\s*TO:\s*([^)]*)\)", re.IGNORECASE)
-_TO_SPLIT_RE = re.compile(r"[,&/]|\band\b", re.IGNORECASE)
+_TO_SPLIT_RE = re.compile(r"[,&/]|(?<!\S)and(?!\S)", re.IGNORECASE)
 _ADDR_PREFIX_RE = re.compile(r"^(?:to|cc|fyi):\s*", re.IGNORECASE)
 _HOST_QUALIFIED_ADDR_RE = re.compile(
     r"^([a-z0-9][a-z0-9_-]*)@([a-z0-9][a-z0-9_-]*)$", re.IGNORECASE
@@ -884,6 +884,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
+
     parser = build_parser()
     args = parser.parse_args(argv)
 
