@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import os
 import re
+import uuid
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import Any
 
 try:
+    from ..crypto import decode_key, encrypt_envelope
+    from ..envelope import Envelope
     from .auth import BusAuthenticator
     from .pubsub import PubSubFanout
     from .store import SequenceStore
 except ImportError:
+    from wake_bus.crypto import decode_key, encrypt_envelope
+    from wake_bus.envelope import Envelope
     from auth import BusAuthenticator
     from pubsub import PubSubFanout
     from store import SequenceStore
@@ -23,6 +31,12 @@ DEFAULT_REPLAY_LIMIT = 100
 DEFAULT_TTL_SECONDS = 7 * 24 * 3600  # 7 days
 MAX_TTL_SECONDS = 30 * 24 * 3600  # 30 days
 MAX_BODY_BYTES = 16384
+
+
+def _matches(value: Any, secret: str) -> bool:
+    return isinstance(value, str) and hmac.compare_digest(
+        value.encode("utf-8", errors="surrogatepass"), secret.encode("utf-8")
+    )
 
 
 def _validate_topic(topic: Any) -> str | None:
@@ -159,6 +173,9 @@ class BusApiHandlers:
         if validation_err is not None or envelope is None:
             return 400, {"error": validation_err or "invalid envelope"}
 
+        return self._publish(envelope)
+
+    def _publish(self, envelope: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         ttl_seconds = int(envelope.get("ttl") or self._default_ttl_seconds)
         persisted = self._store.append_envelope(
             envelope["topic"],
@@ -167,6 +184,59 @@ class BusApiHandlers:
         )
         self._fanout.send_to_group(envelope["topic"], persisted)
         return 200, {"seq": persisted["seq"], "envelope": persisted}
+
+    def handle_webhook(
+        self, source: str, headers: Mapping[str, str], raw_body: bytes,
+        query: Mapping[str, str],
+    ) -> tuple[int, dict[str, Any]]:
+        setting, kind = {
+            "voipms": ("BUS_VOIPMS_TOKEN", "sms"),
+            "graph": ("BUS_GRAPH_CLIENT_STATE", "change"),
+            "github": ("BUS_GITHUB_SECRET", "change"),
+        }[source]
+        secret = os.environ.get(setting, "")
+        if not secret.strip() or secret.startswith("@Microsoft.KeyVault("):
+            return 503, {"error": "webhook not configured"}
+        fields = {k.lower(): v for k, v in headers.items()}
+        if source == "voipms":
+            valid = _matches(fields.get("x-voipms-token", query.get("token")), secret)
+        elif source == "github":
+            digest = hmac.digest(secret.encode(), raw_body, "sha256").hex()
+            valid = _matches(fields.get("x-hub-signature-256"), "sha256=" + digest)
+        else:
+            try:
+                body = json.loads(raw_body)
+            except (ValueError, RecursionError):
+                return 400, {"error": "invalid notification"}
+            items = body.get("value") if isinstance(body, dict) else None
+            if not isinstance(items, list) or not items:
+                return 400, {"error": "invalid notification"}
+            valid = all(
+                isinstance(item, dict) and _matches(item.get("clientState"), secret)
+                for item in items
+            )
+        if not valid:
+            return 401, {"error": "unauthorized"}
+
+        # Never derive identifiers, timestamps or routing metadata from provider data.
+        topic = os.environ.get("BUS_WEBHOOK_TOPIC", "cos.webhooks")
+        try:
+            key = decode_key(os.environ.get("BUS_WEBHOOK_KEY", ""))
+        except ValueError:
+            return 503, {"error": "invalid webhook configuration"}
+        if not TOPIC_RE.fullmatch(topic):
+            return 503, {"error": "invalid webhook configuration"}
+        hint = {
+            "source": source,
+            "type": kind,
+            "id": str(uuid.uuid4()),
+            "ts": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        }
+        envelope = Envelope(
+            topic=topic, sender="webhook", payload=hint, id=hint["id"], ts=hint["ts"],
+        )
+        self._publish(encrypt_envelope(envelope, key).to_dict())
+        return 202, {"accepted": True}
 
     def handle_replay(
         self,

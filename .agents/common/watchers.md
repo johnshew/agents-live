@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Watcher contract, the characteristics every coordinator board watcher must exhibit regardless of harness.
-ms.date: 2026-12-12
+ms.date: 2026-12-29
 ---
 # Watcher contract
 
@@ -108,9 +108,9 @@ children or lightweight background monitors across fleet repositories.
 | Mode | Code | Meaning | Output |
 | --- | --- | --- | --- |
 | Watch | 0 | Window ended quietly, or duplicate contention without a live different-session owner | none |
-| Watch | 1 | New or edited external post (plus any ready `HEALTH` lines if simultaneous) | one `BOARD` or `EDIT` header line each, followed by the sanitized body inside `<<<BEGIN UNTRUSTED BOARD COMMENT id=... source=bus|poll latency_ms=... ...>>>` delimiters when multi-line or truncated |
+| Watch | 1 | New or edited external post, closed-board `ROLLOVER` wake (plus any ready `HEALTH` lines if simultaneous) | one `BOARD`, `EDIT`, or `ROLLOVER` line each, followed by the sanitized body inside `<<<BEGIN UNTRUSTED BOARD COMMENT id=... source=bus|poll latency_ms=... ...>>>` delimiters when multi-line or truncated |
 | Watch | 2 | Lookup failure (`--once` or three consecutive failures), unreadable checkpoint, lock or owner-record error (including unreadable ownership), or live different-session owner | one `ERROR` line |
-| Watch | 3 | Deduplicated health/drift alert (opt-in `--manifest` or `--heartbeat-config`, no board post) | one or more scrubbed `HEALTH <check_key> <status> <detail>` lines |
+| Watch | 3 | Deduplicated health/drift alert (opt-in `--manifest`, `--heartbeat-config`, or proactive `board.rollover` `ROLLOVER_SOON` alert; no board post) | one or more scrubbed `HEALTH <check_key> <status> <detail>` lines |
 | `--check-liveness` | 0 | Fresh tick and no recorded dead or mismatched owner | none |
 | `--check-liveness` | 1 | Tick stale, state missing/unreadable, ownership unreadable, dead PID or session mismatch | one `STALE` line naming the reason |
 
@@ -129,21 +129,52 @@ poll result or preventing the OS lock from being released. `--sleep SECONDS`
 makes the watchdog wait first, so a timer loop is one command. See the harness
 runbooks for PID-specific old-session recovery; never unlink a live lock.
 
+### Board rollover detection
+
+`board_watch.py` monitors the watched issue's metadata via conditional-GET
+(`If-None-Match` ETag) requests to `GET /repos/{repo}/issues/{issue}` on
+startup, periodically (`--rollover-check-interval`, default `3600` seconds;
+`0` disables periodic checks), and immediately upon receiving a Plane 1
+`kind="rollover"` (or `payload.rollover_to`) wake on the board's bus topic:
+
+- **Proactive rollover warning:** When the issue is still `open` and
+  `comments >= --rollover-threshold` (default `2300`; `0` disables), the
+  watcher emits a deduplicated
+  `HEALTH board.rollover ROLLOVER_SOON repo=<repo> issue=<issue> comments=<N> threshold=<T>`
+  line (exit `3` when alone) so `cos` can roll over before GitHub's 2,500-comment
+  cap and post a final `ROLLOVER` comment on the old board.
+- **Closed-issue wake:** When `state == "closed"`, the watcher parses the
+  issue body ("first message") for a canonical rollover target — preferring
+  `<!-- board-rollover: <N> -->` or `<!-- board-rollover: <owner>/<repo>#<N> -->`,
+  and falling back to human banner text such as `Moved to #<N>` or
+  `<owner>/<repo>#<N>` — emits
+  `ROLLOVER <repo>#<issue> -> <target_repo>#<target_issue> state=closed`
+  (or `-> unknown state=closed reason=no_target_in_body`), and exits `1`
+  immediately without looping silently on the dead board (including across
+  restarts when GitHub returns `304 Not Modified`).
+- **Bus rollover verification (security invariant):** A Plane 1 `rollover` bus
+  event (`--publish-wake --rollover-to <N>`) only triggers an immediate GitHub
+  issue-metadata check. Untrusted bus payloads are never trusted as a redirect
+  target; only a verified `state == "closed"` GitHub issue and its issue body
+  can produce a `ROLLOVER` wake.
+
 ### Deterministic `PING`/`PONG` and status facts (`--auto-pong`)
 
 Pass `--auto-pong` so `board_watch.py` answers explicitly addressed `PING`
 comments directly without waking the coordinator model (staying in the watch
 loop instead of exiting `1`). PING targeting is decoupled from `--only-to`
-delivery filtering:
+delivery filtering. Use the [board host tag](board.md#1-session-level-identity-anonymized-host-and-role-owned-labels)
+for `<host>`: an alias such as `devbox-main` or a legacy `host-<8hex>`.
+
 - **Unfiltered coordinators (e.g., CoS, Coach):** omit `--only-to` and pass
-  `--pong-for <role>@host-<8hex>` (or `--reply-role <role> --reply-host host-<8hex>`).
+  `--pong-for <role>@<host>` (or `--reply-role <role> --reply-host <host>`).
   The watcher auto-pongs only `PING` posts addressed to that identity while
   delivering all other board traffic normally.
-- **Filtered coordinators:** pass `--only-to <role>@host-<8hex>` (or
-  `--only-to <role> --reply-host host-<8hex>`).
+- **Filtered coordinators:** pass `--only-to <role>@<host>` (or
+  `--only-to <role> --reply-host <host>`).
 - Optional rate-limit flags: `--ping-rate-limit SECONDS` (default `60`) and
   `--ping-global-max N` (default `5`). CLI startup fails fast if `--auto-pong`
-  is enabled without a resolvable target and `host-<8hex>` tag.
+  is enabled without a resolvable target and host tag.
 
 - **Posting path:** Uses `tools/board_post.py` so every automatic `PONG` is
   linted by `board_post_check.py`, publishes its own Plane 1 bus wake, and
@@ -159,7 +190,7 @@ delivery filtering:
   (`--ping-rate-limit`) and global across-all-senders (`--ping-global-max`)
   rate limits.
 - **Health-check verification:** Callers evaluating a `PING` / liveness check
-  must verify the responding `PONG` header's role and `host-<8hex>` tag (not
+  must verify the responding `PONG` header's role and host tag (not
   only `RE: ping-<comment_id>`) so a stray `PONG` from another agent cannot
   be misread as the target host responding.
 - **Status fields in every `PONG`:**

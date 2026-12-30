@@ -84,6 +84,17 @@ if there is an issue**:
 
 - **Never block:** When waiting on an answer or approval, keep all unblocked
   work moving in parallel.
+- **No blocking input tools (`ask_user`, `relay_session_input`, modals/dialogs):**
+  Never call `ask_user`, `relay_session_input`, or any blocking dialog tool in
+  a coordinator or child session (`relay_session_input` wedges a Copilot
+  coordinator turn identically to `ask_user` and blocks queued board and
+  session deliveries).
+- **Required async blocker fallback:** When a child or coordinator hits a
+  blocker requiring developer input, report the blocker asynchronously with a
+  concrete recommendation (children notify their parent session; coordinators
+  present sequentially numbered, lettered options in chat), end the turn, and
+  continue unrelated work. Never call `ask_user`, `relay_session_input`, or
+  infer consent.
 - **While the human owner is away:** Continue authorized, reversible, and
   preparatory work (coding unblocked slices, running tests, staging unsent
   drafts, refreshing status pages, driving coordinator consensus). Record
@@ -92,7 +103,9 @@ if there is an issue**:
 
 ## 3. Decision-prompt format
 
-- **Ask in chat, never in a modal/dialog.**
+- **Ask asynchronously in chat, never via `ask_user`, `relay_session_input`, or a modal/dialog.**
+  Present the blocker with a concrete recommendation, end the turn, and
+  continue unrelated work; never infer consent.
 - **Each prompt must stand alone** with concise context, stakes,
   reversibility, and what happens if no action is taken.
 - Use short coded options (for example `1A` / `1B` / `1C`) with the

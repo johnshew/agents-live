@@ -104,6 +104,19 @@ class HeaderParsingAndFilterTests(unittest.TestCase):
         self.assertFalse(br.matches_filters(comment, to_recipients=("life@host-00000000",)))
         self.assertFalse(br.matches_filters(comment, to_recipients=("coach",)))
 
+    def test_alias_sender_and_mixed_qualified_recipients(self) -> None:
+        body = (
+            "[coord @ cli | laptop-a | s-11111111] ASK coord-1 "
+            "(TO: peer@build-and-test and hub@host-22222222): ready"
+        )
+        parsed = br.parse_board_header(body)
+        self.assertEqual(parsed.from_role, "coord")
+        self.assertEqual(parsed.to_recipients, ("peer@build-and-test", "hub@host-22222222"))
+        comment = {"id": 1, "body": body}
+        for target in ("peer", "peer@build-and-test", "hub@host-22222222"):
+            self.assertTrue(br.matches_filters(comment, to_recipients=(target,)))
+        self.assertFalse(br.matches_filters(comment, to_recipients=("peer@laptop-a",)))
+
     def test_combined_from_to_re_filters(self) -> None:
         comment = {
             "id": 42,

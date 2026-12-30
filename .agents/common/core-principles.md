@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Top-line engineering and operating principles shared across all repositories.
-ms.date: 2026-12-14
+ms.date: 2026-12-26
 ---
 # Core operating principles
 
@@ -14,6 +14,35 @@ ms.date: 2026-12-14
   the best permitted option. If none works, explain what still blocks the goal
   and continue independent work.
 - Verify the real-world or live-system result before marking work complete.
+- Prefer real-system tests at integration boundaries; apply the
+  [fleet testing philosophy](metrics-and-loops.md#fleet-testing-philosophy)
+  when choosing test scope or verifying UX.
+
+### Definition of Done (`Merged != Done`)
+
+All coordinators and `cos` must report the exact development task lifecycle
+stage and **never** collapse stages 1–3 into Done:
+
+1. **In progress** — coding or PR open.
+2. **Merged on `main` (unshipped)** — PR merged or GitHub issue auto-closed,
+   unit tests passed, **not** yet packaged in an RC or deployed.
+3. **Shipped in RC (unverified)** — packaged and live on Insiders or the target
+   host, awaiting independent verification.
+4. **Done (verified)** — independently confirmed working on real data.
+
+- **Promoter-gated products** (such as Knowledge Navigator): a fix or feature
+  is **not Done** until it ships in an RC **and** Promoter independently
+  verifies the original symptom is resolved on that RC with real data,
+  reporting a per-issue `Verified` / `Failed` list in its verdict.
+- **Non-Promoter repositories:** **Done** requires live verification of the
+  committed or deployed result on real data, not merely unit tests or a merge
+  commit.
+- **GitHub auto-close is not Done:** GitHub automatically closing an issue on
+  PR merge (`Closes #NNN`) proves only stage 2 (`Merged on main (unshipped)`),
+  never stage 4 (`Done (verified)`).
+- See [metrics-and-loops.md](metrics-and-loops.md#1-closed-loop-post-ship-measure)
+  for post-ship `MEASURE` and the Coach/effectiveness audit for premature Done
+  claims (target: `0`).
 
 ## 2. Safety in tools, not prompts
 
@@ -53,6 +82,8 @@ globally:
 - Access, permission, account, or people changes
 - Installing, altering, or restarting host services or daemons
 - Breaking schema, contract, or merge-policy changes
+- Significant new features in shared or public repositories (see
+  [Section 8](#8-shared-and-public-repository-governance))
 - Creating new remotes/repositories or publishing external/customer-facing
   text
 
@@ -164,3 +195,27 @@ Choose the matching tier:
   [Section 4 (Human-Reserved)](#4-standardized-human-reserved-list) or Tier-1
   invariants (no secret/token leakage, correct scope routing, and
   untrusted-content marking).
+
+## 8. Shared and public repository governance
+
+This standing rule applies to `agents-live`, `workiq-cache`,
+`workiq-navigator`, and any other repository shared with others or published
+externally (per developer decision `D-215`):
+
+- **Explicit developer approval for significant new features:** Significant
+  new features in shared or public repositories require explicit developer
+  approval **before implementation or merge**. Routine bug fixes, targeted
+  tests, and minor maintenance within existing scope remain autonomous;
+  introducing a new feature, subsystem, CLI surface, or major capability does
+  not. Standing `cos` approval authority does not waive this gate without a
+  qualifying `DEVELOPER DIRECTIVE:` or direct developer confirmation.
+- **Strict repository-boundary commit and code hygiene:** Commits, PR titles
+  and bodies, code, docstrings, comments, filenames, and tests in shared or
+  public repositories **must not** contain references to projects, agents,
+  requirements, investigation codes, or fleet workflows outside that
+  repository. Examples of forbidden cross-boundary references include
+  initiative/workstream codes (such as `1W`, `1A`, `1T`, `Spike 2`, `Slice`),
+  internal agent role names (such as `Coach`, `CoS`), external issue numbers
+  (such as `#426`), machine hostnames, and sibling-repository names, unless
+  legitimately part of that repository's own public contract.
+

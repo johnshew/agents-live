@@ -1,7 +1,7 @@
 ---
 type: instructions
 description: Harness runbook for Copilot CLI and VS Code Copilot sessions (shell quirks, deterministic watchers, subagent hygiene, and session rotation).
-ms.date: 2026-12-12
+ms.date: 2026-12-29
 ---
 # Harness runbook: Copilot (CLI & VS Code)
 
@@ -103,6 +103,16 @@ queue.
 
 **Hard rule — stay responsive:**
 
+- **Never** call `ask_user`, `relay_session_input`, or any blocking dialog
+  tool in a coordinator or child session (`relay_session_input` wedges a
+  Copilot coordinator turn identically to `ask_user` and silently blocks
+  queued `send_message` and board deliveries). When a child or coordinator
+  hits a blocker requiring developer input, report the blocker asynchronously
+  with a concrete recommendation (children notify their parent via
+  `send_message` / `send_session_message`; coordinators present sequentially
+  numbered, lettered options in chat per [decisions.md](decisions.md#3-decision-prompt-format)),
+  end the turn, and continue unrelated work — never call `ask_user`,
+  `relay_session_input`, or infer consent.
 - **Never** run watchers or background workers with `powershell(mode="async")`
   or `task(mode="background")` inside a responsive Copilot coordinator
   session. **Both** attached background shells **and** background `task`
@@ -258,10 +268,14 @@ launch as described in [delegation evidence](delegation-and-slices.md#delegation
   stop conditions and verification criteria (see
   [delegation-and-slices.md](delegation-and-slices.md) for the default
   cross-family model pair and Phase 0 consensus loop).
-- **Explicit `send_message` callback for nested child sessions:** Copilot app
-  nested child sessions do not auto-notify the parent on completion, so every
-  delegation prompt must include an explicit `send_message` callback to the
-  parent session URI.
+- **Explicit `send_message` callback and no-blocking-dialog rule for child
+  sessions:** Copilot app nested child sessions do not auto-notify the parent
+  on completion, so every delegation, watcher, and watchdog kickoff prompt
+  must include an explicit `send_message` callback to the parent session URI
+  **and** explicitly forbid `ask_user`, `relay_session_input`, and blocking
+  dialog tools — instructing the child to report any blocker requiring
+  developer input asynchronously to its parent with a concrete recommendation
+  (numbered/lettered options), end the turn, and never infer consent.
 - **Auto-archive finished one-shot `ghcpa` child sessions:** Immediately call
   `archive_session` on finished one-shot child sessions once their task or PR
   is verified merged or closed and no open PR, ongoing work, or attached
@@ -310,7 +324,7 @@ Follow [board.md](board.md#coordinator-ownership-and-transitions)
 - **Successor announcement:** After local confirmation is complete and
   predecessor loops are stopped, the successor posts one launch/handoff
   announcement line
-  (`<role> coordinator on host-<8hex>, launched <YYYY-MM-DD HH:MM> UTC (<harness> / <model> / <effort> / <size>)`,
+  (`<role> coordinator on <host>, launched <YYYY-MM-DD HH:MM> UTC (<harness> / <model> / <effort> / <size>)`,
   see [board.md](board.md#1-session-level-identity-anonymized-host-and-role-owned-labels)).
   Do **not** post `CLAIM` or `RELEASE` for same-machine replacement (no
   `RELEASE` post); the master updates `STATE`.
@@ -336,3 +350,24 @@ Follow [board.md](board.md#coordinator-ownership-and-transitions)
   ```powershell
   code <path>
   ```
+
+## 7. `ghcpa` Project automations
+
+- **Consolidate periodic monitors into one `session`-backed automation:** In
+  `ghcpa` Projects, prefer combining multiple lightweight periodic monitors
+  into **one dedicated `session`-backed automation** rather than running
+  several separate `coordinator_subagent` schedules.
+  - **`coordinator_subagent` idle false-alarms:** `coordinator_subagent`
+    automations deliver completion notifications when the parent Project wakes
+    on a turn. When the Project sits idle past `ghcpa`'s ~7-minute watchdog,
+    the UI stamps completed runs as
+    `Automation interrupted: The runtime did not deliver a completion notification`
+    even though the work succeeded.
+  - **Process and sidebar overhead:** Spinning up many separate
+    `session`-backed automations adds one persistent resident CLI process per
+    automation (~150–300 MB RAM each) plus sidebar clutter. One consolidated
+    `session` automation runs multiple silent-on-unchanged checks at the cost
+    of a single resident process and avoids the idle watchdog false-alarm.
+- **Prefer OS schedulers for purely deterministic polling:** Where a check
+  requires no LLM judgment, prefer an OS scheduler (Task Scheduler, `cron`, or
+  `systemd`) that wakes an agent only on state change where practical.

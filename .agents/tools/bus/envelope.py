@@ -14,7 +14,7 @@ DEFAULT_ALGORITHM = "AES-256-GCM"
 DEFAULT_MAX_PAYLOAD_BYTES = 4096
 MAX_WIRE_ENVELOPE_BYTES = 16384
 TOPIC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-VALID_KINDS = frozenset({"wake", "coord", "heartbeat", "event"})
+VALID_KINDS = frozenset({"wake", "coord", "heartbeat", "event", "rollover"})
 
 
 class EnvelopeError(ValueError):

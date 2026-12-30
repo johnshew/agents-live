@@ -48,12 +48,14 @@ class AgentBus:
         *,
         sender: str | None = None,
         extra_keys: Sequence[bytes] = (),
+        receive_keys_by_topic: dict[str, bytes] | None = None,
         max_payload_bytes: int | None = DEFAULT_MAX_PAYLOAD_BYTES,
         state_path: Path | str | None = None,
         dedup_window: int = 2048,
     ) -> None:
         self._transport = transport
         self._key = key
+        self._receive_keys = dict(receive_keys_by_topic or {})
         self._keys_by_kid: dict[str, bytes] = {key_id(key): key}
         for extra in extra_keys:
             self._keys_by_kid[key_id(extra)] = extra
@@ -133,6 +135,13 @@ class AgentBus:
             return envelope.with_seq(published.seq)
         return envelope
 
+    def _decrypt(self, encrypted: EncryptedEnvelope) -> Envelope:
+        # Ingress keys must never authorize board messages.
+        if encrypted.topic in self._receive_keys:
+            key = self._receive_keys[encrypted.topic]
+            return decrypt_envelope(encrypted, keys_by_kid={key_id(key): key})
+        return decrypt_envelope(encrypted, self._key, keys_by_kid=self._keys_by_kid)
+
     def replay(
         self,
         topic: str,
@@ -149,7 +158,7 @@ class AgentBus:
         raw_items = self._transport.replay(topic, since_seq=since_seq, limit=limit)
         result: list[Envelope] = []
         for enc in raw_items:
-            env = decrypt_envelope(enc, self._key, keys_by_kid=self._keys_by_kid)
+            env = self._decrypt(enc)
             if not deduplicate or self._record_and_check_new(env):
                 result.append(env)
         return result
@@ -174,7 +183,7 @@ class AgentBus:
                         self._watermarks[topic] = max(self._watermarks.get(topic, 0), seq)
 
         def _deliver(encrypted: EncryptedEnvelope) -> None:
-            env = decrypt_envelope(encrypted, self._key, keys_by_kid=self._keys_by_kid)
+            env = self._decrypt(encrypted)
             if self._record_and_check_new(env):
                 handler(env)
 

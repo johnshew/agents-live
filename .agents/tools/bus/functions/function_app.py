@@ -59,6 +59,31 @@ def health(req: func.HttpRequest) -> func.HttpResponse:
     return _json_response(200, {"status": "ok", "service": "agent-bus"})
 
 
+def _webhook(source: str, req: func.HttpRequest) -> func.HttpResponse:
+    status, result = _get_handlers().handle_webhook(
+        source, req.headers, req.get_body(), req.params
+    )
+    return _json_response(status, result)
+
+
+@app.route(route="webhooks/voipms", methods=["POST"])
+def voipms(req: func.HttpRequest) -> func.HttpResponse:
+    return _webhook("voipms", req)
+
+
+@app.route(route="webhooks/graph", methods=["POST"])
+def graph(req: func.HttpRequest) -> func.HttpResponse:
+    # Validation has a short deadline and must not initialize Cosmos or Web PubSub.
+    if "validationToken" in req.params:
+        return func.HttpResponse(req.params["validationToken"], status_code=200, mimetype="text/plain")
+    return _webhook("graph", req)
+
+
+@app.route(route="webhooks/github", methods=["POST"])
+def github(req: func.HttpRequest) -> func.HttpResponse:
+    return _webhook("github", req)
+
+
 @app.route(route="negotiate", methods=["POST"])
 def negotiate(req: func.HttpRequest) -> func.HttpResponse:
     status, payload = _get_handlers().handle_negotiate(

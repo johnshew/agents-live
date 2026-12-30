@@ -1110,6 +1110,56 @@ class EditAndFilterTests(unittest.TestCase):
             rc2, out2 = _poll(sp, edited)
             self.assertEqual((rc2, out2), (0, ""))
 
+    def test_cli_emits_unicode_batch_and_checkpoints_with_cp1252_stdio(self) -> None:
+        previous_poll = "2026-12-05T13:10:00Z"
+        edited_at = "2026-12-05T13:30:00Z"
+        created_at = "2026-12-05T13:31:00Z"
+        comments = [
+            _c(10, "[wc @ copilot] changed", updated=edited_at),
+            _c(13, "[wc @ copilot] new\n- Direction: \u2197", created=created_at),
+        ]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            io.BytesIO() as output,
+            io.TextIOWrapper(output, encoding="cp1252") as stdout,
+            io.TextIOWrapper(io.BytesIO(), encoding="cp1252") as stderr,
+        ):
+            sp = Path(tmp) / "state.json"
+            bw.save_state(
+                sp,
+                {
+                    "last_comment_id": 12,
+                    "last_poll_utc": previous_poll,
+                    "since": previous_poll,
+                    "seen_updates": {"10": "2026-12-05T13:00:00Z"},
+                },
+            )
+            args = ["--repo", "owner/repo", "--issue", "1", "--state", str(sp), "--once", "--no-bus"]
+            with (
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+                mock.patch.object(bw, "resolve_gh_token", return_value="tok"),
+                mock.patch.object(
+                    bw, "fetch_comments_http",
+                    return_value=bw.FetchResult(status=200, etag=None, comments=comments),
+                ),
+            ):
+                self.assertEqual(bw.main(args), bw.EXIT_BOARD)
+                emitted = output.getvalue()
+                text = emitted.decode("utf-8")
+                self.assertIn(f"EDIT 10 {edited_at} [wc @ copilot] changed", text)
+                self.assertIn(f"BOARD 13 {created_at} [wc @ copilot] new", text)
+                self.assertIn("- Direction: \u2197", text)
+                self.assertEqual((stderr.encoding, stderr.errors), ("utf-8", "replace"))
+
+                saved = json.loads(sp.read_text(encoding="utf-8"))
+                self.assertGreater(saved["last_poll_utc"], previous_poll)
+                self.assertEqual(saved["last_comment_id"], 13)
+                self.assertEqual(saved["seen_updates"], {"10": edited_at, "13": created_at})
+
+                self.assertEqual(bw.main(args), 0)
+                self.assertEqual(output.getvalue(), emitted)
+
     def test_legacy_state_does_not_replay_old_comments(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sp = Path(tmp) / "state.json"
@@ -1284,6 +1334,65 @@ class EditAndFilterTests(unittest.TestCase):
         self.assertTrue(f("[a @ b] STATUS a-1 (TO: cos; FYI: app-coord@host-8bd8d5c6): x", hq))
         self.assertFalse(f("[a @ b] STATUS a-1 (TO: app-coord@host-11111111): x", hq))
         self.assertFalse(f("[a @ b] STATUS a-1 (TO: cos@host-8bd8d5c6): x", hq))
+
+    def test_only_to_annotated_host_preserves_host_scope(self) -> None:
+        line = "[a @ b] STATUS a-1 (TO: agent-standards@host-a (s-12345678)): x"
+        target = ("agent-standards@host-a",)
+        self.assertTrue(bw.passes_addressee_filter(line, ("agent-standards",)))
+        self.assertTrue(bw.passes_addressee_filter(line, target))
+        self.assertFalse(bw.passes_addressee_filter(line.replace("host-a", "host-b"), target))
+
+    def test_annotated_ping_keeps_later_recipients_and_cc_scope(self) -> None:
+        line = (
+            "[a @ b] PING a-1 (TO: agent-standards@devbox-a (s-12345678), "
+            "other-role (note); CC: observer (note, all)): x"
+        )
+        for name in ("agent-standards@devbox-a", "other-role"):
+            self.assertTrue(bw.passes_addressee_filter(line, (name,)))
+            self.assertTrue(bw.is_explicitly_addressed_ping(line, (name,)))
+        self.assertTrue(bw.passes_addressee_filter(line, ("observer",)))
+        self.assertFalse(bw.is_explicitly_addressed_ping(line, ("observer",)))
+        self.assertFalse(bw.passes_addressee_filter(line, ("unrelated",)))
+        self.assertFalse(bw.is_explicitly_addressed_ping(line, ("agent-standards@devbox-b",)))
+
+    def test_nested_parens_in_re_and_notes_preserve_only_to_and_ping_matching(self) -> None:
+        status_line = "[a @ b] STATUS a-1 (TO: life@host-a; RE: rollout (phase 2 (retry))): x"
+        ping_line = "[a @ b] PING a-1 (TO: life@host-a; RE: rollout (phase 2 (retry))): x"
+        for line in (status_line, ping_line):
+            self.assertTrue(bw.passes_addressee_filter(line, ("life@host-a",)))
+            self.assertTrue(bw.passes_addressee_filter(line, ("life",)))
+            self.assertFalse(bw.passes_addressee_filter(line, ("life@host-b",)))
+            self.assertFalse(bw.passes_addressee_filter(line, ("unrelated",)))
+        self.assertTrue(bw.is_explicitly_addressed_ping(ping_line, ("life@host-a",)))
+        self.assertTrue(bw.is_explicitly_addressed_ping(ping_line, ("life",)))
+        self.assertFalse(bw.is_explicitly_addressed_ping(ping_line, ("life@host-b",)))
+        self.assertFalse(bw.is_explicitly_addressed_ping(ping_line, ("unrelated",)))
+
+        deep_line = (
+            "[a @ b] PING a-2 (TO: life@host-a (s-12345678 (primary)); "
+            "CC: observer (note; all (v2)); RE: rollout (phase 2 (retry); all)): x"
+        )
+        self.assertTrue(bw.passes_addressee_filter(deep_line, ("life@host-a",)))
+        self.assertTrue(bw.is_explicitly_addressed_ping(deep_line, ("life@host-a",)))
+        self.assertTrue(bw.passes_addressee_filter(deep_line, ("observer",)))
+        self.assertFalse(bw.is_explicitly_addressed_ping(deep_line, ("observer",)))
+        self.assertFalse(bw.passes_addressee_filter(deep_line, ("unrelated",)))
+        self.assertFalse(bw.is_explicitly_addressed_ping(deep_line, ("life@host-b",)))
+
+    def test_unbalanced_parens_in_routing_block_fail_safely(self) -> None:
+        unclosed = "[a @ b] PING a-1 (TO: life@host-a; RE: rollout (phase 2 (retry)): x"
+        self.assertIsNone(bw._header_routing_block(unclosed))
+        self.assertTrue(bw._has_truncated_routing_block(unclosed))
+        self.assertFalse(bw.is_explicitly_addressed_ping(unclosed, ("life@host-a",)))
+
+        extra_close = (
+            "[a @ b] PING a-1 (TO: life@host-a; RE: rollout (phase 2 (retry))): "
+            "summary ) extra)"
+        )
+        self.assertTrue(bw.passes_addressee_filter(extra_close, ("life@host-a",)))
+        self.assertFalse(bw.passes_addressee_filter(extra_close, ("unrelated",)))
+        self.assertTrue(bw.is_explicitly_addressed_ping(extra_close, ("life@host-a",)))
+        self.assertFalse(bw.is_explicitly_addressed_ping(extra_close, ("unrelated",)))
 
     def test_only_to_role_matches_host_names_without_prefix_matches(self) -> None:
         target = ("app-coord",)
@@ -1531,6 +1640,14 @@ class EditAndFilterTests(unittest.TestCase):
         self.assertIn("workspace", notes_text)
         self.assertIn("0 running attached shells", notes_text)
         self.assertIn("0 running background task agents", notes_text)
+        self.assertIn("ask_user", notes_text)
+        self.assertIn("relay_session_input", notes_text)
+
+        for key in ("primary", "watchdog"):
+            prompt_text = payload[key]["prompt"]
+            self.assertIn("Never call ask_user, relay_session_input, or blocking dialog tools", prompt_text)
+            self.assertIn("concrete recommendation", prompt_text)
+            self.assertIn("never infer consent", prompt_text)
 
         primary_prompt = payload["primary"]["prompt"]
         self.assertIn("--state .local/board-watch-state.json", primary_prompt)
@@ -2770,7 +2887,7 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
             self.assertEqual(cm1.exception.code, 2)
 
             with self.assertRaises(SystemExit) as cm2:
-                bw.parse_args(["--auto-pong", "--only-to", "life", "--reply-host", "not-a-host"])
+                bw.parse_args(["--auto-pong", "--only-to", "life", "--reply-host", "bad_host"])
             self.assertEqual(cm2.exception.code, 2)
 
             with self.assertRaises(SystemExit) as cm3:
@@ -2799,6 +2916,41 @@ class PingPongAndResponsivenessTests(unittest.TestCase):
                 bw.parse_args(["--auto-pong", "--pong-for", "coach"])
             with self.assertRaises(SystemExit):
                 bw.parse_args(["--auto-pong", "--reply-role", "coach"])
+
+    def test_auto_pong_alias_and_legacy_round_trip(self) -> None:
+        import board_post_check
+
+        for sender, target in (("laptop-a", "host-11111111"), ("host-22222222", "build-and-test")):
+            with self.subTest(sender=sender, target=target):
+                addr = f"coord@{target}"
+                ping = f"[peer @ cli | {sender} | s-aaaaaaaa] PING peer-1 (TO: {addr}): probe"
+                args = bw.parse_args(["--auto-pong", "--pong-for", addr])
+                self.assertTrue(bw.passes_addressee_filter(ping, (addr,)))
+                self.assertFalse(bw.passes_addressee_filter(ping, ("coord@workstation-1",)))
+                poster = mock.Mock(return_value={"comment_id": 2, "bus_wake_published": True})
+                handled, _, _ = bw.handle_auto_pong(
+                    bw.BoardPost(comment_id=1, created_at="2026-12-21T04:00:00Z", first_line=ping),
+                    {},
+                    repo="owner/repo",
+                    issue=1,
+                    pong_for=tuple(args.pong_for),
+                    now_iso="2026-12-21T04:00:01Z",
+                    session_tag="s-bbbbbbbb",
+                    poster=poster,
+                )
+                self.assertTrue(handled)
+                body = poster.call_args.kwargs["body"]
+                self.assertIn(f"[coord @ watcher | {target} | s-bbbbbbbb] PONG (TO: peer@{sender};", body)
+                self.assertEqual(board_post_check.check_post(body, expected_host_tag=target), [])
+
+    def test_watcher_host_flags_accept_aliases_and_reject_asset_names(self) -> None:
+        for flag in ("--reply-host", "--only-to", "--pong-for"):
+            prefix = [] if flag != "--reply-host" else ["--reply-role", "coord"]
+            base = ["--auto-pong", *prefix, flag]
+            qualifier = "" if flag == "--reply-host" else "coord@"
+            self.assertTrue(bw.parse_args([*base, qualifier + "devbox-main"]).auto_pong)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                bw.parse_args([*base, qualifier + "CpC-example"])
 
     def test_auto_pong_unfiltered_with_reply_role_and_host(self) -> None:
         own_ping = "[cos @ copilot | host-11111111 | s-aaaaaaaa] PING cos-90 (TO: coach@host-11111111): ping coach"
@@ -3286,6 +3438,906 @@ class TimingMetricsTests(unittest.TestCase):
             self.assertEqual(len(lines), 5)
             seqs = [json.loads(line)["seq"] for line in lines]
             self.assertEqual(seqs, [7, 8, 9, 10, 11])
+
+
+class BoardRolloverDetectionTests(unittest.TestCase):
+    def test_parse_rollover_target_machine_marker_and_human_banners(self) -> None:
+        # Machine marker takes precedence over human banner text.
+        body = (
+            "Moved to #333\n"
+            "<!-- board-rollover: johnshew/life#444 -->\n"
+        )
+        target = bw.parse_rollover_target(
+            body, current_repo="johnshew/life", current_issue=100
+        )
+        self.assertEqual(target, bw.RolloverTarget(repo="johnshew/life", issue=444))
+
+        for sample, expected in (
+            ("<!-- board-rollover: 444 -->", bw.RolloverTarget("johnshew/life", 444)),
+            ("<!-- board-rollover: #445 -->", bw.RolloverTarget("johnshew/life", 445)),
+            ("Moved to #446", bw.RolloverTarget("johnshew/life", 446)),
+            ("Moved to issue #447", bw.RolloverTarget("johnshew/life", 447)),
+            ("Moved to johnshew/other#448", bw.RolloverTarget("johnshew/other", 448)),
+            (
+                "Moved to [johnshew/life#449](https://github.com/johnshew/life/issues/449)",
+                bw.RolloverTarget("johnshew/life", 449),
+            ),
+            (
+                "Rolled over to https://github.com/johnshew/life/issues/450",
+                bw.RolloverTarget("johnshew/life", 450),
+            ),
+            ("New board: #451", bw.RolloverTarget("johnshew/life", 451)),
+        ):
+            with self.subTest(sample=sample):
+                self.assertEqual(
+                    bw.parse_rollover_target(
+                        sample, current_repo="johnshew/life", current_issue=100
+                    ),
+                    expected,
+                )
+
+        # Rejects self-references and non-positive issue numbers.
+        self.assertIsNone(
+            bw.parse_rollover_target(
+                "<!-- board-rollover: 100 -->",
+                current_repo="johnshew/life",
+                current_issue=100,
+            )
+        )
+        self.assertIsNone(
+            bw.parse_rollover_target(
+                "<!-- board-rollover: 0 -->",
+                current_repo="johnshew/life",
+                current_issue=100,
+            )
+        )
+
+    def test_proactive_rollover_soon_alert_deduplicated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            bw.save_state(sp, {"last_comment_id": 10, "since": "2026-12-20T12:00:00Z"})
+
+            # Below threshold (2299 < 2300): quiet.
+            out0 = io.StringIO()
+            rc0 = bw.run_watcher(
+                repo="owner/repo",
+                issue=1,
+                state_path=sp,
+                ignore_prefixes=(),
+                interval=60,
+                max_seconds=60,
+                once=True,
+                seed_id=None,
+                fetcher=lambda *a, **kw: bw.FetchResult(304, '"c1"', []),
+                issue_fetcher=lambda *a, **kw: bw.IssueMetadataResult(
+                    status=200, etag='"i1"', state="open", comments=2299, body="active board"
+                ),
+                token_provider=lambda: "tok",
+                now_fn=lambda: "2026-12-20T12:01:00Z",
+                out=out0,
+            )
+            self.assertEqual(rc0, 0)
+            self.assertEqual(out0.getvalue(), "")
+
+            # At threshold (2300): emits deduplicated HEALTH warning (exit 3).
+            out1 = io.StringIO()
+            rc1 = bw.run_watcher(
+                repo="owner/repo",
+                issue=1,
+                state_path=sp,
+                ignore_prefixes=(),
+                interval=60,
+                max_seconds=60,
+                once=True,
+                seed_id=None,
+                fetcher=lambda *a, **kw: bw.FetchResult(304, '"c1"', []),
+                issue_fetcher=lambda *a, **kw: bw.IssueMetadataResult(
+                    status=200, etag='"i2"', state="open", comments=2300, body="active board"
+                ),
+                token_provider=lambda: "tok",
+                now_fn=lambda: "2026-12-20T13:01:00Z",
+                out=out1,
+            )
+            self.assertEqual(rc1, bw.EXIT_HEALTH)
+            self.assertEqual(
+                out1.getvalue().strip(),
+                "HEALTH board.rollover ROLLOVER_SOON repo=owner/repo issue=1 comments=2300 threshold=2300",
+            )
+
+            # Subsequent check above threshold (2350): deduplicated, stays quiet.
+            out2 = io.StringIO()
+            rc2 = bw.run_watcher(
+                repo="owner/repo",
+                issue=1,
+                state_path=sp,
+                ignore_prefixes=(),
+                interval=60,
+                max_seconds=60,
+                once=True,
+                seed_id=None,
+                fetcher=lambda *a, **kw: bw.FetchResult(304, '"c1"', []),
+                issue_fetcher=lambda *a, **kw: bw.IssueMetadataResult(
+                    status=200, etag='"i3"', state="open", comments=2350, body="active board"
+                ),
+                token_provider=lambda: "tok",
+                now_fn=lambda: "2026-12-20T14:01:00Z",
+                out=out2,
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(out2.getvalue(), "")
+
+    def test_closed_issue_emits_rollover_on_startup_and_on_304_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            bw.save_state(sp, {"last_comment_id": 10, "since": "2026-12-20T12:00:00Z"})
+
+            seen_etags: list[str | None] = []
+
+            def _issue_fetcher(repo: str, issue: int, token: str, *, etag: str | None = None):
+                seen_etags.append(etag)
+                if etag is None:
+                    return bw.IssueMetadataResult(
+                        status=200,
+                        etag='"closed-v1"',
+                        state="closed",
+                        comments=2450,
+                        body="Board closed.\n<!-- board-rollover: 444 -->\n",
+                    )
+                return bw.IssueMetadataResult(status=304, etag=etag)
+
+            out1 = io.StringIO()
+            rc1 = bw.run_watcher(
+                repo="owner/repo",
+                issue=426,
+                state_path=sp,
+                ignore_prefixes=(),
+                interval=60,
+                max_seconds=60,
+                once=False,
+                seed_id=None,
+                fetcher=lambda *a, **kw: self.fail("comment poll should not run on closed board"),
+                issue_fetcher=_issue_fetcher,
+                token_provider=lambda: "tok",
+                now_fn=lambda: "2026-12-20T12:05:00Z",
+                out=out1,
+            )
+            self.assertEqual(rc1, bw.EXIT_BOARD)
+            self.assertEqual(
+                out1.getvalue().strip(),
+                "ROLLOVER owner/repo#426 -> owner/repo#444 state=closed",
+            )
+
+            # Restarting against the same dead issue gets 304 and still wakes immediately.
+            out2 = io.StringIO()
+            rc2 = bw.run_watcher(
+                repo="owner/repo",
+                issue=426,
+                state_path=sp,
+                ignore_prefixes=(),
+                interval=60,
+                max_seconds=60,
+                once=False,
+                seed_id=None,
+                fetcher=lambda *a, **kw: self.fail("comment poll should not run on closed board"),
+                issue_fetcher=_issue_fetcher,
+                token_provider=lambda: "tok",
+                now_fn=lambda: "2026-12-20T12:06:00Z",
+                out=out2,
+            )
+            self.assertEqual(rc2, bw.EXIT_BOARD)
+            self.assertEqual(
+                out2.getvalue().strip(),
+                "ROLLOVER owner/repo#426 -> owner/repo#444 state=closed",
+            )
+            self.assertEqual(seen_etags, [None, '"closed-v1"'])
+
+    def test_closed_issue_without_target_still_wakes_coordinator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            bw.save_state(sp, {"last_comment_id": 10, "since": "2026-12-20T12:00:00Z"})
+            out = io.StringIO()
+            rc = bw.run_watcher(
+                repo="owner/repo",
+                issue=426,
+                state_path=sp,
+                ignore_prefixes=(),
+                interval=60,
+                max_seconds=60,
+                once=True,
+                seed_id=None,
+                fetcher=lambda *a, **kw: bw.FetchResult(304, '"c1"', []),
+                issue_fetcher=lambda *a, **kw: bw.IssueMetadataResult(
+                    status=200, etag='"c-no-target"', state="closed", comments=50, body="Closed."
+                ),
+                token_provider=lambda: "tok",
+                now_fn=lambda: "2026-12-20T12:05:00Z",
+                out=out,
+            )
+            self.assertEqual(rc, bw.EXIT_BOARD)
+            self.assertEqual(
+                out.getvalue().strip(),
+                "ROLLOVER owner/repo#426 -> unknown state=closed reason=no_target_in_body",
+            )
+
+    def test_periodic_rollover_check_runs_on_interval_and_sends_etag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            bw.save_state(sp, {"last_comment_id": 10, "since": "2026-12-20T12:00:00Z"})
+
+            timestamps = iter(
+                [
+                    "2026-12-20T12:00:00Z",  # startup issue check
+                    "2026-12-20T12:00:01Z",  # poll 1
+                    "2026-12-20T12:00:02Z",  # wait budget check
+                    "2026-12-20T13:05:00Z",  # poll 2 (>= 3600s later)
+                    "2026-12-20T13:05:00Z",  # periodic issue check
+                ]
+            )
+            seen_etags: list[str | None] = []
+
+            def _issue_fetcher(repo: str, issue: int, token: str, *, etag: str | None = None):
+                seen_etags.append(etag)
+                if len(seen_etags) == 1:
+                    return bw.IssueMetadataResult(
+                        status=200, etag='"ie1"', state="open", comments=100, body="active"
+                    )
+                return bw.IssueMetadataResult(
+                    status=200,
+                    etag='"ie2"',
+                    state="closed",
+                    comments=2400,
+                    body="Moved to owner/repo#445",
+                )
+
+            clock = [0.0]
+
+            def _sleep(sec: float) -> None:
+                clock[0] += sec
+
+            out = io.StringIO()
+            rc = bw.run_watcher(
+                repo="owner/repo",
+                issue=426,
+                state_path=sp,
+                ignore_prefixes=(),
+                interval=60,
+                max_seconds=300,
+                once=False,
+                seed_id=None,
+                fetcher=lambda *a, **kw: bw.FetchResult(304, '"c1"', []),
+                issue_fetcher=_issue_fetcher,
+                rollover_check_interval=3600,
+                token_provider=lambda: "tok",
+                sleep_fn=_sleep,
+                clock_fn=lambda: clock[0],
+                now_fn=lambda: next(timestamps, "2026-12-20T13:05:00Z"),
+                out=out,
+            )
+            self.assertEqual(rc, bw.EXIT_BOARD)
+            self.assertEqual(seen_etags, [None, '"ie1"'])
+            self.assertEqual(
+                out.getvalue().strip(),
+                "ROLLOVER owner/repo#426 -> owner/repo#445 state=closed",
+            )
+
+    def test_rollover_cli_flags_and_validation(self) -> None:
+        args = bw.parse_args([])
+        self.assertEqual(args.rollover_check_interval, 3600)
+        self.assertEqual(args.rollover_threshold, 2300)
+        self.assertIsNone(args.rollover_to)
+
+        custom = bw.parse_args(
+            ["--rollover-check-interval", "900", "--rollover-threshold", "2200", "--rollover-to", "444"]
+        )
+        self.assertEqual(custom.rollover_check_interval, 900)
+        self.assertEqual(custom.rollover_threshold, 2200)
+        self.assertEqual(custom.rollover_to, 444)
+
+        for bad in (
+            ["--rollover-check-interval", "-1"],
+            ["--rollover-threshold", "-1"],
+            ["--rollover-to", "0"],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                bw.parse_args(bad)
+
+    def test_parse_rollover_target_426_banner_regression(self) -> None:
+        # Exact closed #426 issue-body phrasing.
+        body_426 = "Active board is now **johnshew/life#444**"
+        self.assertEqual(
+            bw.parse_rollover_target(
+                body_426, current_repo="johnshew/life", current_issue=426
+            ),
+            bw.RolloverTarget(repo="johnshew/life", issue=444),
+        )
+        # Machine marker still takes precedence over human banner text.
+        body_with_marker = (
+            "Active board is now **johnshew/life#444**\n"
+            "<!-- board-rollover: johnshew/life#445 -->\n"
+        )
+        self.assertEqual(
+            bw.parse_rollover_target(
+                body_with_marker, current_repo="johnshew/life", current_issue=426
+            ),
+            bw.RolloverTarget(repo="johnshew/life", issue=445),
+        )
+
+    def test_issue_metadata_failure_backoff_and_recovery_does_not_shrink_poll_wait(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            bw.save_state(sp, {"last_comment_id": 10, "since": "2026-12-20T12:00:00Z"})
+
+            clock = [0.0]
+            sleeps: list[float] = []
+            metadata_call_times: list[float] = []
+            comment_poll_times: list[float] = []
+
+            def _sleep(sec: float) -> None:
+                sleeps.append(sec)
+                clock[0] += sec
+
+            def _now_iso() -> str:
+                base = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+                dt = base + timedelta(seconds=clock[0])
+                return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            def _comment_fetcher(*args, **kwargs):
+                comment_poll_times.append(clock[0])
+                return bw.FetchResult(304, '"c1"', [])
+
+            def _issue_fetcher(repo: str, issue: int, token: str, *, etag: str | None = None):
+                metadata_call_times.append(clock[0])
+                # Fail first 3 attempts (t=0, t=60, t=120); recover on 4th attempt (t=240).
+                if len(metadata_call_times) <= 3:
+                    raise RuntimeError("GitHub 503 outage")
+                return bw.IssueMetadataResult(
+                    status=200,
+                    etag='"recovered"',
+                    state="closed",
+                    comments=2450,
+                    body="Active board is now **owner/repo#444**",
+                )
+
+            out = io.StringIO()
+            err = io.StringIO()
+            rc = bw.run_watcher(
+                repo="owner/repo",
+                issue=426,
+                state_path=sp,
+                ignore_prefixes=(),
+                interval=60,
+                max_seconds=360,
+                once=False,
+                seed_id=None,
+                fetcher=_comment_fetcher,
+                issue_fetcher=_issue_fetcher,
+                rollover_check_interval=3600,
+                token_provider=lambda: "tok",
+                sleep_fn=_sleep,
+                clock_fn=lambda: clock[0],
+                now_fn=_now_iso,
+                out=out,
+                err=err,
+            )
+            self.assertEqual(rc, bw.EXIT_BOARD)
+            self.assertEqual(
+                out.getvalue().strip(),
+                "ROLLOVER owner/repo#426 -> owner/repo#444 state=closed",
+            )
+            # Normal comment poll wait must never shrink to 0.1s on metadata failure.
+            self.assertEqual(sleeps, [60, 60, 60, 60])
+            self.assertEqual(comment_poll_times, [0.0, 60.0, 120.0, 180.0, 240.0])
+            # Metadata attempts follow backoff: t=0 (fail, +30s), t=60 (fail, +60s),
+            # t=120 (fail, +120s -> skip t=180!), t=240 (recover!).
+            self.assertEqual(metadata_call_times, [0.0, 60.0, 120.0, 240.0])
+            self.assertIn("retrying in 30s", err.getvalue())
+            self.assertIn("retrying in 60s", err.getvalue())
+            self.assertIn("retrying in 120s", err.getvalue())
+
+    def test_publish_wake_rollover_to_fails_closed_on_publish_failure(self) -> None:
+        from unittest import mock
+
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(bw, "publish_board_wake", return_value=False),
+            mock.patch.object(sys, "stderr", err_buf),
+        ):
+            rc = bw.main(
+                [
+                    "--publish-wake",
+                    "--repo",
+                    "owner/repo",
+                    "--issue",
+                    "426",
+                    "--rollover-to",
+                    "444",
+                ]
+            )
+        self.assertEqual(rc, bw.EXIT_ERROR)
+        self.assertIn("failed to publish rollover wake", err_buf.getvalue())
+
+        with mock.patch.object(bw, "publish_board_wake", return_value=True):
+            rc_ok = bw.main(
+                [
+                    "--publish-wake",
+                    "--repo",
+                    "owner/repo",
+                    "--issue",
+                    "426",
+                    "--rollover-to",
+                    "444",
+                ]
+            )
+        self.assertEqual(rc_ok, 0)
+
+    def test_second_start_with_persisted_rollover_check_timestamp(self) -> None:
+        """Regression (life-321): second start with saved last_issue_check_utc must not raise NameError."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "state.json"
+            bw.save_state(sp, {"last_comment_id": 10, "since": "2026-12-20T12:00:00Z"})
+
+            issue_calls: list[str | None] = []
+
+            def _issue_fetcher(repo: str, issue: int, token: str, *, etag: str | None = None):
+                issue_calls.append(etag)
+                return bw.IssueMetadataResult(
+                    status=200,
+                    etag=f'"ie{len(issue_calls)}"',
+                    state="open",
+                    comments=100,
+                    body="active",
+                )
+
+            def _run_at(now_iso: str) -> int:
+                clock = [0.0]
+                out = io.StringIO()
+                return bw.run_watcher(
+                    repo="owner/repo",
+                    issue=426,
+                    state_path=sp,
+                    ignore_prefixes=(),
+                    interval=60,
+                    max_seconds=1,
+                    once=False,
+                    seed_id=None,
+                    fetcher=lambda *a, **kw: bw.FetchResult(304, '"c1"', []),
+                    issue_fetcher=_issue_fetcher,
+                    rollover_check_interval=3600,
+                    token_provider=lambda: "tok",
+                    sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s),
+                    clock_fn=lambda: clock[0],
+                    now_fn=lambda: now_iso,
+                    out=out,
+                )
+
+            # First start: cold state has no last_issue_check_utc -> runs startup issue check.
+            self.assertEqual(_run_at("2026-12-20T12:00:00Z"), bw.EXIT_QUIET)
+            self.assertEqual(issue_calls, [None])
+            saved = bw.load_state(sp)
+            self.assertEqual(saved["last_issue_check_utc"], "2026-12-20T12:00:00Z")
+
+            # Second start within interval: must not crash and must skip startup issue check.
+            self.assertEqual(_run_at("2026-12-20T12:15:00Z"), bw.EXIT_QUIET)
+            self.assertEqual(issue_calls, [None])
+
+            # Third start overdue (>= 3600s): must not crash and must run startup issue check with ETag.
+            self.assertEqual(_run_at("2026-12-20T13:05:00Z"), bw.EXIT_QUIET)
+            self.assertEqual(issue_calls, [None, '"ie1"'])
+            saved_after = bw.load_state(sp)
+            self.assertEqual(saved_after["last_issue_check_utc"], "2026-12-20T13:05:00Z")
+
+
+class BusTopicAndDoctorTests(unittest.TestCase):
+    @staticmethod
+    def _make_b64_key(fill_byte: int) -> str:
+        import base64
+
+        return base64.urlsafe_b64encode(bytes([fill_byte]) * 32).decode("ascii").rstrip("=")
+
+    def test_resolve_bus_topic_derives_deterministically_and_allows_explicit_override(self) -> None:
+        err = io.StringIO()
+        self.assertEqual(
+            bw.resolve_bus_topic("owner/repo", 444, env={}, err=err),
+            "board.owner.repo.444",
+        )
+        self.assertEqual(err.getvalue(), "")
+
+        # Explicit --bus-topic always wins without warning even when stale env var is set.
+        self.assertEqual(
+            bw.resolve_bus_topic(
+                "owner/repo",
+                444,
+                explicit_topic="custom.override.topic",
+                env={"AGENT_BUS_TOPIC": "board.owner.repo.426"},
+                err=err,
+            ),
+            "custom.override.topic",
+        )
+        self.assertEqual(err.getvalue(), "")
+
+    def test_resolve_bus_topic_warns_and_overrides_stale_agent_bus_topic(self) -> None:
+        err = io.StringIO()
+        resolved = bw.resolve_bus_topic(
+            "owner/repo",
+            444,
+            env={"AGENT_BUS_TOPIC": "board.owner.repo.426"},
+            err=err,
+        )
+        self.assertEqual(resolved, "board.owner.repo.444")
+        self.assertIn("ignoring stale AGENT_BUS_TOPIC='board.owner.repo.426'", err.getvalue())
+        self.assertIn("board.owner.repo.444", err.getvalue())
+
+        # Matching AGENT_BUS_TOPIC produces no noisy warning.
+        err_match = io.StringIO()
+        resolved_match = bw.resolve_bus_topic(
+            "owner/repo",
+            444,
+            env={"AGENT_BUS_TOPIC": "board.owner.repo.444"},
+            err=err_match,
+        )
+        self.assertEqual(resolved_match, "board.owner.repo.444")
+        self.assertEqual(err_match.getvalue(), "")
+
+    def test_ensure_bus_spool_daemon_recycles_on_board_topic_rollover(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "cos-state.json"
+            old_topic = "board.owner.repo.426"
+            new_topic = "board.owner.repo.444"
+            pid = 42424
+            shash = bw.board_watch_script_hash()
+
+            lock_p = bw.bus_spool_lock_path(state_path)
+            status_p = bw.bus_spool_status_path(state_path)
+            lock_p.parent.mkdir(parents=True, exist_ok=True)
+            with lock_p.open("wb") as fh:
+                fh.write(b"\x00" + json.dumps({"pid": pid, "session_tag": old_topic}).encode("utf-8"))
+            bw._write_json_atomic(
+                status_p,
+                {
+                    "pid": pid,
+                    "topic": old_topic,
+                    "extra_topics": [],
+                    "topics": [old_topic],
+                    "status": "connected",
+                    "script_hash": shash,
+                },
+            )
+
+            terminated: list[int] = []
+            spawned: list[list[str]] = []
+            with (
+                mock.patch.dict(os.environ, {"AGENT_BUS_WEBHOOK_KEY": ""}, clear=False),
+                mock.patch.object(bw, "process_is_alive", side_effect=lambda p: p == pid),
+            ):
+                # Safety gate: unverified process identity refuses to terminate.
+                ok_unv, err_unv = bw.ensure_bus_spool_daemon(
+                    state_path=state_path,
+                    topic=new_topic,
+                    expected_script_hash=shash,
+                    terminate_fn=lambda p: (terminated.append(p) or True),
+                    process_identity_fn=lambda _p, _sp: False,
+                    popen_fn=lambda cmd, **kw: spawned.append(list(cmd)),
+                )
+                self.assertFalse(ok_unv)
+                self.assertEqual(err_unv, "bus_spool_identity_unverified")
+                self.assertEqual(terminated, [])
+                self.assertEqual(spawned, [])
+
+                # Verified identity: terminates orphaned .426 helper and spawns .444 helper.
+                ok, err = bw.ensure_bus_spool_daemon(
+                    state_path=state_path,
+                    topic=new_topic,
+                    expected_script_hash=shash,
+                    terminate_fn=lambda p: (terminated.append(p) or True),
+                    process_identity_fn=lambda p, sp: p == pid and sp == state_path,
+                    popen_fn=lambda cmd, **kw: spawned.append(list(cmd)),
+                )
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+            self.assertEqual(terminated, [pid])
+            self.assertEqual(len(spawned), 1)
+            self.assertIn(new_topic, spawned[0])
+
+    def test_ensure_bus_spool_daemon_recycles_on_key_fingerprint_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "cos-state.json"
+            topic = "board.owner.repo.444"
+            pid = 51515
+            shash = bw.board_watch_script_hash()
+            key1 = self._make_b64_key(0x11)
+            key2 = self._make_b64_key(0x22)
+            fp1 = bw._bus_key_fingerprint_from_b64(key1)
+            fp2 = bw._bus_key_fingerprint_from_b64(key2)
+            self.assertIsNotNone(fp1)
+            self.assertNotEqual(fp1, fp2)
+
+            lock_p = bw.bus_spool_lock_path(state_path)
+            status_p = bw.bus_spool_status_path(state_path)
+            lock_p.parent.mkdir(parents=True, exist_ok=True)
+            with lock_p.open("wb") as fh:
+                fh.write(b"\x00" + json.dumps({"pid": pid, "session_tag": topic}).encode("utf-8"))
+            bw._write_json_atomic(
+                status_p,
+                {
+                    "pid": pid,
+                    "topic": topic,
+                    "extra_topics": [],
+                    "topics": [topic],
+                    "key_fingerprints": {"board": fp1, "webhook": None},
+                    "status": "connected",
+                    "script_hash": shash,
+                },
+            )
+
+            terminated: list[int] = []
+            spawned: list[list[str]] = []
+            with mock.patch.object(bw, "process_is_alive", side_effect=lambda p: p == pid):
+                # Matching key fingerprint -> reuses live daemon.
+                with mock.patch.dict(
+                    os.environ,
+                    {"AGENT_BUS_KEY": key1, "AGENT_BUS_KEY_FILE": "", "AGENT_BUS_WEBHOOK_KEY": ""},
+                    clear=False,
+                ):
+                    ok1, err1 = bw.ensure_bus_spool_daemon(
+                        state_path=state_path,
+                        topic=topic,
+                        expected_script_hash=shash,
+                        terminate_fn=lambda p: (terminated.append(p) or True),
+                        process_identity_fn=lambda p, sp: p == pid and sp == state_path,
+                        popen_fn=lambda cmd, **kw: spawned.append(list(cmd)),
+                    )
+                self.assertEqual((ok1, err1), (True, None))
+                self.assertEqual(terminated, [])
+                self.assertEqual(spawned, [])
+
+                # Rotated board key -> recycles live daemon.
+                with mock.patch.dict(
+                    os.environ,
+                    {"AGENT_BUS_KEY": key2, "AGENT_BUS_KEY_FILE": "", "AGENT_BUS_WEBHOOK_KEY": ""},
+                    clear=False,
+                ):
+                    ok2, err2 = bw.ensure_bus_spool_daemon(
+                        state_path=state_path,
+                        topic=topic,
+                        expected_script_hash=shash,
+                        terminate_fn=lambda p: (terminated.append(p) or True),
+                        process_identity_fn=lambda p, sp: p == pid and sp == state_path,
+                        popen_fn=lambda cmd, **kw: spawned.append(list(cmd)),
+                    )
+            self.assertEqual((ok2, err2), (True, None))
+            self.assertEqual(terminated, [pid])
+            self.assertEqual(len(spawned), 1)
+
+    def test_doctor_healthy_vs_drifted_output_and_zero_secret_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "cos-state.json"
+            topic = "board.owner.repo.444"
+            pid = 42424
+            shash = bw.board_watch_script_hash()
+            board_key = self._make_b64_key(0x33)
+            webhook_key = self._make_b64_key(0x44)
+            secret_token = "super-secret-bus-token-never-print"
+            board_fp = bw._bus_key_fingerprint_from_b64(board_key)
+            webhook_fp = bw._bus_key_fingerprint_from_b64(webhook_key)
+
+            lock_p = bw.bus_spool_lock_path(state_path)
+            status_p = bw.bus_spool_status_path(state_path)
+            lock_p.parent.mkdir(parents=True, exist_ok=True)
+            with lock_p.open("wb") as fh:
+                fh.write(b"\x00" + json.dumps({"pid": pid, "session_tag": topic}).encode("utf-8"))
+            bw._write_json_atomic(
+                status_p,
+                {
+                    "pid": pid,
+                    "topic": topic,
+                    "extra_topics": [],
+                    "topics": [topic, "cos.webhooks"],
+                    "key_fingerprints": {"board": board_fp, "webhook": webhook_fp},
+                    "status": "connected",
+                    "script_hash": shash,
+                },
+            )
+
+            healthy_env = {
+                "AGENT_BUS_API_URL": "https://bus.example/api",
+                "AGENT_BUS_TOKEN": secret_token,
+                "AGENT_BUS_KEY": board_key,
+                "AGENT_BUS_WEBHOOK_KEY": webhook_key,
+                "AGENT_BUS_WEBHOOK_TOPIC": "cos.webhooks",
+            }
+            out_ok = io.StringIO()
+            rc_ok = bw.run_doctor(
+                repo="owner/repo",
+                issue=444,
+                state_path=state_path,
+                env=healthy_env,
+                expected_script_hash=shash,
+                process_alive_fn=lambda p: p == pid,
+                out=out_ok,
+            )
+            text_ok = out_ok.getvalue()
+            self.assertEqual(rc_ok, 0)
+            self.assertIn("doctor_status: OK", text_ok)
+            self.assertIn("board_topic: board.owner.repo.444", text_ok)
+            self.assertIn("webhook_topic: cos.webhooks", text_ok)
+            self.assertIn(f"fingerprint={board_fp}", text_ok)
+            self.assertIn(f"fingerprint={webhook_fp}", text_ok)
+            self.assertIn("daemon: alive=true pid=42424", text_ok)
+            self.assertIn("mismatches=none", text_ok)
+            self.assertIn("drift: none", text_ok)
+            for secret in (board_key, webhook_key, secret_token):
+                self.assertNotIn(secret, text_ok)
+
+            # Now simulate drift: stale AGENT_BUS_TOPIC + daemon still subscribed to .426 + old key fp.
+            with lock_p.open("wb") as fh:
+                fh.write(
+                    b"\x00" + json.dumps({"pid": pid, "session_tag": "board.owner.repo.426"}).encode("utf-8")
+                )
+            bw._write_json_atomic(
+                status_p,
+                {
+                    "pid": pid,
+                    "topic": "board.owner.repo.426",
+                    "extra_topics": [],
+                    "topics": ["board.owner.repo.426"],
+                    "key_fingerprints": {"board": "00000000", "webhook": None},
+                    "status": "connected",
+                    "script_hash": shash,
+                },
+            )
+            drifted_env = dict(healthy_env, AGENT_BUS_TOPIC="board.owner.repo.426")
+            out_drift = io.StringIO()
+            rc_drift = bw.run_doctor(
+                repo="owner/repo",
+                issue=444,
+                state_path=state_path,
+                env=drifted_env,
+                expected_script_hash=shash,
+                process_alive_fn=lambda p: p == pid,
+                out=out_drift,
+            )
+            text_drift = out_drift.getvalue()
+            self.assertEqual(rc_drift, 1)
+            self.assertIn("doctor_status: DRIFT", text_drift)
+            self.assertIn("stale_agent_bus_topic", text_drift)
+            self.assertIn("lock_topic_mismatch", text_drift)
+            self.assertIn("status_topic_mismatch", text_drift)
+            self.assertIn("topics_mismatch", text_drift)
+            self.assertIn("key_fingerprint_mismatch", text_drift)
+            for secret in (board_key, webhook_key, secret_token):
+                self.assertNotIn(secret, text_drift)
+
+            # CLI dispatch through main(["--doctor", ...]) returns non-zero on drift.
+            out_cli = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, drifted_env, clear=True),
+                mock.patch.object(bw, "process_is_alive", side_effect=lambda p: p == pid),
+                mock.patch.object(bw.sys, "stdout", out_cli),
+            ):
+                rc_cli = bw.main(
+                    ["--doctor", "--repo", "owner/repo", "--issue", "444", "--state", str(state_path)]
+                )
+            self.assertEqual(rc_cli, 1)
+            self.assertIn("doctor_status: DRIFT", out_cli.getvalue())
+
+    def test_doctor_rejects_conflicting_mode_flags(self) -> None:
+        with mock.patch.object(bw, "publish_board_wake") as pub_mock:
+            for extra_args in (
+                ["--publish-wake"],
+                ["--bus-spool-daemon"],
+                ["--check-liveness"],
+                ["--print-child-prompts", "--parent", "copilot://session/1"],
+                ["--once"],
+            ):
+                err = io.StringIO()
+                with mock.patch.object(bw.sys, "stderr", err):
+                    with self.assertRaises(SystemExit) as ctx:
+                        bw.main(["--doctor", *extra_args])
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("--doctor cannot be combined with", err.getvalue())
+            pub_mock.assert_not_called()
+
+    def test_ensure_bus_spool_daemon_defers_recycle_when_status_file_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "cos-state.json"
+            pid = 61616
+            lock_p = bw.bus_spool_lock_path(state_path)
+            lock_p.parent.mkdir(parents=True, exist_ok=True)
+            with lock_p.open("wb") as fh:
+                fh.write(
+                    b"\x00"
+                    + json.dumps({"pid": pid, "session_tag": "board.owner.repo.426"}).encode("utf-8")
+                )
+
+            terminated: list[int] = []
+            spawned: list[list[str]] = []
+            with (
+                mock.patch.dict(os.environ, {"AGENT_BUS_WEBHOOK_KEY": ""}, clear=False),
+                mock.patch.object(bw, "process_is_alive", side_effect=lambda p: p == pid),
+            ):
+                ok, err = bw.ensure_bus_spool_daemon(
+                    state_path=state_path,
+                    topic="board.owner.repo.444",
+                    terminate_fn=lambda p: (terminated.append(p) or True),
+                    process_identity_fn=lambda p, sp: p == pid and sp == state_path,
+                    popen_fn=lambda cmd, **kw: spawned.append(list(cmd)),
+                )
+            self.assertFalse(ok)
+            self.assertEqual(err, "bus_spool_pid_mismatch")
+            self.assertEqual(terminated, [])
+            self.assertEqual(spawned, [])
+
+    def test_doctor_flags_dead_error_and_live_missing_status_while_allowing_poll_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "cos-state.json"
+            topic = "board.owner.repo.444"
+            shash = bw.board_watch_script_hash()
+            clean_env = {"AGENT_BUS_WEBHOOK_TOPIC": "cos.webhooks"}
+
+            # Case A: Intentional poll-only / cleanly-stopped (no lock PID, no error status) -> healthy (0).
+            out_poll = io.StringIO()
+            rc_poll = bw.run_doctor(
+                repo="owner/repo",
+                issue=444,
+                state_path=state_path,
+                env=clean_env,
+                expected_script_hash=shash,
+                process_alive_fn=lambda _p: False,
+                out=out_poll,
+            )
+            self.assertEqual(rc_poll, 0)
+            self.assertIn("doctor_status: OK", out_poll.getvalue())
+            self.assertIn("drift: none", out_poll.getvalue())
+
+            # Case B: Live lock PID with missing status file -> unhealthy (1).
+            pid = 71717
+            lock_p = bw.bus_spool_lock_path(state_path)
+            status_p = bw.bus_spool_status_path(state_path)
+            lock_p.parent.mkdir(parents=True, exist_ok=True)
+            with lock_p.open("wb") as fh:
+                fh.write(b"\x00" + json.dumps({"pid": pid, "session_tag": topic}).encode("utf-8"))
+            out_missing = io.StringIO()
+            rc_missing = bw.run_doctor(
+                repo="owner/repo",
+                issue=444,
+                state_path=state_path,
+                env=clean_env,
+                expected_script_hash=shash,
+                process_alive_fn=lambda p: p == pid,
+                out=out_missing,
+            )
+            self.assertEqual(rc_missing, 1)
+            self.assertIn("doctor_status: DRIFT", out_missing.getvalue())
+            self.assertIn("daemon_status_missing", out_missing.getvalue())
+
+            # Case C: Dead PID with error status -> unhealthy (1).
+            bw._write_json_atomic(
+                status_p,
+                {
+                    "pid": pid,
+                    "topic": topic,
+                    "topics": [topic],
+                    "status": "error",
+                    "last_error": "bus_unavailable",
+                    "script_hash": shash,
+                },
+            )
+            out_dead_err = io.StringIO()
+            rc_dead_err = bw.run_doctor(
+                repo="owner/repo",
+                issue=444,
+                state_path=state_path,
+                env=clean_env,
+                expected_script_hash=shash,
+                process_alive_fn=lambda _p: False,
+                out=out_dead_err,
+            )
+            self.assertEqual(rc_dead_err, 1)
+            self.assertIn("doctor_status: DRIFT", out_dead_err.getvalue())
+            self.assertIn("daemon_error", out_dead_err.getvalue())
+            self.assertIn("daemon_pid_dead", out_dead_err.getvalue())
 
 
 if __name__ == "__main__":
