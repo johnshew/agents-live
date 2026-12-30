@@ -6,24 +6,11 @@ description: Guidance for coding agents working in the agents-live repository
 **agents-live** is a Python package that adds safe, local automation - cron and
 file-watch dispatch, safety wrappers, and operations - to standard Claude Code
 and GitHub Copilot agent definitions. Start with [README.md](README.md) for what
-the tool does; this Tier 2 file routes how to work on it.
+the tool does; this file routes how to work on it.
 
 ## Start here
 
-1. **For responsive coordinators, arm dual watchers first:** primary board
-   watcher + backup liveness watchdog. Follow these harness runbooks:
-   [.agents/common/harness-copilot.md](.agents/common/harness-copilot.md) section 3:
-   `board_watch.py --print-child-prompts --only-to agents-live`, two `gpt-6-luna`
-   children, zero running attached shells or background task agents at turn end;
-   [.agents/common/harness-claude-code.md](.agents/common/harness-claude-code.md)
-   for the background script watcher + backup watchdog.
-2. **Read the three Tier 1 core files at session start:**
-   - [.agents/common/core-principles.md](.agents/common/core-principles.md)
-   - [.agents/common/decisions.md](.agents/common/decisions.md)
-   - [.agents/common/board.md](.agents/common/board.md)
-   **Precedence:** `.agents/common/` wins on overlapping general rules; stricter
-   `agents-live` merge-approval and Human-Reserved boundaries below always win.
-3. **Before changing code:** check `gh issue list` and refresh
+1. **Before changing code:** check `gh issue list` and refresh
    `.reports/release-report.md` (`git fetch origin --prune && uv run --script tools/release-report.py`)
    to confirm active release cycles and target branches.
 
@@ -45,8 +32,6 @@ CDL and GLP are active by default: follow [CDL](.agents/cdl-glp/cdl.md),
 
 | When you are... | Read first |
 |---|---|
-| Managing instruction tiers, vendoring, or execution slices (Tier 1 on-demand) | [.agents/common/instructions-structure.md](.agents/common/instructions-structure.md), [.agents/common/delegation-and-slices.md](.agents/common/delegation-and-slices.md), and [.agents/common/README.md](.agents/common/README.md) |
-| Coordinating board watchers | [.agents/common/harness-copilot.md](.agents/common/harness-copilot.md) section 3, [.agents/common/harness-claude-code.md](.agents/common/harness-claude-code.md), and [.agents/common/watchers.md](.agents/common/watchers.md) |
 | Selecting a subagent model | [.agents/subagent-models.md](.agents/subagent-models.md) |
 | Asking the developer to decide | [.agents/decisions.md](.agents/decisions.md) |
 | Changing code, coordinating delegates, or running tests | [.agents/development.md](.agents/development.md) |
@@ -90,22 +75,12 @@ uv run --script tools/release.py --publish --attempt <final-attempt> --yes
   when clean and on the target branch; otherwise create a worktree from the
   target, verify ancestry before committing or pushing, and remove it when done.
   Never `git checkout`, `git reset`, or `git stash` tracked files.
-- **Merge approval (Decision 25A).** PRs require developer or Chief of Staff (`cos`)
-  approval and green CI. Acting on the developer's behalf, `cos` has the same merge
-  and routine repository authority, including authored/directed PRs, after independent
-  `coach` GO at the full 40-character head SHA. Relaying specifications, fixes or review is no disqualification.
-  Record `cos`/`coach` approval on `johnshew/life#419` from the current active session,
-  naming PR and full 40-character head SHA. With prior approval and `coach` GO, `cos`
-  carries approval to clean `origin/main` merges solely for strict branch protection:
-  record identical feature diff with matching SHA-256 diff hashes, refreshed head and green CI;
-  no developer re-escalation, feature changes or protection bypass. See
-  [.agents/development.md](.agents/development.md#clean-originmain-refresh-carry-over).
-  Routine shared-pack syncs limited to `.agents/common/` and `.agents/tools/`, pinned
-  to a named `johnshew/agent-standards` version, may also receive `coach` approval after
-  diff review, `sync_common.py --audit-only` exit 0 and green CI; `coach` never merges.
-- **Human-Reserved boundaries remain.** External messages/sends, financial/legal actions,
-  destructive Git operations/shared-history rewrites, production releases and host installations
-  require specific explicit developer approval, not routine authority. See [.agents/release.md](.agents/release.md).
+- **Merge approval.** PRs require explicit developer approval and green CI
+  before merge.
+- **Explicit approval for high-impact operations.** External messages/sends,
+  destructive Git operations or shared-history rewrites, production releases,
+  and host installations require explicit developer approval. See
+  [.agents/release.md](.agents/release.md).
 - **Use the `origin` owner's GitHub account for writes.** Clear `GITHUB_TOKEN`;
   bind `GH_TOKEN` per process via `gh auth token --user <origin-owner>`.
   Verify `gh api user --jq .login` there; never switch global `gh` sign-in on a shared host.
@@ -126,7 +101,7 @@ uv run --script tools/release.py --publish --attempt <final-attempt> --yes
 - `tools/` - release, audit, validation, and coordination scripts
 - `docs/` - repository design documents and high-level backlog (not shipped)
 - `Agents/` - local triggered-agent runtime dir (handlers, logs)
-- `.agents/` - Tier 1 common pack (`common/`, `tools/`) and Tier 3 guides
+- `.agents/` - repository development, testing, and release guides
 - `.github/workflows/` - CI: publish to PyPI on GitHub release
 
 <!-- GLP consolidation: 2026-11-26T16:36:22Z; base=795d69753648eb72bde09c6af2f237668ba4d885 -->

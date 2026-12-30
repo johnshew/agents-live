@@ -1,4 +1,0 @@
-azure-functions>=1.21.0
-cryptography>=42
-azure-cosmos>=4.7.0
-azure-messaging-webpubsubservice>=1.2.0

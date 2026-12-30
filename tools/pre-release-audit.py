@@ -26,7 +26,7 @@ sys.dont_write_bytecode = True
 # ---------------------------------------------------------------------------
 
 # Directories included in a release (relative to repo root). Covers
-# both shapes: the life checkout (skill dir) and the assembled package
+# both shapes: a skill-directory checkout and the assembled package
 # export (src/ + tools/, Phase 4) - nonexistent entries are skipped.
 INCLUDED_DIRS = [
     ".claude/skills/agents-live",
@@ -78,9 +78,6 @@ PATH_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     # the Windows docs and must keep passing.
     ("WSL home directory", re.compile(
         r"(?i)\\\\wsl(?:\.localhost|\$)\\[^\\\n]+\\home\\[A-Za-z][A-Za-z0-9_-]+")),
-    # Tilde forms bypass the absolute-path patterns above; the
-    # maintainer's personal project checkout must never ship.
-    ("Personal repo path", re.compile(r"\brepos/life\b")),
 ]
 
 # Patterns that indicate personal information (names, emails)
@@ -105,10 +102,6 @@ SAFE_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"/home/you/"),  # Generic doc example paths
     re.compile(r"/Users/example/"),  # Generic doc example paths
     re.compile(r"alice@|bob@|jane@"),  # Common doc example names
-    re.compile(r'auth_token\s*=\s*"(?:secret-(?:1|hmac)|test-tok)"'),  # Vendored bus test fixtures
-    re.compile(r'secret_token\s*=\s*"super-secret-bus-token-never-print"'),  # Vendored board_watch test fixture
-    re.compile(r'webhook_secret\s*=\s*"whk-super-secret-value-9f8e7d6c5b4a3210"'),  # Vendored fleet_secrets test fixture
-    re.compile(r"C:\\Users\\(?:alice|demo)\\"),  # Vendored board test fixtures
 ]
 
 
@@ -126,7 +119,7 @@ def repo_root() -> Path:
 
 def is_export_shape(root: Path) -> bool:
     """True when auditing the assembled release output (tools/ beside
-    pyproject.toml) rather than the life checkout."""
+    pyproject.toml) rather than a skill-directory checkout."""
     return (root / "tools").is_dir() and (root / "pyproject.toml").is_file()
 
 
@@ -351,11 +344,8 @@ def scan_file(
     lines = content.splitlines()
     names = machine_names or []
 
-    rel_posix = relative.as_posix()
-    is_vendored_pack = rel_posix.startswith((".agents/common/", ".agents/tools/"))
-
     for line_num, line in enumerate(lines, 1):
-        if path.suffix.lower() == ".md" and not is_vendored_pack and "—" in line:
+        if path.suffix.lower() == ".md" and "—" in line:
             findings.append(f"  {relative}:{line_num}: Em dash in shipped Markdown")
 
         folded = line.casefold()
@@ -399,7 +389,7 @@ def main() -> int:
 
     # Release-shape-only checks: they validate THE ASSEMBLED EXPORT
     # (adapter resolution against the packaged registry, links against
-    # the shipped file set); the life checkout resolves both trivially.
+    # the shipped file set); a skill-directory checkout resolves both trivially.
     release_checks = ""
     if is_export_shape(root):
         all_findings.extend(check_agent_adapters(root, files))

@@ -14668,7 +14668,7 @@ class TestCoordinatorCheck(unittest.TestCase):
             self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["findings"]["x"]["band"],
                              "unknown")
 
-    def test_corrupt_state_lock_contention_and_board_liveness(self) -> None:
+    def test_corrupt_state_and_lock_contention(self) -> None:
         tool = self.tool
         main = tool["main"]
         main.__globals__["collect"] = lambda *_args: ([], [], {}, False)
@@ -14690,17 +14690,6 @@ class TestCoordinatorCheck(unittest.TestCase):
                 self.assertEqual(main(["--state", str(state)]), 2)
             self.assertIn("state lock held", locked_out.getvalue())
             lock_path.unlink()
-
-            board_state = root / "board.json"
-            check_board = tool["check_board_watch"]
-            self.assertIsNone(check_board(board_state, self.now, 600, required=False))
-            self.assertEqual(check_board(board_state, self.now, 600, required=True).band, "concern")
-            board_state.write_text(json.dumps({"last_check_utc": "2026-11-22T11:55:00Z"}), encoding="utf-8")
-            self.assertEqual(check_board(board_state, self.now, 600).band, "ok")
-            board_state.write_text(json.dumps({"last_check_utc": "2026-11-22T11:40:00Z"}), encoding="utf-8")
-            stale = check_board(board_state, self.now, 600)
-            self.assertEqual(stale.band, "concern")
-            self.assertIn("STALE board watcher", stale.text)
 
     def test_collect_exercises_real_git_repo_and_worktree(self) -> None:
         tool = self.tool
