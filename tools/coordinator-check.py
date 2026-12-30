@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-import hashlib
 import json
 import os
 import subprocess
@@ -57,8 +56,6 @@ from typing import Any, Callable, Iterator
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_STATE = ROOT / ".reports" / "coordinator-check" / "state.json"
-DEFAULT_BOARD_STATE = ROOT / ".local" / "board-watch-state.json"
-DEFAULT_BOARD_MAX_AGE = 600
 LOCK_STALE_SECONDS = 120
 MAIN = "origin/main"
 RUN_SECONDS = 60.0
@@ -265,66 +262,6 @@ def save_state(state_path: Path, payload: dict[str, Any]) -> None:
                 pass
 
 
-def check_board_watch(state_path: Path, now: datetime, max_age: int,
-                      *, required: bool = False) -> Finding | None:
-    """Verify collaboration-board watcher freshness from its state file."""
-    if not state_path.exists():
-        if required:
-            return Finding("board-watch", "concern", "board watcher state file missing")
-        return None
-    try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        return Finding("board-watch", "concern", f"board watcher state unreadable: {error}")
-    if not isinstance(data, dict):
-        return Finding("board-watch", "concern", "board watcher state is not a JSON object")
-    stamp = data.get("last_check_utc")
-    last = _time(stamp)
-    if not stamp or last == datetime.min.replace(tzinfo=timezone.utc):
-        return Finding("board-watch", "concern", "STALE board watcher: no readable last_check_utc")
-    age = int((now - last).total_seconds())
-    if age > max_age:
-        return Finding(
-            "board-watch",
-            "concern",
-            f"STALE board watcher: last_check_utc={stamp} ({age}s old, limit {max_age}s)",
-        )
-    return Finding("board-watch", "ok", "board watcher fresh")
-
-
-def check_common_pack(repo_root: Path = ROOT) -> Finding | None:
-    """Verify vendored .agents/common/ files match UPSTREAM.json locally."""
-    manifest_path = repo_root / ".agents" / "common" / "UPSTREAM.json"
-    if not manifest_path.exists():
-        return None
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        return Finding("common-pack", "concern", f"UPSTREAM.json unreadable: {error}")
-    files = manifest.get("files") if isinstance(manifest, dict) else None
-    if not isinstance(files, dict):
-        return Finding("common-pack", "concern", "UPSTREAM.json missing files map")
-    drifted: list[str] = []
-    for meta in files.values():
-        if not isinstance(meta, dict):
-            continue
-        local_rel = meta.get("local_path")
-        expected = meta.get("sha256")
-        if not local_rel or not expected:
-            continue
-        target = repo_root / local_rel
-        if not target.exists():
-            drifted.append(f"missing {local_rel}")
-            continue
-        actual = hashlib.sha256(target.read_bytes()).hexdigest()
-        if actual != expected:
-            drifted.append(f"modified {local_rel}")
-    if drifted:
-        shown = ", ".join(drifted[:4]) + (", ..." if len(drifted) > 4 else "")
-        return Finding("common-pack", "concern", f"vendored common pack drift: {shown}")
-    return Finding("common-pack", "ok", "vendored common pack matches manifest")
-
-
 # --- Collection --------------------------------------------------------------
 
 def scrubber() -> Callable[[str], str]:
@@ -496,8 +433,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
     parser.add_argument("--stall-minutes", type=int, default=20)
-    parser.add_argument("--board-state", type=Path, default=None)
-    parser.add_argument("--board-max-age", type=int, default=DEFAULT_BOARD_MAX_AGE)
     args = parser.parse_args(argv)
     now = datetime.now(timezone.utc)
     scrub = scrubber()
@@ -509,14 +444,6 @@ def main(argv: list[str] | None = None) -> int:
             if state_error is not None:
                 failed = True
                 findings.append(Finding("state", "unknown", scrub(state_error)))
-            board_path = args.board_state if args.board_state is not None else DEFAULT_BOARD_STATE
-            board_finding = check_board_watch(
-                board_path, now, args.board_max_age, required=args.board_state is not None)
-            if board_finding is not None:
-                findings.append(board_finding)
-            common_finding = check_common_pack(ROOT)
-            if common_finding is not None:
-                findings.append(common_finding)
             lines, state = compare(previous.get("findings", {}), findings, now)
             output = [scrub(line) for line in events + lines]
             if output:

@@ -125,13 +125,9 @@ or app child sessions. They add no commit, merge, release or runtime authority.
   developer input is not blocked. While the developer is active, report and
   take steering before starting another batch. Run status checks with explicit
   repository paths so a delegate's working directory cannot mislead the report.
-- **Use deterministic watchers and status checks.** Follow the shared
-  [watcher/watchdog contract](common/watchers.md) and
-  [Copilot runbook](common/harness-copilot.md) or
-  [Claude Code runbook](common/harness-claude-code.md), not model-driven self-wake
-  ticks. Use `tools/coordinator-check.py` for repository status and
-  `.agents/tools/heartbeat.py` for scheduled deterministic health checks.
-  PR merge approvals remain governed by
+- **Use deterministic status checks.** Use `tools/coordinator-check.py` for
+  deterministic repository status checks instead of model-driven self-wake
+  ticks. PR merge approvals remain governed by
   [Standard Workflow and Detailed Rules](#standard-workflow-and-detailed-rules).
 - **A coordinator turn dispatches, records and ends.** Use the coordinator only
   for commands that finish in seconds, decisions and verification of delegate
@@ -198,50 +194,9 @@ or app child sessions. They add no commit, merge, release or runtime authority.
   you can, and tell the developer to start a fresh coordinator session. The new
   session resumes from the prior session's record (its handoff, open PRs,
   worktrees and the check's state), not from a rebuilt plan.
-- **When blocked, ask and keep moving.** A coordinator or worker that is
-  blocked requests unblocking strategies through the cross-team coordination
-  issue, with no private content. Meanwhile it switches to other authorized,
-  unblocked work rather than waiting idle.
-
-### Board watcher and shared standards
-
-Every active coordinator runs a deterministic, read-only collaboration-board
-watcher rather than polling through an LLM loop. Follow [common/board.md](common/board.md)
-and [common/watchers.md](common/watchers.md) for board identity, content-free
-checks, and the watcher contract.
-
-```bash
-# For responsive Copilot coordinators, use section 3 of
-# [common/harness-copilot.md](common/harness-copilot.md) to start the two
-# gpt-6-luna child sessions and keep the coordinator responsive.
-# Use create_session with relationship=currentSession. Omit worktree unless
-# workspace is also set. End turns with no running attached shells or
-# background task agents.
-uv run --script .agents/tools/board_post_check.py \
-  --session-tag --new --state .local/board-watch-state.json
-
-# Generate the primary and watchdog child-session prompts.
-uv run --script .agents/tools/board_watch.py \
-  --print-child-prompts \
-  --only-to agents-live \
-  --state .local/board-watch-state.json \
-  --session <s-8hex> \
-  --parent <session-uri>
-
-# Lint every draft board post before publishing.
-uv run --script .agents/tools/board_post_check.py --file <draft.md>
-
-# Check vendored shared standards against upstream.
-uv run --script .agents/tools/sync_common.py --manifest .agents/common/UPSTREAM.json
-```
-
-Use `board_watch.py --print-child-prompts` to obtain the exact `create_session`
-payloads. The primary child runs `board_watch.py` with the current
-`--session s-<8hex>` tag; the watchdog checks the primary tick and never
-restarts it. The Copilot runbook defines relay behavior, recovery, and liveness
-checks. `tools/coordinator-check.py` verifies watcher-state freshness whenever
-`.local/board-watch-state.json` exists (or `--board-state` is given), and checks
-local `.agents/common/UPSTREAM.json` file hashes.
+- **When blocked, escalate clearly and keep moving.** A coordinator or worker
+  that is blocked on a decision or missing context escalates clearly and
+  switches to other authorized, unblocked work rather than waiting idle.
 - **Name the workspace in every brief.** State the exact worktree and tested
   head the delegate may read, edit or test, and the excluded locations (for
   example the primary checkout and the live runtime). Repeat the repository's
@@ -398,49 +353,9 @@ The standard loop for any change that lands as commits:
    [testing.md](testing.md).
 5. Commit, push, and open a pull request. Reference an existing issue only when
    one already covers the work.
-6. After explicit developer or Chief of Staff (`cos`) approval and passing
-   checks, merge with `gh pr merge <n> --merge` (`--delete-branch` only with a
-   clean tree), then fast-forward `main` and delete the remote head branch if
-   not already deleted. A valid `cos` approval is a board post on
-   `johnshew/life#419` from the current active `cos` session explicitly naming
-   the PR number and full 40-character head commit SHA. Under Decision 25A,
-   `cos` acting on the developer's behalf has the same approval authority as
-   the developer for PR merges and routine repository decisions. Authorship,
-   relaying specifications, directing fixes or coordinating review does not
-   disqualify `cos` from approving after independent `coach` GO at the full
-   40-character head SHA and green CI.
-   Routine vendored shared-pack sync PRs limited to
-   `.agents/common/` and `.agents/tools/`, pinned to a named
-   `johnshew/agent-standards` version, with
-   `uv run --script .agents/tools/sync_common.py --audit-only` exiting 0 and
-   passing CI. Either `cos` or `coach` may approve those syncs for merge,
-   including when `cos` authored or directed the pack. Approval is a post on
-   `johnshew/life#419` from the current active `cos` or `coach` session naming
-   the PR number and full 40-character head SHA. `coach` must read the diff and
-   green CI and never merges.
-
-### Clean origin/main refresh carry-over
-
-For an already-approved PR with independent `coach` GO, `cos` may carry approval
-to a refreshed full 40-character head SHA without re-escalating to the developer
-only when merging `origin/main` is required solely by strict branch protection.
-Before recording carried approval on `johnshew/life#419`, verify and record:
-
-- The prior approved full 40-character SHA and independent `coach` GO at that
-  SHA, the merged `origin/main` SHA and the refreshed PR head SHA.
-- A clean merge with no manual conflict resolutions or extra edits, and an
-  identical feature diff: compare the prior base-to-approved-head diff with
-  the refreshed base-to-current-head diff. Record matching SHA-256 hashes of
-  both diffs, generated with identical diff options, as mechanical proof.
-- Green CI checks on that current head, with branch protection still enforced.
-
-Feature changes or a nonidentical diff require fresh review and approval;
-never carry approval across them or bypass protection. This exception permits
-only the strict-protection merge, not routine synchronization merges.
-External messages/sends, financial/legal actions, destructive Git operations/
-shared-history rewrites, production releases and host installations still
-require explicit developer approval for the specific action; routine `cos`
-authority does not waive these Human-Reserved boundaries.
+6. After explicit developer approval and passing checks, merge with
+   `gh pr merge <n> --merge` (`--delete-branch` only with a clean tree), then
+   fast-forward `main` and delete the remote head branch if not already deleted.
 
 ### Additional repository rules
 
@@ -467,8 +382,7 @@ authority does not waive these Human-Reserved boundaries.
   into the commit they correct. Do not rewrite shared branches without explicit
   developer approval, never rewrite `main` or released tags, and do not merge
   `origin/main` into a feature branch merely to synchronize it (rebase local
-  unshared branches instead). The sole synchronization-merge exception is the
-  [strict-protection refresh](#clean-originmain-refresh-carry-over) above.
+  unshared branches instead).
 - **Memory pointers:** Keep agent memory to pointers to canonical repo docs and
   GitHub issues. Machine-specific facts (personal paths, hostnames, deployment
   details) belong only in local memory because the repo and issues must stay
